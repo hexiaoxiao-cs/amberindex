@@ -1,14 +1,19 @@
-# Python
+# Python & build artifacts
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .venv/
+venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 dist/
 build/
 
-# Environment & secrets
+# Environment variables & secrets (NEVER commit local credentials or keys)
 .env
 .env.*
 !.env.example
@@ -16,10 +21,49 @@ build/
 *.pem
 *.p12
 *.pfx
+*.kdbx
+*.crt
+*.csr
+*.jks
+secrets/
+
+# Local environment-specific configs & Docker overrides
 archvault.yaml
 policy.yaml
+*.local.yaml
+*.local.yml
+*.local.conf
+deploy/config/*.yaml
+deploy/config/*.yml
+!deploy/config/*.example.yaml
+docker-compose.override.yml
+docker-compose.override.yaml
+docker-compose.local.yml
+docker-compose.local.yaml
 
-# Local runtime state
+# Local runtime state, staging buffers, artifacts, backups & restores
+.data/
+/data/
 /run/
+/backups/
+/restored/
+/staging/
+*.lock
+*.pid
 *.log
+*.dump
+*.sql.gz
+*.sql.zst
+*.manifest.jsonl.zst
+*.tar
+SHA256SUMS
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
 .DS_Store
+._*
+Thumbs.db
