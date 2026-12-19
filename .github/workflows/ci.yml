@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    name: Lint, Unit & E2E Tests (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync
+
+      - name: Lint with Ruff
+        run: uv run ruff check .
+
+      - name: Run unit, policy, mock-tape, and CLI E2E test suite
+        run: uv run pytest -v
+
+      - name: Validate Docker Compose topology
+        run: |
+          docker compose config -q
+          docker compose --profile workers config -q
+
+  postgres-integration:
+    name: Live PostgreSQL 17 + pgvector Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: amberindex
+          POSTGRES_PASSWORD: ci-test-password
+          POSTGRES_DB: amberindex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U amberindex -d amberindex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync
+
+      - name: Verify idempotent SQL migrations via amberctl migrate
+        env:
+          AMBERINDEX_DATABASE__DSN: postgresql://amberindex:ci-test-password@127.0.0.1:5432/amberindex
+        run: |
+          uv run amberctl migrate
+          uv run amberctl migrate
+
+      - name: Run live PostgreSQL 17 + pgvector integration tests
+        env:
+          AMBERINDEX_TEST_DB_DSN: postgresql://amberindex:ci-test-password@127.0.0.1:5432/amberindex
+        run: uv run pytest tests/test_postgres_integration.py -v

@@ -1,4 +1,4 @@
--- ArchVault Initial Schema (PostgreSQL 17 + pgvector)
+-- AmberIndex Initial Schema (PostgreSQL 17 + pgvector)
 -- Single Source of Truth (SoT) for content-addressed files, physical locations,
 -- O(1) tar container offsets, online proxy artifacts, enrichments, embeddings,
 -- asset lineage, SKIP LOCKED job DAG, and dual-copy staging batches.

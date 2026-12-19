@@ -2,13 +2,13 @@
 
 > Privacy-first personal cold archive & local multimodal search engine: content-addressed PostgreSQL catalog across hot NAS and offline media, pluggable metadata/VLM indexing, and first-class LTO/LTFS & Bareos automation.
 
-**amberindex** (Python package `archvault`, CLI `archctl`) is designed for 10+ year personal data longevity. It tracks every file across hot storage (`NAS-HOT`), disk staging, and offline cold media by `sha256`, decouples file identity from physical locations and archive container offsets, and runs privacy-strict local indexing so offline archives stay searchable even when drives or tapes sit on a shelf.
+**amberindex** (CLI: `amberctl`) is designed for 10+ year personal data longevity. It tracks every file across hot storage (`NAS-HOT`), disk staging, and offline cold media by `sha256`, decouples file identity from physical locations and archive container offsets, and runs privacy-strict local indexing so offline archives stay searchable even when drives or tapes sit on a shelf.
 
 ---
 
 ## Key Capabilities
 
-- **PostgreSQL 17 + `pgvector` Single Source of Truth**: Tracks volumes, content-addressed objects (`sha256`), 1:N physical locations, O(1) `.tar` byte offsets, online lightweight proxy artifacts, versioned plugin enrichments, semantic embeddings, and Phase 2 derived-asset lineage (`object_relations`). Meilisearch (`archive_files`) is strictly a rebuildable read model (`archctl reindex --full`).
+- **PostgreSQL 17 + `pgvector` Single Source of Truth**: Tracks volumes, content-addressed objects (`sha256`), 1:N physical locations, O(1) `.tar` byte offsets, online lightweight proxy artifacts, versioned plugin enrichments, semantic embeddings, and Phase 2 derived-asset lineage (`object_relations`). Meilisearch (`archive_files`) is strictly a rebuildable read model (`amberctl reindex --full`).
 - **Strict Default-Deny Privacy Policy (3 Tiers)**:
   - **Tier 0 (Hard Blacklist)**: Tax, banking, ID/passport, medical, legal, `.ssh`, `.gnupg`, `.env`, keys/secrets — **never** sent to ExifTool, Tika, Proxy generators, local VLM, or Meilisearch content fields. Multi-path files always inherit `min(tier)` and automatically purge derived artifacts on downgrade.
   - **Tier 1 (Default Metadata Only)**: Unmatched paths get deterministic local Stage 1 extraction only; never sent to AI.
@@ -18,10 +18,10 @@
   - **Stage 2 (Async Local AI)**: Structured Outputs JSON Schema understanding + semantic embeddings — never blocks cold archival flushing and runs with zero outbound internet routing.
 - **O(1) Uncompressed `.tar` Packing & Elevator-Sorted Restores**:
   - Bundles small-file trees into uncompressed PAX `.tar` containers (leveraging native LTO-9 SLDC hardware compression), recording exact payload `data_offset` per member.
-  - `archctl restore` groups by volume, sorts strictly by `(container_path ASC, data_offset ASC)`, extracts via raw `seek(data_offset)` (`lseek` → SCSI `LOCATE` without reading tar headers), and verifies every SHA-256.
+  - `amberctl restore` groups by volume, sorts strictly by `(container_path ASC, data_offset ASC)`, extracts via raw `seek(data_offset)` (`lseek` → SCSI `LOCATE` without reading tar headers), and verifies every SHA-256.
 - **First-Class LTO-9 / LTFS & Bareos Dual-Track Automation**:
-  - Safely shares a single LTO-9 drive (`/dev/sg2`, `/dev/nst0`) between **Track 1 (Bareos D2D2T)** and **Track 2 (LTFS `ARC-xxxA/B`)** via `flock`, `bconsole unmount`, synchronous Bareos Copy Job waiting, and pre-flight config verification (`archctl tape check-bareos`).
-  - LTO-9 AES-256 hardware encryption via `stenc --ckod` (auto-clears key on demount), `udev` full-auto flush with a 30-second `archctl abort` window, blank-tape auto-format refusal, 93% tape overflow guard, self-healing `/_catalog/<vol>.manifest.jsonl.zst` + `SHA256SUMS`, dynamic 70%/85%/90% staging watermark circuit breaker, and mandatory **2-distinct-verified-copy eviction lock**.
+  - Safely shares a single LTO-9 drive (`/dev/sg2`, `/dev/nst0`) between **Track 1 (Bareos D2D2T)** and **Track 2 (LTFS `ARC-xxxA/B`)** via `flock`, `bconsole unmount`, synchronous Bareos Copy Job waiting, and pre-flight config verification (`amberctl tape check-bareos`).
+  - LTO-9 AES-256 hardware encryption via `stenc --ckod` (auto-clears key on demount), `udev` full-auto flush with a 30-second `amberctl abort` window, blank-tape auto-format refusal, 93% tape overflow guard, self-healing `/_catalog/<vol>.manifest.jsonl.zst` + `SHA256SUMS`, dynamic 70%/85%/90% staging watermark circuit breaker, and mandatory **2-distinct-verified-copy eviction lock**.
 - **Hardware-Free Testability**: All SCSI/stenc/LTFS/Bareos operations sit behind `TapeDriver` (`RealLtoDriver` + `MockTapeDriver`).
 
 ---
@@ -48,32 +48,33 @@ For native Proxmox VE deployment (Hardware Control Plane VM + Mode B LXC + `syst
 ### 3. Configure & Verify
 
 ```bash
-cp deploy/config/archvault.example.yaml archvault.yaml
+cp deploy/config/amberindex.example.yaml amberindex.yaml
 cp deploy/config/policy.example.yaml policy.yaml
 
-uv run archctl policy check photos/private/passport.jpg
-uv run archctl migrate
-uv run archctl status
+uv run amberctl policy check photos/private/passport.jpg
+uv run amberctl migrate
+uv run amberctl status
 ```
 
 ---
 
-## CLI Overview (`archctl`)
+## CLI Overview (`amberctl`)
 
 ```bash
-archctl status                                         # Staging watermark, batches, Bareos queue, tapes, jobs
-archctl scan --volume NAS-HOT                          # Incremental stat_cache + SHA-256 scan
-archctl stage /mnt/nas_hot/photos --pair ARC-001       # Stage & pack small files into uncompressed .tar
-archctl search "kyoto sunset" --hybrid --vol ARC-001A  # Hybrid search enriched with live PG locations
-archctl locate <sha256>                                # Full 1:N location ledger & AV1 lineage
-archctl restore <sha256...> --out ./restored           # Elevator-sorted O(1) seek restore + SHA-256 verify
-archctl tape init ARC-001A --pair ARC-001              # Manual stenc + mkltfs initialization
-archctl tape seal ARC-001                              # Seal dual-copy tape pair read-only
-archctl tape check-bareos /etc/bareos/bareos-sd.d --dir-conf /etc/bareos/bareos-dir.d
-archctl abort                                          # Cancel active 30s auto-flush countdown
-archctl policy check <path>                            # Dry-run 3-tier Default-Deny privacy policy
-archctl reindex --full                                 # Rebuild Meilisearch completely from PostgreSQL SoT
-archctl link-av1 <source_sha256> <derived_sha256>      # Record Phase 2 AV1/Immich lineage
+amberctl status                                         # Staging watermark, batches, Bareos queue, tapes, jobs
+amberctl scan --volume NAS-HOT                          # Incremental stat_cache + SHA-256 scan
+amberctl stage /mnt/nas_hot/photos --pair ARC-001       # Stage & pack small files into uncompressed .tar
+amberctl search "kyoto sunset" --hybrid --vol ARC-001A  # Hybrid search enriched with live PG locations
+amberctl locate <sha256>                                # Full 1:N location ledger & AV1 lineage
+amberctl restore <sha256...> --out ./restored           # Elevator-sorted O(1) seek restore + SHA-256 verify
+amberctl tape init ARC-001A --pair ARC-001              # Manual stenc + mkltfs initialization
+amberctl tape seal ARC-001                              # Seal dual-copy tape pair read-only
+amberctl tape import-manifest /mnt/ltfs                 # Self-healing DR: rebuild DB from tape manifest
+amberctl tape check-bareos /etc/bareos/bareos-sd.d --dir-conf /etc/bareos/bareos-dir.d
+amberctl abort                                          # Cancel active 30s auto-flush countdown
+amberctl policy check <path>                            # Dry-run 3-tier Default-Deny privacy policy
+amberctl reindex --full                                 # Rebuild Meilisearch completely from PostgreSQL SoT
+amberctl link-av1 <source_sha256> <derived_sha256>      # Record Phase 2 AV1/Immich lineage
 ```
 
 ---
@@ -83,7 +84,7 @@ archctl link-av1 <source_sha256> <derived_sha256>      # Record Phase 2 AV1/Immi
 Once PostgreSQL 17 + `pgvector` is running, execute the live database integration suite:
 
 ```bash
-ARCHVAULT_TEST_DB_DSN="postgresql://archvault:archvault-dev-password@127.0.0.1:5432/archvault" \
+AMBERINDEX_TEST_DB_DSN="postgresql://amberindex:amberindex-dev-password@127.0.0.1:5432/amberindex" \
   uv run pytest tests/test_postgres_integration.py -v
 ```
 

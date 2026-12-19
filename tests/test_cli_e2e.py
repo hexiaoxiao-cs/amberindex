@@ -1,4 +1,4 @@
-"""Milestone 5 end-to-end smoke test via `archctl` CLI.
+"""Milestone 5 end-to-end smoke test via `amberctl` CLI.
 
 Exercises the complete lifecycle:
     scan -> stage -> Stage 1/2/3 workers -> tape init A & B -> mock flush Copy A
@@ -17,29 +17,29 @@ import httpx
 from PIL import Image
 from typer.testing import CliRunner
 
-from archvault.catalog import InMemoryCatalogStore
-from archvault.cli import CliRuntime, app, runtime_override
-from archvault.config import ArchvaultConfig
-from archvault.notify import RecordingNotifier
-from archvault.plugins.base import PluginRegistry
-from archvault.plugins.exiftool_plugin import ExifToolPlugin
-from archvault.plugins.proxy_plugin import ProxyPlugin
-from archvault.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
-from archvault.plugins.tika_plugin import TikaPlugin
-from archvault.policy import load_policy
-from archvault.projector import InMemorySearchIndexClient, MeilisearchProjector
-from archvault.scanner import compute_sha256
-from archvault.tape.driver import MockCartridge, MockTapeDriver
-from archvault.tape.manifest import verify_tape_manifest
-from archvault.worker import Worker
+from amberindex.catalog import InMemoryCatalogStore
+from amberindex.cli import CliRuntime, app, runtime_override
+from amberindex.config import AmberindexConfig
+from amberindex.notify import RecordingNotifier
+from amberindex.plugins.base import PluginRegistry
+from amberindex.plugins.exiftool_plugin import ExifToolPlugin
+from amberindex.plugins.proxy_plugin import ProxyPlugin
+from amberindex.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
+from amberindex.plugins.tika_plugin import TikaPlugin
+from amberindex.policy import load_policy
+from amberindex.projector import InMemorySearchIndexClient, MeilisearchProjector
+from amberindex.scanner import compute_sha256
+from amberindex.tape.driver import MockCartridge, MockTapeDriver
+from amberindex.tape.manifest import verify_tape_manifest
+from amberindex.worker import Worker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
 runner = CliRunner()
 
 
-def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
-    cfg = ArchvaultConfig()
+def test_amberctl_full_end_to_end_smoke(tmp_path: Path) -> None:
+    cfg = AmberindexConfig()
     cfg.paths.nas_hot_root = tmp_path / "nas_hot"
     cfg.paths.staging_root = tmp_path / "staging"
     cfg.paths.artifacts_root = tmp_path / "artifacts"
@@ -152,17 +152,17 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
     )
 
     with runtime_override(rt):
-        # 1. `archctl policy check`
+        # 1. `amberctl policy check`
         r_pol = runner.invoke(app, ["policy", "check", "photos/private/passport.jpg"])
         assert r_pol.exit_code == 0
         assert "Tier 0" in r_pol.stdout
 
-        # 2. `archctl scan --volume NAS-HOT`
+        # 2. `amberctl scan --volume NAS-HOT`
         r_scan = runner.invoke(app, ["scan", "--volume", "NAS-HOT"])
         assert r_scan.exit_code == 0
         assert "new=4" in r_scan.stdout
 
-        # 3. `archctl stage` (packs photos + notes + tax into uncompressed .tar bundle)
+        # 3. `amberctl stage` (packs photos + notes + tax into uncompressed .tar bundle)
         r_stage = runner.invoke(
             app, ["stage", str(cfg.paths.nas_hot_root), "--pair", "ARC-001", "--pack-small"]
         )
@@ -182,7 +182,7 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         batch_id = str(batches[0]["batch_id"])
         assert batches[0]["stage1_done"] is True
 
-        # 5. `archctl tape init` for ARC-001A and ARC-001B
+        # 5. `amberctl tape init` for ARC-001A and ARC-001B
         cart_a = MockCartridge(format="blank", label=None, backing_dir=tmp_path / "tape_a")
         driver.insert_cartridge(cart_a)
         r_init_a = runner.invoke(app, ["tape", "init", "ARC-001A", "--pair", "ARC-001", "--yes"])
@@ -208,7 +208,7 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         assert not (cfg.paths.staging_root / "batches" / batch_id).exists()
         assert verify_tape_manifest(cart_b.backing_dir, "ARC-001B") is True
 
-        # 8. `archctl link-av1` + `archctl reindex --full`
+        # 8. `amberctl link-av1` + `amberctl reindex --full`
         r_link = runner.invoke(
             app, ["link-av1", photo_sha, av1_sha, "--immich-id", "immich-007", "--crf", "28"]
         )
@@ -218,7 +218,7 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         assert r_reindex.exit_code == 0
         assert "Reindexed 4" in r_reindex.stdout
 
-        # 9. `archctl search` (hybrid & cold volume filter; Tier 0 secret never matches!)
+        # 9. `amberctl search` (hybrid & cold volume filter; Tier 0 secret never matches!)
         r_search = runner.invoke(
             app, ["search", "Fuji", "--vol", "ARC-001A", "--hybrid"]
         )
@@ -230,14 +230,14 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         assert r_secret.exit_code == 0
         assert tax_sha[:16] not in r_secret.stdout
 
-        # 10. `archctl locate`
+        # 10. `amberctl locate`
         r_loc = runner.invoke(app, ["locate", photo_sha])
         assert r_loc.exit_code == 0
         assert "ARC-001A" in r_loc.stdout
         assert "ARC-001B" in r_loc.stdout
         assert "av1_transcode" in r_loc.stdout
 
-        # 11. `archctl restore` directly from Copy A cartridge (`--mount cart_a.backing_dir`)
+        # 11. `amberctl restore` directly from Copy A cartridge (`--mount cart_a.backing_dir`)
         restore_dir = tmp_path / "restored"
         r_restore = runner.invoke(
             app,
@@ -260,7 +260,7 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         restored_files = {compute_sha256(p) for p in restore_dir.rglob("*") if p.is_file()}
         assert restored_files == {photo_sha, note_sha}
 
-        # 12. `archctl status`, `archctl watermark`, `archctl abort`, `archctl tape seal`
+        # 12. `amberctl status`, `amberctl watermark`, `amberctl abort`, `amberctl tape seal`
         assert runner.invoke(app, ["status"]).exit_code == 0
         assert runner.invoke(app, ["watermark"]).exit_code == 0
         assert runner.invoke(app, ["abort"]).exit_code == 0
@@ -271,7 +271,7 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         assert store.get_volume("ARC-001A")["status"] == "sealed"
         assert store.get_volume("ARC-001B")["status"] == "sealed"
 
-        # 13. `archctl tape check-bareos` (modular directory layout)
+        # 13. `amberctl tape check-bareos` (modular directory layout)
         r_bar = runner.invoke(
             app,
             [
@@ -284,3 +284,36 @@ def test_archctl_full_end_to_end_smoke(tmp_path: Path) -> None:
         )
         assert r_bar.exit_code == 0
         assert "Bareos coexistence safeguards verified OK" in r_bar.stdout
+
+    # 14. Self-healing DR test via `amberctl tape import-manifest` into a brand-new empty store!
+    dr_store = InMemoryCatalogStore()
+    dr_rt = CliRuntime(
+        config=cfg,
+        policy=policy,
+        store=dr_store,
+        search_client=InMemorySearchIndexClient(),
+        tape_driver=driver,
+        notifier=notifier,
+    )
+    with runtime_override(dr_rt):
+        r_imp = runner.invoke(app, ["tape", "import-manifest", str(cart_a.backing_dir)])
+        assert r_imp.exit_code == 0
+        assert "Imported manifest for ARC-001A" in r_imp.stdout
+        assert "checksums_verified=True" in r_imp.stdout
+
+        dr_restore_dir = tmp_path / "dr_restored"
+        r_dr_restore = runner.invoke(
+            app,
+            [
+                "restore",
+                photo_sha,
+                "--out",
+                str(dr_restore_dir),
+                "--volume",
+                "ARC-001A",
+                "--mount",
+                str(cart_a.backing_dir),
+            ],
+        )
+        assert r_dr_restore.exit_code == 0
+        assert "SHA-256 verified" in r_dr_restore.stdout

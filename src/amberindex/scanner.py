@@ -1,0 +1,310 @@
+"""Incremental content-addressed scanner (`stat_cache` + streaming SHA-256) for NAS-HOT & Staging.
+
+Enforces:
+- Invariant 2 (Zero Random Reads on Tape): refuses to scan cold/LTFS volumes.
+- Invariant 5 (Default-Deny Privacy): Tier 0 objects never enqueue Stage 1 or Stage 2 jobs;
+  if an existing sha256 appears at a Tier 0 path, purges derived artifacts & enrichments.
+- Rename/Move zero-recompute: existing sha256 updates `locations` + `stat_cache` without
+  re-enqueueing Stage 1 or Stage 2 jobs.
+- Modification versioning: changed file content creates a new sha256 while preserving all
+  cold tape locations of the prior version.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import mimetypes
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from amberindex.catalog import CatalogStore
+from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
+
+DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB
+DEFAULT_STAGE1_PLUGINS: tuple[str, ...] = ("exiftool", "tika", "proxy")
+
+_MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"%PDF-", "application/pdf"),
+    (b"PK\x03\x04", "application/zip"),
+    (b"\x1f\x8b", "application/gzip"),
+    (b"\x7fELF", "application/x-executable"),
+    (b"\xcf\xfa\xed\xfe", "application/x-executable"),
+    (b"\xfe\xed\xfa\xcf", "application/x-executable"),
+)
+
+
+def compute_sha256(file_path: Path, *, chunk_size: int = DEFAULT_CHUNK_BYTES) -> str:
+    """Compute SHA-256 hex digest using bounded streaming reads."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def detect_mime_type(file_path: Path) -> str:
+    """Detect MIME type via extension lookup with lightweight magic-byte fallback."""
+    guessed, _ = mimetypes.guess_type(file_path.name)
+    if guessed:
+        return guessed
+
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return "application/octet-stream"
+
+    if not head:
+        return "application/octet-stream"
+
+    if head.startswith(b"RIFF") and len(head) >= 12 and head[8:12] == b"WEBP":
+        return "image/webp"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in {b"heic", b"heix", b"mif1", b"msf1"}:
+            return "image/heic"
+        return "video/mp4"
+
+    for sig, mime in _MAGIC_SIGNATURES:
+        if head.startswith(sig):
+            return mime
+
+    if b"\x00" not in head:
+        try:
+            head.decode("utf-8")
+            return "text/plain"
+        except UnicodeDecodeError:
+            pass
+
+    return "application/octet-stream"
+
+
+@dataclass(slots=True)
+class ScanStats:
+    volume_id: str
+    scanned_files: int = 0
+    cache_hits: int = 0
+    hashed_files: int = 0
+    new_objects: int = 0
+    reused_objects: int = 0
+    modified_files: int = 0
+    vanished_files: int = 0
+    tier0_files: int = 0
+    tier0_downgrades: int = 0
+    enqueued_stage1_jobs: int = 0
+
+
+def _unlink_purged_artifacts(artifacts_root: Path | None, rel_paths: Sequence[str]) -> None:
+    if artifacts_root is None:
+        return
+    for rel_path in rel_paths:
+        target = artifacts_root / rel_path
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            pass
+
+
+class Scanner:
+    """Incremental file scanner backing `NAS-HOT` and `STAGING` volumes."""
+
+    def __init__(
+        self,
+        store: CatalogStore,
+        policy: PrivacyPolicy,
+        *,
+        artifacts_root: Path | None = None,
+        chunk_size: int = DEFAULT_CHUNK_BYTES,
+        stage1_plugins: Sequence[str] = DEFAULT_STAGE1_PLUGINS,
+    ) -> None:
+        self.store = store
+        self.policy = policy
+        self.artifacts_root = artifacts_root
+        self.chunk_size = chunk_size
+        self.stage1_plugins = tuple(stage1_plugins)
+
+    def _enqueue_stage1_for_object(
+        self,
+        *,
+        sha256: str,
+        privacy_tier: PrivacyTier,
+        size_bytes: int,
+    ) -> int:
+        if privacy_tier == PrivacyTier.TIER0_BLACKLIST:
+            return 0
+
+        enqueued = 0
+        for plugin_name in self.stage1_plugins:
+            if plugin_name == "tika" and not self.policy.allows_tika(
+                privacy_tier, size_bytes=size_bytes
+            ):
+                continue
+            if plugin_name == "exiftool" and not self.policy.allows_exiftool(privacy_tier):
+                continue
+            if plugin_name == "proxy" and not self.policy.allows_proxy(privacy_tier):
+                continue
+            job_id = self.store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name)
+            if job_id is not None:
+                enqueued += 1
+        return enqueued
+
+    def scan_volume(
+        self,
+        *,
+        volume_id: str,
+        root_dir: str | Path,
+        tier: str = "hot",
+        batch_id: str | None = None,
+        mark_missing_deleted: bool = True,
+    ) -> ScanStats:
+        """Walk `root_dir`, update `objects`/`locations`/`stat_cache`, and enqueue Stage 1 jobs."""
+        if tier == "cold":
+            raise ValueError(
+                "Invariant 2 violation: Scanner MUST NOT scan cold/LTFS tape volumes. "
+                "Scan only online disk volumes (`hot` or `staging`)."
+            )
+
+        existing_vol = self.store.get_volume(volume_id)
+        if existing_vol is not None and (
+            existing_vol["driver"] == "ltfs" or existing_vol["tier"] == "cold"
+        ):
+            raise ValueError(
+                f"Invariant 2 violation: Volume {volume_id!r} is a cold/LTFS tape volume."
+            )
+
+        root = Path(root_dir).resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Scan root directory does not exist: {root}")
+
+        if existing_vol is None:
+            self.store.register_volume(
+                volume_id=volume_id,
+                driver="posix",
+                tier=tier,
+                status="online",
+                meta={"root": str(root)},
+            )
+
+        stats = ScanStats(volume_id=volume_id)
+        previous_paths = self.store.list_stat_cache_paths(volume_id)
+        seen_paths: set[str] = set()
+
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d != "_catalog")
+            for filename in sorted(filenames):
+                full_path = Path(dirpath) / filename
+                if full_path.is_symlink() or not full_path.is_file():
+                    continue
+
+                rel_path = normalize_rel_path(full_path.relative_to(root))
+                seen_paths.add(rel_path)
+                stats.scanned_files += 1
+
+                st = full_path.stat()
+                mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+                cached = self.store.get_stat_cache(volume_id, rel_path)
+
+                if (
+                    cached is not None
+                    and int(cached["inode"]) == int(st.st_ino)
+                    and int(cached["size_bytes"]) == int(st.st_size)
+                    and int(cached["mtime_ns"]) == int(st.st_mtime_ns)
+                ):
+                    stats.cache_hits += 1
+                    sha256 = str(cached["sha256"])
+                    obj = self.store.get_object(sha256)
+                    mime_type = str(obj["mime_type"]) if obj else detect_mime_type(full_path)
+                    decision = self.policy.classify(rel_path, mime_type=mime_type)
+                    if decision.tier == PrivacyTier.TIER0_BLACKLIST:
+                        stats.tier0_files += 1
+                    upsert_res = self.store.upsert_object(
+                        sha256=sha256,
+                        size_bytes=int(st.st_size),
+                        mime_type=mime_type,
+                        privacy_tier=decision.tier,
+                    )
+                    if upsert_res.downgraded_to_tier0:
+                        stats.tier0_downgrades += 1
+                        _unlink_purged_artifacts(
+                            self.artifacts_root, upsert_res.purged_artifact_paths
+                        )
+                        self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+                    continue
+
+                # File is new, moved/renamed, or modified: compute streaming SHA-256
+                sha256 = compute_sha256(full_path, chunk_size=self.chunk_size)
+                stats.hashed_files += 1
+                mime_type = detect_mime_type(full_path)
+                decision = self.policy.classify(rel_path, mime_type=mime_type)
+                if decision.tier == PrivacyTier.TIER0_BLACKLIST:
+                    stats.tier0_files += 1
+
+                if cached is not None and str(cached["sha256"]) != sha256:
+                    stats.modified_files += 1
+
+                upsert_res = self.store.upsert_object(
+                    sha256=sha256,
+                    size_bytes=int(st.st_size),
+                    mime_type=mime_type,
+                    privacy_tier=decision.tier,
+                )
+                if upsert_res.downgraded_to_tier0:
+                    stats.tier0_downgrades += 1
+                    _unlink_purged_artifacts(
+                        self.artifacts_root, upsert_res.purged_artifact_paths
+                    )
+
+                self.store.upsert_location(
+                    sha256=sha256,
+                    volume_id=volume_id,
+                    rel_path=rel_path,
+                    container_path="",
+                    data_offset=None,
+                    data_size=int(st.st_size),
+                    codec="none",
+                    mtime=mtime_dt,
+                    batch_id=batch_id,
+                    state="active",
+                )
+                self.store.upsert_stat_cache(
+                    volume_id=volume_id,
+                    rel_path=rel_path,
+                    inode=int(st.st_ino),
+                    size_bytes=int(st.st_size),
+                    mtime_ns=int(st.st_mtime_ns),
+                    sha256=sha256,
+                )
+
+                if upsert_res.is_new:
+                    stats.new_objects += 1
+                    stats.enqueued_stage1_jobs += self._enqueue_stage1_for_object(
+                        sha256=sha256,
+                        privacy_tier=upsert_res.effective_tier,
+                        size_bytes=int(st.st_size),
+                    )
+                    self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+                else:
+                    # Existing content moved/renamed/duplicated: ZERO Stage 1/2 re-extraction!
+                    stats.reused_objects += 1
+                    self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+
+        if mark_missing_deleted:
+            for missing_rel_path in sorted(previous_paths - seen_paths):
+                self.store.mark_location_state(
+                    volume_id=volume_id,
+                    rel_path=missing_rel_path,
+                    container_path="",
+                    state="deleted",
+                )
+                self.store.delete_stat_cache(volume_id, missing_rel_path)
+                stats.vanished_files += 1
+
+        return stats

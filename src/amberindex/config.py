@@ -1,0 +1,275 @@
+"""Pydantic v2 configuration loader for AmberIndex.
+
+Supports YAML configuration files merged with `AMBERINDEX_<SECTION>__<KEY>` environment overrides.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import yaml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+DEFAULT_CONFIG_SEARCH_PATHS: tuple[Path, ...] = (
+    Path("amberindex.yaml"),
+    Path("/etc/amberindex/amberindex.yaml"),
+)
+
+_PRIVATE_HOST_SUFFIXES: tuple[str, ...] = (
+    ".internal",
+    ".local",
+    ".lan",
+    ".home.arpa",
+    ".localdomain",
+)
+
+
+def _is_private_or_local_host(hostname: str) -> bool:
+    """Return True if hostname points to localhost, RFC1918/private IP, or local/internal DNS."""
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in {"localhost", "localhost.localdomain"}:
+        return True
+    # Single-label hostname (e.g., Docker Compose service name like `qwen4` or `vllm`)
+    if "." not in host and ":" not in host:
+        return True
+    if any(host.endswith(suffix) for suffix in _PRIVATE_HOST_SUFFIXES):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+class PathsConfig(BaseModel):
+    nas_hot_root: Path = Path("/mnt/nas_hot")
+    staging_root: Path = Path("/mnt/tape_staging")
+    artifacts_root: Path = Path("/mnt/nas_artifacts")
+    ltfs_mountpoint: Path = Path("/mnt/ltfs")
+    bacula_backup_root: Path = Path("/mnt/bacula_backup")
+    policy_file: Path = Path("/etc/amberindex/policy.yaml")
+    abort_flag_file: Path = Path("/run/amberindex/abort")
+    drive_lock_file: Path = Path("/var/lock/lto9.lock")
+    circuit_breaker_flag_file: Path = Path("/run/amberindex/staging_paused")
+
+
+class DatabaseConfig(BaseModel):
+    dsn: str = "postgresql://amberindex:amberindex-dev-password@127.0.0.1:5432/amberindex"
+    pool_min_size: int = Field(default=2, ge=1)
+    pool_max_size: int = Field(default=10, ge=1)
+    # Optional: Bareos (or Bacula) PostgreSQL catalog DSN for uncopied DiskPool monitoring
+    bareos_dsn: str | None = None
+    bacula_dsn: str | None = None
+
+    @property
+    def track1_catalog_dsn(self) -> str | None:
+        return self.bareos_dsn or self.bacula_dsn
+
+    @model_validator(mode="after")
+    def _check_pool_bounds(self) -> DatabaseConfig:
+        if self.pool_min_size > self.pool_max_size:
+            raise ValueError("database.pool_min_size must be <= database.pool_max_size")
+        return self
+
+
+class MeilisearchConfig(BaseModel):
+    url: str = "http://127.0.0.1:7700"
+    api_key: str = ""
+    index_name: str = "archive_files"
+    embedding_dimensions: int = Field(default=1536, ge=1)
+
+
+class TikaConfig(BaseModel):
+    url: str = "http://127.0.0.1:9998"
+    timeout_seconds: float = Field(default=60.0, gt=0)
+    skip_ocr: bool = True
+
+
+class Qwen4Config(BaseModel):
+    base_url: str = "http://qwen4.internal:8000/v1"
+    api_key: str = "local-no-key"
+    vlm_model: str = "qwen4-vl-local"
+    embedding_model: str = "qwen4-embed-local"
+    embedding_dimensions: int = Field(default=1536, ge=1)
+    timeout_seconds: float = Field(default=120.0, gt=0)
+    max_tokens: int = Field(default=1024, ge=1)
+    allow_non_private_endpoints: bool = False
+
+    @model_validator(mode="after")
+    def _enforce_local_endpoint(self) -> Qwen4Config:
+        parsed = urlparse(self.base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"qwen4.base_url must be a valid http(s) URL, got: {self.base_url!r}")
+        if not self.allow_non_private_endpoints and not _is_private_or_local_host(parsed.hostname):
+            raise ValueError(
+                f"qwen4.base_url host {parsed.hostname!r} is not a private/local address. "
+                "AmberIndex requires a locally hosted, network-isolated Qwen 4 endpoint."
+            )
+        return self
+
+
+class NtfyConfig(BaseModel):
+    url: str = "http://127.0.0.1:8090"
+    topic: str = "amberindex-tape"
+    token: str | None = None
+    enabled: bool = True
+
+
+class TapeConfig(BaseModel):
+    sg_device: str = "/dev/sg2"
+    nst_device: str = "/dev/nst0"
+    stenc_key_file: Path = Path("/etc/stenc/lto9.key")
+    stenc_algorithm: int = Field(default=1, ge=1)
+    abort_window_seconds: int = Field(default=30, ge=0)
+    max_tape_usage_ratio: float = Field(default=0.93, gt=0.0, le=1.0)
+    tar_target_min_gb: int = Field(default=10, ge=1)
+    tar_target_max_gb: int = Field(default=50, ge=1)
+    small_file_threshold_mb: int = Field(default=100, ge=1)
+    # Track 1 (Bareos / Bacula) coexistence settings
+    track1_engine: str = "bareos"  # 'bareos' | 'bacula'
+    track1_storage_name: str = "LTO9"
+    track1_copy_job: str = "CopyUncopiedToTape"
+    track1_sd_config_path: Path = Path("/etc/bareos/bareos-sd.d")
+    track1_label_regex: str = r"\b((?:BAR|BAC|BAREOS)-\d{3,})\b"
+    track1_disk_pool: str | None = "DiskPool"
+    encrypt_track1_tapes: bool = False
+    # Deprecated alias preserved for compatibility with older Bacula configs
+    bacula_storage_name: str | None = None
+
+    @property
+    def effective_track1_storage(self) -> str:
+        return self.bacula_storage_name or self.track1_storage_name
+
+    @model_validator(mode="after")
+    def _check_tar_bounds(self) -> TapeConfig:
+        if self.tar_target_min_gb > self.tar_target_max_gb:
+            raise ValueError("tape.tar_target_min_gb must be <= tape.tar_target_max_gb")
+        if self.track1_engine not in {"bareos", "bacula"}:
+            raise ValueError("tape.track1_engine must be 'bareos' or 'bacula'")
+        return self
+
+
+class WatermarkConfig(BaseModel):
+    warn_percent: float = Field(default=70.0, gt=0.0, lt=100.0)
+    high_percent: float = Field(default=85.0, gt=0.0, lt=100.0)
+    circuit_breaker_percent: float = Field(default=90.0, gt=0.0, le=100.0)
+    max_uncopied_batch_age_days: int = Field(default=30, ge=1)
+    max_bacula_uncopied_age_days: int = Field(default=14, ge=1)
+
+    @model_validator(mode="after")
+    def _check_threshold_order(self) -> WatermarkConfig:
+        if not (self.warn_percent < self.high_percent < self.circuit_breaker_percent):
+            raise ValueError(
+                "Watermark thresholds must satisfy "
+                "warn_percent < high_percent < circuit_breaker_percent"
+            )
+        return self
+
+
+class WorkerConfig(BaseModel):
+    poll_interval_seconds: float = Field(default=2.0, gt=0.0)
+    lock_timeout_seconds: int = Field(default=300, ge=10)
+    batch_size: int = Field(default=10, ge=1)
+    scanner_chunk_bytes: int = Field(default=4 * 1024 * 1024, ge=4096)
+
+
+class AmberindexConfig(BaseModel):
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    meilisearch: MeilisearchConfig = Field(default_factory=MeilisearchConfig)
+    tika: TikaConfig = Field(default_factory=TikaConfig)
+    qwen4: Qwen4Config = Field(default_factory=Qwen4Config)
+    ntfy: NtfyConfig = Field(default_factory=NtfyConfig)
+    tape: TapeConfig = Field(default_factory=TapeConfig)
+    watermark: WatermarkConfig = Field(default_factory=WatermarkConfig)
+    worker: WorkerConfig = Field(default_factory=WorkerConfig)
+
+    @field_validator("paths", mode="before")
+    @classmethod
+    def _default_empty_section(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+
+def _apply_env_overrides(data: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any]:
+    """Apply AMBERINDEX_<SECTION>__<FIELD> overrides onto a mutable config dict."""
+    merged: dict[str, Any] = {
+        k: (dict(v) if isinstance(v, dict) else v) for k, v in data.items()
+    }
+    valid_sections = set(AmberindexConfig.model_fields.keys())
+
+    # Convenience alias for policy file path
+    if "AMBERINDEX_POLICY_FILE" in env and env["AMBERINDEX_POLICY_FILE"]:
+        merged.setdefault("paths", {})
+        merged["paths"]["policy_file"] = env["AMBERINDEX_POLICY_FILE"]
+
+    prefix = "AMBERINDEX_"
+    for key, raw_value in env.items():
+        if not key.startswith(prefix) or "__" not in key:
+            continue
+        remainder = key[len(prefix) :]
+        parts = [part.lower() for part in remainder.split("__") if part]
+        if len(parts) != 2:
+            continue
+        section, field = parts
+        if section not in valid_sections:
+            continue
+        merged.setdefault(section, {})
+        if not isinstance(merged[section], dict):
+            merged[section] = {}
+        merged[section][field] = None if raw_value.lower() == "null" else raw_value
+    return merged
+
+
+def _resolve_config_path(
+    config_path: str | Path | None,
+    env: Mapping[str, str],
+) -> Path | None:
+    if config_path is not None:
+        resolved = Path(config_path)
+        if not resolved.exists():
+            raise FileNotFoundError(f"AmberIndex config file not found: {resolved}")
+        return resolved
+
+    env_path = env.get("AMBERINDEX_CONFIG")
+    if env_path:
+        resolved = Path(env_path)
+        if not resolved.exists():
+            raise FileNotFoundError(
+                f"AmberIndex config file from AMBERINDEX_CONFIG not found: {resolved}"
+            )
+        return resolved
+
+    for candidate in DEFAULT_CONFIG_SEARCH_PATHS:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def load_config(
+    config_path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> AmberindexConfig:
+    """Load AmberIndex configuration from YAML plus environment overrides."""
+    environ = os.environ if env is None else env
+    resolved_path = _resolve_config_path(config_path, environ)
+
+    raw_data: dict[str, Any] = {}
+    if resolved_path is not None:
+        loaded = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"Config file {resolved_path} must contain a YAML mapping at top level."
+                )
+            raw_data = loaded
+
+    merged = _apply_env_overrides(raw_data, environ)
+    return AmberindexConfig.model_validate(merged)

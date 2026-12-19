@@ -1,6 +1,6 @@
 # Proxmox Native Deployment Guide (Hardware Control Plane + Mode B LXC Data/Compute Plane)
 
-This guide covers deploying `archvault` natively on Proxmox VE without requiring Docker for the
+This guide covers deploying `amberindex` natively on Proxmox VE without requiring Docker for the
 Data & Compute Plane (Mode B), alongside the mandatory Proxmox Backup VM Hardware Control Plane.
 
 ---
@@ -23,7 +23,7 @@ sudo apt-get install -y \
 
 ```bash
 sudo mkdir -p /etc/stenc
-sudo stenc -g 256 -k /etc/stenc/lto9.key -kd "ARCHVAULT-LTO9-KEY-2026"
+sudo stenc -g 256 -k /etc/stenc/lto9.key -kd "AMBERINDEX-LTO9-KEY-2026"
 sudo chmod 0400 /etc/stenc/lto9.key
 sudo chown root:root /etc/stenc/lto9.key
 ```
@@ -32,20 +32,20 @@ sudo chown root:root /etc/stenc/lto9.key
 > store an encrypted copy in your offline password vault. Losing this key permanently prevents
 > decrypting any `ARC-xxxA/B` tape.
 
-### 1.3 Install `archvault` with `uv`
+### 1.3 Install `amberindex` with `uv`
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
-sudo mkdir -p /opt/archvault /etc/archvault /mnt/ltfs /mnt/tape_staging /run/archvault
-sudo cp -r . /opt/archvault/
-cd /opt/archvault && sudo uv sync --no-dev
+sudo mkdir -p /opt/amberindex /etc/amberindex /mnt/ltfs /mnt/tape_staging /run/amberindex
+sudo cp -r . /opt/amberindex/
+cd /opt/amberindex && sudo uv sync --no-dev
 
-sudo cp deploy/config/archvault.example.yaml /etc/archvault/archvault.yaml
-sudo cp deploy/config/policy.example.yaml /etc/archvault/policy.yaml
-sudo chmod 640 /etc/archvault/archvault.yaml /etc/archvault/policy.yaml
+sudo cp deploy/config/amberindex.example.yaml /etc/amberindex/amberindex.yaml
+sudo cp deploy/config/policy.example.yaml /etc/amberindex/policy.yaml
+sudo chmod 640 /etc/amberindex/amberindex.yaml /etc/amberindex/policy.yaml
 ```
 
-Edit `/etc/archvault/archvault.yaml` to point `database.dsn` and `ntfy.url` to your Data Plane
+Edit `/etc/amberindex/amberindex.yaml` to point `database.dsn` and `ntfy.url` to your Data Plane
 LXC/Docker host over LAN/mTLS.
 
 ### 1.4 Verify Bareos Coexistence Safeguards
@@ -57,7 +57,7 @@ the pre-flight verifier:
 
 ```bash
 sudo install -m 0755 deploy/bacula/tape-notify.sh /usr/local/bin/tape-notify.sh
-/opt/archvault/.venv/bin/archctl tape check-bareos \
+/opt/amberindex/.venv/bin/amberctl tape check-bareos \
   /etc/bareos/bareos-sd.d \
   --dir-conf /etc/bareos/bareos-dir.d
 ```
@@ -65,14 +65,14 @@ sudo install -m 0755 deploy/bacula/tape-notify.sh /usr/local/bin/tape-notify.sh
 ### 1.5 Enable `udev` Auto-Insertion & Hourly Watermark Timer
 
 ```bash
-sudo cp deploy/udev/99-lto9-archvault.rules /etc/udev/rules.d/
-sudo cp deploy/systemd/archvault-tape-agent@.service /etc/systemd/system/
-sudo cp deploy/systemd/archvault-watermark.service /etc/systemd/system/
-sudo cp deploy/systemd/archvault-watermark.timer /etc/systemd/system/
+sudo cp deploy/udev/99-lto9-amberindex.rules /etc/udev/rules.d/
+sudo cp deploy/systemd/amberindex-tape-agent@.service /etc/systemd/system/
+sudo cp deploy/systemd/amberindex-watermark.service /etc/systemd/system/
+sudo cp deploy/systemd/amberindex-watermark.timer /etc/systemd/system/
 
 sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo systemctl daemon-reload
-sudo systemctl enable --now archvault-watermark.timer
+sudo systemctl enable --now amberindex-watermark.timer
 ```
 
 ### 1.6 Initialize Your First Dual-Copy Tape Pair
@@ -81,9 +81,9 @@ Blank/unformatted tapes are **always rejected** by full-auto `udev` (Invariant 4
 
 ```bash
 # Insert blank cartridge #1
-sudo /opt/archvault/.venv/bin/archctl tape init ARC-001A --pair ARC-001
+sudo /opt/amberindex/.venv/bin/amberctl tape init ARC-001A --pair ARC-001
 # Eject, insert blank cartridge #2
-sudo /opt/archvault/.venv/bin/archctl tape init ARC-001B --pair ARC-001
+sudo /opt/amberindex/.venv/bin/amberctl tape init ARC-001B --pair ARC-001
 ```
 
 ---
@@ -97,15 +97,15 @@ a dedicated Debian/Ubuntu Proxmox LXC container (Mode B):
 
 1. **PostgreSQL 17 + `pgvector`**:
    - Install `postgresql-17` and `postgresql-17-pgvector`.
-   - Create database `archvault` and role `archvault`.
+   - Create database `amberindex` and role `amberindex`.
    - Apply schema:
      ```bash
-     /opt/archvault/.venv/bin/archctl migrate
+     /opt/amberindex/.venv/bin/amberctl migrate
      ```
 2. **Meilisearch v1.13+**:
    - Configure `MEILI_MASTER_KEY` and `MEILI_NO_ANALYTICS=true`.
 3. **Apache Tika Server (`127.0.0.1:9998`, `skipOcr: true`)**:
-   - Launch with `-h 127.0.0.1 -p 9998 -c /etc/archvault/tika-config.xml` (copied from
+   - Launch with `-h 127.0.0.1 -p 9998 -c /etc/amberindex/tika-config.xml` (copied from
      `deploy/tika/tika-config.xml`).
 4. **ntfy**:
    - Run self-hosted `ntfy serve` on internal LAN/VPN.
@@ -117,22 +117,22 @@ a dedicated Debian/Ubuntu Proxmox LXC container (Mode B):
 ### 2.2 Enable Python Workers & Daily Catalog Backup Timer
 
 ```bash
-sudo useradd --system --home /opt/archvault --shell /usr/sbin/nologin archvault
-sudo cp deploy/systemd/archvault-worker-stage1.service /etc/systemd/system/
-sudo cp deploy/systemd/archvault-worker-stage2-ai.service /etc/systemd/system/
-sudo cp deploy/systemd/archvault-projector.service /etc/systemd/system/
-sudo cp deploy/systemd/archvault-pg-backup.service /etc/systemd/system/
-sudo cp deploy/systemd/archvault-pg-backup.timer /etc/systemd/system/
+sudo useradd --system --home /opt/amberindex --shell /usr/sbin/nologin amberindex
+sudo cp deploy/systemd/amberindex-worker-stage1.service /etc/systemd/system/
+sudo cp deploy/systemd/amberindex-worker-stage2-ai.service /etc/systemd/system/
+sudo cp deploy/systemd/amberindex-projector.service /etc/systemd/system/
+sudo cp deploy/systemd/amberindex-pg-backup.service /etc/systemd/system/
+sudo cp deploy/systemd/amberindex-pg-backup.timer /etc/systemd/system/
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now \
-  archvault-worker-stage1.service \
-  archvault-worker-stage2-ai.service \
-  archvault-projector.service \
-  archvault-pg-backup.timer
+  amberindex-worker-stage1.service \
+  amberindex-worker-stage2-ai.service \
+  amberindex-projector.service \
+  amberindex-pg-backup.timer
 ```
 
-> **Zero-Egress AI Isolation:** `archvault-worker-stage2-ai.service` enforces `IPAddressDeny=any`
+> **Zero-Egress AI Isolation:** `amberindex-worker-stage2-ai.service` enforces `IPAddressDeny=any`
 > with `IPAddressAllow` limited strictly to loopback and RFC1918 private LAN/VLAN addresses. Pair
 > this with Proxmox firewall egress rules on the Qwen 4 host/VLAN so neither the AI worker nor the
 > Qwen 4 inference server has any outbound internet route.
@@ -141,12 +141,16 @@ sudo systemctl enable --now \
 
 ## 3. Disaster Recovery Checklist
 
-1. **Daily PostgreSQL Dump**: `archvault-pg-backup.timer` writes zstd-compressed custom dumps to
-   `/var/backups/archvault/` at `02:30` daily for Bacula Track 1 (`BAC-xxx`) pickup.
+1. **Daily PostgreSQL Dump**: `amberindex-pg-backup.timer` writes zstd-compressed custom dumps to
+   `/var/backups/amberindex/` at `02:30` daily for Bacula Track 1 (`BAC-xxx`) pickup.
 2. **Online Proxies**: `/mnt/nas_artifacts` is included in Bacula Track 1 FileSet so thumbnails and
    VLM proxies survive NAS failure.
 3. **Self-Healing Tapes**: Every LTFS tape carries `/_catalog/<volume_id>.manifest.jsonl.zst` and
-   `/_catalog/SHA256SUMS` (Invariant 7), enabling full catalog reconstruction even if both
-   PostgreSQL and Bacula catalogs are lost.
-4. **Meilisearch Rebuild**: At any time, run `archctl reindex --full` to rebuild `archive_files`
+   `/_catalog/SHA256SUMS` (Invariant 7). To reconstruct the PostgreSQL catalog directly from a
+   mounted tape after catastrophic catalog loss, run:
+   ```bash
+   /opt/amberindex/.venv/bin/amberctl tape import-manifest /mnt/ltfs
+   /opt/amberindex/.venv/bin/amberctl reindex --full
+   ```
+4. **Meilisearch Rebuild**: At any time, run `amberctl reindex --full` to rebuild `archive_files`
    purely from PostgreSQL SoT.

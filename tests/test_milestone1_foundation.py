@@ -9,21 +9,21 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from archvault.config import ArchvaultConfig, Qwen4Config, WatermarkConfig, load_config
-from archvault.db import (
+from amberindex.config import AmberindexConfig, Qwen4Config, WatermarkConfig, load_config
+from amberindex.db import (
     Database,
     apply_object_privacy_tier,
     default_migrations_dir,
 )
-from archvault.policy import PrivacyTier
+from amberindex.policy import PrivacyTier
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestConfigLoader:
     def test_load_example_config_yaml(self) -> None:
-        cfg = load_config(REPO_ROOT / "deploy" / "config" / "archvault.example.yaml", env={})
-        assert isinstance(cfg, ArchvaultConfig)
+        cfg = load_config(REPO_ROOT / "deploy" / "config" / "amberindex.example.yaml", env={})
+        assert isinstance(cfg, AmberindexConfig)
         assert cfg.paths.staging_root == Path("/mnt/tape_staging")
         assert cfg.tika.url == "http://127.0.0.1:9998"
         assert cfg.tika.skip_ocr is True
@@ -36,12 +36,12 @@ class TestConfigLoader:
 
     def test_env_overrides_yaml_values(self) -> None:
         cfg = load_config(
-            REPO_ROOT / "deploy" / "config" / "archvault.example.yaml",
+            REPO_ROOT / "deploy" / "config" / "amberindex.example.yaml",
             env={
-                "ARCHVAULT_DATABASE__DSN": "postgresql://u:p@127.0.0.1:5432/testdb",
-                "ARCHVAULT_MEILISEARCH__API_KEY": "super-secret-key",
-                "ARCHVAULT_POLICY_FILE": "/tmp/custom-policy.yaml",
-                "ARCHVAULT_NTFY__ENABLED": "false",
+                "AMBERINDEX_DATABASE__DSN": "postgresql://u:p@127.0.0.1:5432/testdb",
+                "AMBERINDEX_MEILISEARCH__API_KEY": "super-secret-key",
+                "AMBERINDEX_POLICY_FILE": "/tmp/custom-policy.yaml",
+                "AMBERINDEX_NTFY__ENABLED": "false",
             },
         )
         assert cfg.database.dsn == "postgresql://u:p@127.0.0.1:5432/testdb"
@@ -145,8 +145,8 @@ class TestMilestone1Artifacts:
         )
 
         # AI network MUST be strictly internal (zero outbound internet routing)
-        assert networks["archvault_ai_internal"]["internal"] is True
-        assert services["worker-stage2-ai"]["networks"] == ["archvault_ai_internal"]
+        assert networks["amberindex_ai_internal"]["internal"] is True
+        assert services["worker-stage2-ai"]["networks"] == ["amberindex_ai_internal"]
 
 
 class _FakeCursor:
@@ -184,7 +184,7 @@ class TestDatabaseHelpers:
         assert (mig_dir / "001_initial_schema.sql").is_file()
 
     def test_database_from_config_lazy_pool(self) -> None:
-        cfg = load_config(REPO_ROOT / "deploy" / "config" / "archvault.example.yaml", env={})
+        cfg = load_config(REPO_ROOT / "deploy" / "config" / "amberindex.example.yaml", env={})
         db = Database.from_config(cfg.database, open_pool=False)
         assert db.dsn == cfg.database.dsn
 

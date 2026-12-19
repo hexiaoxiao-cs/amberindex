@@ -1,0 +1,13 @@
+[Unit]
+Description=AmberIndex LTO-9 Full-Auto Tape Insertion Handler (%i)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl tape run-once
+TimeoutStartSec=0
+StandardOutput=journal
+StandardError=journal

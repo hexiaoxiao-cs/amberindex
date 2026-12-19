@@ -1,0 +1,6 @@
+# AmberIndex HPE LTO-9 udev auto-insertion trigger
+# Install to: /etc/udev/rules.d/99-lto9-amberindex.rules
+# Reload with: udevadm control --reload-rules && udevadm trigger
+
+ACTION=="change", SUBSYSTEM=="scsi_tape", KERNEL=="nst0", ENV{DISK_MEDIA_CHANGE}=="1", TAG+="systemd", ENV{SYSTEMD_WANTS}="amberindex-tape-agent@%k.service"
+ACTION=="change", SUBSYSTEM=="scsi_generic", KERNEL=="sg2", ENV{DISK_MEDIA_CHANGE}=="1", TAG+="systemd", ENV{SYSTEMD_WANTS}="amberindex-tape-agent@%k.service"

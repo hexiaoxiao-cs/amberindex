@@ -1,0 +1,11 @@
+[Unit]
+Description=AmberIndex Dynamic 90%% Staging Watermark & Dual-Copy Eviction Check
+After=network-online.target local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl watermark
+StandardOutput=journal
+StandardError=journal

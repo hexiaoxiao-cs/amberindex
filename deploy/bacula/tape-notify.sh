@@ -7,8 +7,8 @@ set -euo pipefail
 
 PRIORITY="${1:-default}"
 TITLE="${2:-Bacula Tape Notification}"
-NTFY_URL="${ARCHVAULT_NTFY_URL:-http://127.0.0.1:8090}"
-NTFY_TOPIC="${ARCHVAULT_NTFY_TOPIC:-archvault-tape}"
+NTFY_URL="${AMBERINDEX_NTFY_URL:-http://127.0.0.1:8090}"
+NTFY_TOPIC="${AMBERINDEX_NTFY_TOPIC:-amberindex-tape}"
 BODY="$(cat || true)"
 
 if [ -z "${BODY}" ]; then
@@ -29,8 +29,8 @@ CURL_ARGS=(
   --data-binary "${BODY}"
 )
 
-if [ -n "${ARCHVAULT_NTFY_TOKEN:-}" ]; then
-  CURL_ARGS+=(-H "Authorization: Bearer ${ARCHVAULT_NTFY_TOKEN}")
+if [ -n "${AMBERINDEX_NTFY_TOKEN:-}" ]; then
+  CURL_ARGS+=(-H "Authorization: Bearer ${AMBERINDEX_NTFY_TOKEN}")
 fi
 
 curl "${CURL_ARGS[@]}" "${NTFY_URL%/}/${NTFY_TOPIC#/}" >/dev/null

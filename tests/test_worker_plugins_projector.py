@@ -10,24 +10,24 @@ import httpx
 import pytest
 from PIL import Image
 
-from archvault.catalog import InMemoryCatalogStore
-from archvault.config import ArchvaultConfig
-from archvault.plugins.base import ExtractionContext, PluginRegistry
-from archvault.plugins.exiftool_plugin import ExifToolPlugin
-from archvault.plugins.proxy_plugin import ProxyPlugin
-from archvault.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
-from archvault.plugins.tika_plugin import TikaPlugin
-from archvault.policy import TIER0_SAFE_SEARCH_FIELDS, PrivacyTier, load_policy
-from archvault.projector import InMemorySearchIndexClient, MeilisearchProjector
-from archvault.scanner import Scanner, compute_sha256
-from archvault.worker import Worker
+from amberindex.catalog import InMemoryCatalogStore
+from amberindex.config import AmberindexConfig
+from amberindex.plugins.base import ExtractionContext, PluginRegistry
+from amberindex.plugins.exiftool_plugin import ExifToolPlugin
+from amberindex.plugins.proxy_plugin import ProxyPlugin
+from amberindex.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
+from amberindex.plugins.tika_plugin import TikaPlugin
+from amberindex.policy import TIER0_SAFE_SEARCH_FIELDS, PrivacyTier, load_policy
+from amberindex.projector import InMemorySearchIndexClient, MeilisearchProjector
+from amberindex.scanner import Scanner, compute_sha256
+from amberindex.worker import Worker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
 
 
-def _make_config(tmp_path: Path) -> ArchvaultConfig:
-    cfg = ArchvaultConfig()
+def _make_config(tmp_path: Path) -> AmberindexConfig:
+    cfg = AmberindexConfig()
     cfg.paths.nas_hot_root = tmp_path / "nas_hot"
     cfg.paths.staging_root = tmp_path / "staging"
     cfg.paths.artifacts_root = tmp_path / "artifacts"

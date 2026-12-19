@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from archvault.policy import (
+from amberindex.policy import (
     TIER0_SAFE_SEARCH_FIELDS,
     PolicyConfig,
     PrivacyPolicy,
@@ -211,7 +211,7 @@ class TestTier2AllowlistAndMimeRules:
             "papers/attention_is_all_you_need.pdf",
             "books/sicp.epub",
             "notes/homelab/lto9_architecture.md",
-            "projects/archvault/src/archvault/policy.py",
+            "projects/amberindex/src/amberindex/policy.py",
             # Adjacent lookalike directory/file names that MUST NOT falsely trigger Tier 0
             "photos/taxi/manhattan.jpg",
             "photos/healthy_recipes/ramen.jpg",

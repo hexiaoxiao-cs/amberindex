@@ -1,0 +1,19 @@
+[Unit]
+Description=AmberIndex Stage 3 Meilisearch Hybrid Projector Worker
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amberindex
+Group=amberindex
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/python -m amberindex.projector
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

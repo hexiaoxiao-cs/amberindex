@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "archvault"
+name = "amberindex"
 version = "0.1.0"
 description = "Cold archive, dual-track LTO-9 automation, and multimodal search foundation"
 readme = "README.md"
@@ -24,7 +24,8 @@ dependencies = [
 ]
 
 [project.scripts]
-archctl = "archvault.cli:app"
+amberctl = "amberindex.cli:app"
+amberindex = "amberindex.cli:app"
 
 [dependency-groups]
 dev = [
@@ -33,7 +34,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/archvault"]
+packages = ["src/amberindex"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from archvault.catalog import InMemoryCatalogStore
-from archvault.policy import PrivacyTier, load_policy
-from archvault.scanner import Scanner, compute_sha256
+from amberindex.catalog import InMemoryCatalogStore
+from amberindex.policy import PrivacyTier, load_policy
+from amberindex.scanner import Scanner, compute_sha256
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"

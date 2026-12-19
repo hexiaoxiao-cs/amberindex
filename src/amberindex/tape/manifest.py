@@ -1,0 +1,393 @@
+"""Self-healing tape catalog manifest exporter, verifier, and disaster-recovery importer.
+
+Invariant 7:
+    Before unmounting any LTFS tape, export that tape's complete catalog slice
+    (`objects`, `locations`, `enrichments`, `object_relations`) as
+    `/_catalog/<volume_id>.manifest.jsonl.zst` plus `/_catalog/SHA256SUMS`.
+
+`import_tape_manifest` completes the self-healing round-trip by verifying `SHA256SUMS` and
+reconstructing PostgreSQL catalog state directly from a mounted tape or standalone manifest.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import zstandard as zstd
+
+from amberindex.catalog import CatalogStore
+from amberindex.policy import PrivacyTier, normalize_rel_path
+from amberindex.scanner import compute_sha256
+
+_ARC_PAIR_RE = re.compile(r"^(ARC-\d{3,})[AB]$")
+
+
+class ManifestVerificationError(RuntimeError):
+    """Raised when a tape manifest or its `_catalog/SHA256SUMS` fails verification."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestExportResult:
+    volume_id: str
+    manifest_path: Path
+    sha256sums_path: Path
+    manifest_sha256: str
+    record_counts: dict[str, int]
+    checksummed_files: int
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestImportResult:
+    volume_id: str
+    objects_imported: int
+    locations_imported: int
+    enrichments_imported: int
+    relations_imported: int
+    relations_skipped: int
+    checksums_verified: bool
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _parse_optional_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        return datetime.fromisoformat(value)
+    return None
+
+
+def export_tape_manifest(
+    store: CatalogStore,
+    *,
+    volume_id: str,
+    ltfs_mountpoint: str | Path,
+) -> ManifestExportResult:
+    """Export `<mount>/_catalog/<volume_id>.manifest.jsonl.zst` and `_catalog/SHA256SUMS`."""
+    mount = Path(ltfs_mountpoint).resolve()
+    catalog_dir = mount / "_catalog"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    slice_data = store.export_volume_catalog_slice(volume_id)
+    manifest_filename = f"{volume_id}.manifest.jsonl.zst"
+    manifest_path = catalog_dir / manifest_filename
+
+    counts = {
+        "objects": len(slice_data["objects"]),
+        "locations": len(slice_data["locations"]),
+        "enrichments": len(slice_data["enrichments"]),
+        "object_relations": len(slice_data["object_relations"]),
+    }
+
+    compressor = zstd.ZstdCompressor(level=3)
+    with manifest_path.open("wb") as raw_fh, compressor.stream_writer(raw_fh) as zfh:
+        header = {
+            "record_type": "header",
+            "schema_version": 1,
+            "volume_id": volume_id,
+            "exported_at": datetime.now(UTC).isoformat(),
+            "counts": counts,
+        }
+        zfh.write((json.dumps(header, default=_json_default) + "\n").encode("utf-8"))
+
+        for record_type, key in (
+            ("object", "objects"),
+            ("location", "locations"),
+            ("enrichment", "enrichments"),
+            ("object_relation", "object_relations"),
+        ):
+            for row in slice_data[key]:
+                line = json.dumps(
+                    {"record_type": record_type, "data": row},
+                    default=_json_default,
+                    sort_keys=True,
+                )
+                zfh.write((line + "\n").encode("utf-8"))
+
+    # Build `_catalog/SHA256SUMS` covering the manifest and all batch files on tape.
+    checksum_entries: list[tuple[str, str]] = []
+    manifest_sha = compute_sha256(manifest_path)
+    checksum_entries.append((manifest_sha, f"_catalog/{manifest_filename}"))
+
+    batches_dir = mount / "batches"
+    if batches_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(batches_dir):
+            dirnames[:] = sorted(dirnames)
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                if not fpath.is_file():
+                    continue
+                rel = normalize_rel_path(fpath.relative_to(mount))
+                checksum_entries.append((compute_sha256(fpath), rel))
+
+    sha256sums_path = catalog_dir / "SHA256SUMS"
+    with sha256sums_path.open("w", encoding="utf-8") as fh:
+        for digest, rel in checksum_entries:
+            fh.write(f"{digest}  {rel}\n")
+
+    return ManifestExportResult(
+        volume_id=volume_id,
+        manifest_path=manifest_path,
+        sha256sums_path=sha256sums_path,
+        manifest_sha256=manifest_sha,
+        record_counts=counts,
+        checksummed_files=len(checksum_entries),
+    )
+
+
+def read_tape_manifest(manifest_path: str | Path) -> list[dict[str, Any]]:
+    """Decompress and parse a `.manifest.jsonl.zst` file into records."""
+    path = Path(manifest_path)
+    decompressor = zstd.ZstdDecompressor()
+    with path.open("rb") as raw_fh, decompressor.stream_reader(raw_fh) as reader:
+        raw_bytes = reader.read()
+    lines = [line for line in raw_bytes.decode("utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in lines]
+
+
+def verify_tape_manifest(ltfs_mountpoint: str | Path, volume_id: str) -> bool:
+    """Verify `_catalog/SHA256SUMS` and parseability of `<volume_id>.manifest.jsonl.zst`."""
+    mount = Path(ltfs_mountpoint).resolve()
+    catalog_dir = mount / "_catalog"
+    sums_path = catalog_dir / "SHA256SUMS"
+    manifest_rel = f"_catalog/{volume_id}.manifest.jsonl.zst"
+
+    if not sums_path.is_file():
+        return False
+
+    saw_manifest = False
+    for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            return False
+        expected_sha, rel_path = parts
+        target = mount / rel_path
+        if not target.is_file():
+            return False
+        if compute_sha256(target) != expected_sha:
+            return False
+        if rel_path == manifest_rel:
+            saw_manifest = True
+
+    if not saw_manifest:
+        return False
+
+    records = read_tape_manifest(mount / manifest_rel)
+    return bool(records and records[0].get("record_type") == "header")
+
+
+def _resolve_manifest_and_mount(
+    *,
+    manifest_path: str | Path | None,
+    ltfs_mountpoint: str | Path | None,
+    volume_id: str | None,
+) -> tuple[Path, Path | None]:
+    if manifest_path is not None:
+        p = Path(manifest_path).resolve()
+        if p.is_file():
+            mount = p.parent.parent if p.parent.name == "_catalog" else None
+            return p, mount
+        if p.is_dir():
+            ltfs_mountpoint = p
+
+    if ltfs_mountpoint is None:
+        raise FileNotFoundError("Provide either `manifest_path` or `ltfs_mountpoint`.")
+
+    base = Path(ltfs_mountpoint).resolve()
+    catalog_dir = base / "_catalog" if (base / "_catalog").is_dir() else base
+    mount_root = base if (base / "_catalog").is_dir() else (
+        base.parent if base.name == "_catalog" else None
+    )
+
+    if volume_id is not None:
+        candidate = catalog_dir / f"{volume_id}.manifest.jsonl.zst"
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Manifest file not found: {candidate}")
+        return candidate, mount_root
+
+    candidates = sorted(catalog_dir.glob("*.manifest.jsonl.zst"))
+    if not candidates:
+        raise FileNotFoundError(f"No *.manifest.jsonl.zst found under {catalog_dir}")
+    if len(candidates) > 1:
+        raise ValueError(
+            f"Multiple manifests found under {catalog_dir}; specify `volume_id` explicitly."
+        )
+    return candidates[0], mount_root
+
+
+def import_tape_manifest(
+    store: CatalogStore,
+    *,
+    manifest_path: str | Path | None = None,
+    ltfs_mountpoint: str | Path | None = None,
+    volume_id: str | None = None,
+    pair_id: str | None = None,
+    verify_checksums: bool = True,
+) -> ManifestImportResult:
+    """Reconstruct PostgreSQL catalog state from a self-healing tape manifest (DR recovery).
+
+    Enforces:
+    - Optional full `_catalog/SHA256SUMS` integrity check before importing.
+    - Invariant 5: never imports enrichments for Tier 0 objects (even from crafted manifests).
+    - Idempotent upserts preserving exact O(1) `.tar` `data_offset` and `verified_at` fields.
+    """
+    resolved_manifest, mount_root = _resolve_manifest_and_mount(
+        manifest_path=manifest_path,
+        ltfs_mountpoint=ltfs_mountpoint,
+        volume_id=volume_id,
+    )
+
+    records = read_tape_manifest(resolved_manifest)
+    if not records or records[0].get("record_type") != "header":
+        raise ManifestVerificationError(
+            f"Invalid manifest header in {resolved_manifest}"
+        )
+
+    header = records[0]
+    resolved_vol_id = volume_id or str(header.get("volume_id") or "")
+    if not resolved_vol_id:
+        raise ManifestVerificationError(
+            f"Manifest header missing `volume_id`: {resolved_manifest}"
+        )
+
+    checksums_verified = False
+    if verify_checksums:
+        if mount_root is None or not (mount_root / "_catalog" / "SHA256SUMS").is_file():
+            raise ManifestVerificationError(
+                "Cannot verify tape checksums: `_catalog/SHA256SUMS` not found alongside "
+                f"{resolved_manifest}. Pass verify_checksums=False to import standalone manifest."
+            )
+        if not verify_tape_manifest(mount_root, resolved_vol_id):
+            raise ManifestVerificationError(
+                f"SHA256SUMS verification failed for volume {resolved_vol_id!r} at {mount_root}"
+            )
+        checksums_verified = True
+
+    # Ensure cold tape volume exists in `volumes`
+    if store.get_volume(resolved_vol_id) is None:
+        inferred_pair = pair_id
+        if inferred_pair is None:
+            match = _ARC_PAIR_RE.match(resolved_vol_id)
+            if match:
+                inferred_pair = match.group(1)
+        store.register_volume(
+            volume_id=resolved_vol_id,
+            pair_id=inferred_pair,
+            driver="ltfs",
+            tier="cold",
+            status="offline",
+            meta={"recovered_from_manifest": resolved_manifest.name},
+        )
+
+    object_rows: list[dict[str, Any]] = []
+    location_rows: list[dict[str, Any]] = []
+    enrichment_rows: list[dict[str, Any]] = []
+    relation_rows: list[dict[str, Any]] = []
+
+    for rec in records[1:]:
+        rtype = rec.get("record_type")
+        data = rec.get("data")
+        if not isinstance(data, dict):
+            continue
+        if rtype == "object":
+            object_rows.append(data)
+        elif rtype == "location":
+            location_rows.append(data)
+        elif rtype == "enrichment":
+            enrichment_rows.append(data)
+        elif rtype == "object_relation":
+            relation_rows.append(data)
+
+    imported_shas: set[str] = set()
+    for row in object_rows:
+        sha = str(row["sha256"])
+        store.upsert_object(
+            sha256=sha,
+            size_bytes=int(row["size_bytes"]),
+            mime_type=str(row["mime_type"]),
+            privacy_tier=PrivacyTier(int(row["privacy_tier"])),
+        )
+        imported_shas.add(sha)
+
+    locations_imported = 0
+    for row in location_rows:
+        vol_id = str(row.get("volume_id") or resolved_vol_id)
+        if store.get_volume(vol_id) is None:
+            store.register_volume(volume_id=vol_id, driver="ltfs", tier="cold", status="offline")
+        store.upsert_location(
+            sha256=str(row["sha256"]),
+            volume_id=vol_id,
+            container_path=str(row.get("container_path") or ""),
+            rel_path=str(row["rel_path"]),
+            data_offset=int(row["data_offset"]) if row.get("data_offset") is not None else None,
+            data_size=int(row["data_size"]) if row.get("data_size") is not None else None,
+            codec=str(row.get("codec") or "none"),
+            mtime=_parse_optional_datetime(row.get("mtime")),
+            batch_id=str(row["batch_id"]) if row.get("batch_id") is not None else None,
+            verified_at=_parse_optional_datetime(row.get("verified_at")),
+            state=str(row.get("state") or "active"),
+        )
+        locations_imported += 1
+
+    enrichments_imported = 0
+    for row in enrichment_rows:
+        sha = str(row["sha256"])
+        obj = store.get_object(sha)
+        if obj is None or PrivacyTier(int(obj["privacy_tier"])) == PrivacyTier.TIER0_BLACKLIST:
+            continue
+        store.upsert_enrichment(
+            sha256=sha,
+            plugin_name=str(row["plugin_name"]),
+            plugin_version=int(row["plugin_version"]),
+            payload=dict(row.get("payload") or {}),
+            model_id=str(row["model_id"]) if row.get("model_id") is not None else None,
+            prompt_hash=str(row["prompt_hash"]) if row.get("prompt_hash") is not None else None,
+            token_usage=(
+                dict(row["token_usage"]) if isinstance(row.get("token_usage"), dict) else None
+            ),
+        )
+        enrichments_imported += 1
+
+    relations_imported = 0
+    relations_skipped = 0
+    for row in relation_rows:
+        src_sha = str(row["source_sha256"])
+        dst_sha = str(row["derived_sha256"])
+        if store.get_object(src_sha) is None or store.get_object(dst_sha) is None:
+            relations_skipped += 1
+            continue
+        store.upsert_relation(
+            source_sha256=src_sha,
+            derived_sha256=dst_sha,
+            relation_type=str(row["relation_type"]),
+            params=dict(row.get("params") or {}),
+        )
+        relations_imported += 1
+
+    for sha in sorted(imported_shas):
+        store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+
+    return ManifestImportResult(
+        volume_id=resolved_vol_id,
+        objects_imported=len(imported_shas),
+        locations_imported=locations_imported,
+        enrichments_imported=enrichments_imported,
+        relations_imported=relations_imported,
+        relations_skipped=relations_skipped,
+        checksums_verified=checksums_verified,
+    )

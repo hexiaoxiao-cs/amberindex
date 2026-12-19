@@ -3,19 +3,19 @@ services:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-archvault}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-archvault-dev-password}
-      POSTGRES_DB: ${POSTGRES_DB:-archvault}
+      POSTGRES_USER: ${POSTGRES_USER:-amberindex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-amberindex-dev-password}
+      POSTGRES_DB: ${POSTGRES_DB:-amberindex}
     ports:
-      - "${ARCHVAULT_BIND_ADDR:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+      - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
     networks:
-      - archvault_net
-      - archvault_ai_internal
+      - amberindex_net
+      - amberindex_ai_internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-archvault} -d ${POSTGRES_DB:-archvault}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-amberindex} -d ${POSTGRES_DB:-amberindex}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -24,15 +24,15 @@ services:
     image: getmeili/meilisearch:v1.13
     restart: unless-stopped
     environment:
-      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-archvault-dev-master-key-16chars}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-amberindex-dev-master-key-16chars}
       MEILI_ENV: production
       MEILI_NO_ANALYTICS: "true"
     ports:
-      - "${ARCHVAULT_BIND_ADDR:-127.0.0.1}:${MEILI_PORT:-7700}:7700"
+      - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${MEILI_PORT:-7700}:7700"
     volumes:
       - meili_data:/meili_data
     networks:
-      - archvault_net
+      - amberindex_net
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7700/health || wget -qO- http://127.0.0.1:7700/health"]
       interval: 10s
@@ -48,7 +48,7 @@ services:
     volumes:
       - ./deploy/tika/tika-config.xml:/etc/tika/tika-config.xml:ro
     networks:
-      - archvault_net
+      - amberindex_net
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9998/tika >/dev/null 2>&1 || curl -fsS http://127.0.0.1:9998/tika >/dev/null 2>&1"]
       interval: 15s
@@ -63,11 +63,11 @@ services:
       NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
       NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
     ports:
-      - "${ARCHVAULT_BIND_ADDR:-127.0.0.1}:${NTFY_PORT:-8090}:80"
+      - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${NTFY_PORT:-8090}:80"
     volumes:
       - ntfy_cache:/var/cache/ntfy
     networks:
-      - archvault_net
+      - amberindex_net
     healthcheck:
       test: ["CMD-SHELL", "wget -q --tries=1 http://127.0.0.1:80/v1/health -O - | grep -q '\"healthy\":true'"]
       interval: 15s
@@ -81,13 +81,13 @@ services:
       dockerfile: Dockerfile
     profiles: ["workers"]
     restart: unless-stopped
-    command: ["uv", "run", "python", "-m", "archvault.worker", "--stage", "1"]
+    command: ["uv", "run", "python", "-m", "amberindex.worker", "--stage", "1"]
     environment:
-      ARCHVAULT_CONFIG: /etc/archvault/archvault.yaml
-      ARCHVAULT_DATABASE__DSN: postgresql://${POSTGRES_USER:-archvault}:${POSTGRES_PASSWORD:-archvault-dev-password}@postgres:5432/${POSTGRES_DB:-archvault}
-      ARCHVAULT_TIKA__URL: http://tika:9998
+      AMBERINDEX_CONFIG: /etc/amberindex/amberindex.yaml
+      AMBERINDEX_DATABASE__DSN: postgresql://${POSTGRES_USER:-amberindex}:${POSTGRES_PASSWORD:-amberindex-dev-password}@postgres:5432/${POSTGRES_DB:-amberindex}
+      AMBERINDEX_TIKA__URL: http://tika:9998
     volumes:
-      - ./deploy/config:/etc/archvault:ro
+      - ./deploy/config:/etc/amberindex:ro
       - ${NAS_HOT_HOST_PATH:-./.data/nas_hot}:/mnt/nas_hot:ro
       - ${STAGING_HOST_PATH:-./.data/tape_staging}:/mnt/tape_staging:ro
       - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts
@@ -97,9 +97,9 @@ services:
       tika:
         condition: service_healthy
     networks:
-      - archvault_net
+      - amberindex_net
 
-  # STRICT NETWORK ISOLATION: AI worker attaches ONLY to `archvault_ai_internal` (`internal: true`)
+  # STRICT NETWORK ISOLATION: AI worker attaches ONLY to `amberindex_ai_internal` (`internal: true`)
   # so it has zero outbound internet routing and only reads lightweight online proxies.
   worker-stage2-ai:
     build:
@@ -107,20 +107,20 @@ services:
       dockerfile: Dockerfile
     profiles: ["workers"]
     restart: unless-stopped
-    command: ["uv", "run", "python", "-m", "archvault.worker", "--stage", "2"]
+    command: ["uv", "run", "python", "-m", "amberindex.worker", "--stage", "2"]
     environment:
-      ARCHVAULT_CONFIG: /etc/archvault/archvault.yaml
-      ARCHVAULT_DATABASE__DSN: postgresql://${POSTGRES_USER:-archvault}:${POSTGRES_PASSWORD:-archvault-dev-password}@postgres:5432/${POSTGRES_DB:-archvault}
-      ARCHVAULT_QWEN4__BASE_URL: ${QWEN4_BASE_URL:-http://qwen4.internal:8000/v1}
-      ARCHVAULT_QWEN4__API_KEY: ${QWEN4_API_KEY:-local-no-key}
+      AMBERINDEX_CONFIG: /etc/amberindex/amberindex.yaml
+      AMBERINDEX_DATABASE__DSN: postgresql://${POSTGRES_USER:-amberindex}:${POSTGRES_PASSWORD:-amberindex-dev-password}@postgres:5432/${POSTGRES_DB:-amberindex}
+      AMBERINDEX_QWEN4__BASE_URL: ${QWEN4_BASE_URL:-http://qwen4.internal:8000/v1}
+      AMBERINDEX_QWEN4__API_KEY: ${QWEN4_API_KEY:-local-no-key}
     volumes:
-      - ./deploy/config:/etc/archvault:ro
+      - ./deploy/config:/etc/amberindex:ro
       - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts:ro
     depends_on:
       postgres:
         condition: service_healthy
     networks:
-      - archvault_ai_internal
+      - amberindex_ai_internal
 
   worker-projector:
     build:
@@ -128,26 +128,26 @@ services:
       dockerfile: Dockerfile
     profiles: ["workers"]
     restart: unless-stopped
-    command: ["uv", "run", "python", "-m", "archvault.projector"]
+    command: ["uv", "run", "python", "-m", "amberindex.projector"]
     environment:
-      ARCHVAULT_CONFIG: /etc/archvault/archvault.yaml
-      ARCHVAULT_DATABASE__DSN: postgresql://${POSTGRES_USER:-archvault}:${POSTGRES_PASSWORD:-archvault-dev-password}@postgres:5432/${POSTGRES_DB:-archvault}
-      ARCHVAULT_MEILISEARCH__URL: http://meilisearch:7700
-      ARCHVAULT_MEILISEARCH__API_KEY: ${MEILI_MASTER_KEY:-archvault-dev-master-key-16chars}
+      AMBERINDEX_CONFIG: /etc/amberindex/amberindex.yaml
+      AMBERINDEX_DATABASE__DSN: postgresql://${POSTGRES_USER:-amberindex}:${POSTGRES_PASSWORD:-amberindex-dev-password}@postgres:5432/${POSTGRES_DB:-amberindex}
+      AMBERINDEX_MEILISEARCH__URL: http://meilisearch:7700
+      AMBERINDEX_MEILISEARCH__API_KEY: ${MEILI_MASTER_KEY:-amberindex-dev-master-key-16chars}
     volumes:
-      - ./deploy/config:/etc/archvault:ro
+      - ./deploy/config:/etc/amberindex:ro
     depends_on:
       postgres:
         condition: service_healthy
       meilisearch:
         condition: service_healthy
     networks:
-      - archvault_net
+      - amberindex_net
 
 networks:
-  archvault_net:
+  amberindex_net:
     driver: bridge
-  archvault_ai_internal:
+  amberindex_ai_internal:
     driver: bridge
     internal: true
 

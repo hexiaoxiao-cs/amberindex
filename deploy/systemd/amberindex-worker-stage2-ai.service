@@ -1,0 +1,25 @@
+[Unit]
+Description=AmberIndex Stage 2 Async Local AI Worker (Qwen 4 - Zero Internet Egress)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amberindex
+Group=amberindex
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/python -m amberindex.worker --stage 2
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Defense-in-depth systemd egress lockdown: allow ONLY loopback and RFC1918 private LAN/VLAN
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=10.0.0.0/8
+IPAddressAllow=172.16.0.0/12
+IPAddressAllow=192.168.0.0/16
+
+[Install]
+WantedBy=multi-user.target

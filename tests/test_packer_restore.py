@@ -8,13 +8,19 @@ from pathlib import Path
 
 import pytest
 
-from archvault.catalog import InMemoryCatalogStore
-from archvault.packer import TarPacker, stage_path
-from archvault.policy import load_policy
-from archvault.scanner import compute_sha256
-from archvault.tape import restore as restore_module
-from archvault.tape.manifest import export_tape_manifest, read_tape_manifest, verify_tape_manifest
-from archvault.tape.restore import ElevatorRestorer, RestoreChecksumError
+from amberindex.catalog import InMemoryCatalogStore
+from amberindex.packer import TarPacker, stage_path
+from amberindex.policy import load_policy
+from amberindex.scanner import compute_sha256
+from amberindex.tape import restore as restore_module
+from amberindex.tape.manifest import (
+    ManifestVerificationError,
+    export_tape_manifest,
+    import_tape_manifest,
+    read_tape_manifest,
+    verify_tape_manifest,
+)
+from amberindex.tape.restore import ElevatorRestorer, RestoreChecksumError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
@@ -43,7 +49,7 @@ def test_tar_packer_records_exact_offset_data_for_raw_seek_extraction(
     )
     payloads = {
         "projects/alpha/README.md": b"# Alpha Project\nCold archive test.\n",
-        "projects/alpha/main.py": b"print('hello archvault')\n" * 200,
+        "projects/alpha/main.py": b"print('hello amberindex')\n" * 200,
         "photos/2026/a.bin": bytes(range(256)) * 50,
         "photos/2026/empty.txt": b"",
         long_path: b"PAX-LONG-PATH-PAYLOAD-VERIFIED-1234567890",
@@ -237,3 +243,78 @@ def test_manifest_export_and_self_healing_verification(tmp_path: Path, policy) -
     # Tampering with bundle file MUST break SHA256SUMS verification
     batch_file.write_bytes(b"TAMPERED-TAR-BYTES!")
     assert verify_tape_manifest(ltfs_mount, "ARC-001A") is False
+
+
+def test_self_healing_manifest_import_roundtrip_and_tamper_protection(
+    tmp_path: Path, policy
+) -> None:
+    """Exports manifest, wipes DB completely, imports manifest, and restores files via O(1) seek."""
+    src = tmp_path / "src_photos"
+    src.mkdir()
+    (src / "kyoto.jpg").write_bytes(b"\xff\xd8\xff\xe0KYOTO-SELF-HEALING-BYTES" * 100)
+    (src / "notes.md").write_text("# Disaster Recovery Note\n", encoding="utf-8")
+
+    ltfs_mount = tmp_path / "mnt_ltfs"
+    store1 = InMemoryCatalogStore()
+    staged = stage_path(
+        source_path=src,
+        staging_root=ltfs_mount,
+        pair_id="ARC-010",
+        store=store1,
+        policy=policy,
+        pack_small=True,
+        stage1_plugins=(),
+    )
+
+    store1.register_volume(volume_id="ARC-010A", pair_id="ARC-010", driver="ltfs", tier="cold")
+    now = datetime.now(UTC)
+    member_shas: list[str] = []
+    for loc in store1.list_locations_for_batch(staged.batch_id, volume_id="STAGING"):
+        store1.upsert_location(
+            sha256=loc["sha256"],
+            volume_id="ARC-010A",
+            container_path=loc["container_path"],
+            rel_path=loc["rel_path"],
+            data_offset=loc["data_offset"],
+            data_size=loc["data_size"],
+            batch_id=staged.batch_id,
+            verified_at=now,
+            state="active",
+        )
+        member_shas.append(str(loc["sha256"]))
+    store1.upsert_enrichment(
+        sha256=member_shas[0],
+        plugin_name="qwen4_understand",
+        plugin_version=1,
+        payload={"doc_type": "photo", "summary": "Recovered Kyoto photo"},
+    )
+
+    export_tape_manifest(store1, volume_id="ARC-010A", ltfs_mountpoint=ltfs_mount)
+
+    # Simulate total catalog loss: brand-new empty CatalogStore!
+    fresh_store = InMemoryCatalogStore()
+    imp = import_tape_manifest(fresh_store, ltfs_mountpoint=ltfs_mount)
+    assert imp.volume_id == "ARC-010A"
+    assert imp.checksums_verified is True
+    assert imp.objects_imported == 2
+    assert imp.locations_imported == 2
+    assert imp.enrichments_imported == 1
+    assert fresh_store.get_volume("ARC-010A")["pair_id"] == "ARC-010"
+
+    # O(1) seek restore works immediately from the reconstructed catalog!
+    restorer = ElevatorRestorer(fresh_store)
+    plan = restorer.plan_restore(member_shas, preferred_volume="ARC-010A")
+    restored_dir = tmp_path / "dr_restored"
+    report = restorer.restore_volume_items(
+        volume_root=ltfs_mount,
+        items=plan["ARC-010A"],
+        out_dir=restored_dir,
+    )
+    assert len(report.items) == 2
+    assert all(item.verified for item in report.items)
+
+    # Tampered batch tar MUST be rejected by `import_tape_manifest` when `verify_checksums=True`
+    bundle_file = staged.bundles[0].bundle_abs_path
+    bundle_file.write_bytes(b"CORRUPTED")
+    with pytest.raises(ManifestVerificationError, match="SHA256SUMS"):
+        import_tape_manifest(InMemoryCatalogStore(), ltfs_mountpoint=ltfs_mount)

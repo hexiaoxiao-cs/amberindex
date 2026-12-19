@@ -6,21 +6,21 @@ from pathlib import Path
 
 import pytest
 
-from archvault.catalog import InMemoryCatalogStore
-from archvault.config import ArchvaultConfig
-from archvault.notify import RecordingNotifier
-from archvault.packer import stage_path
-from archvault.policy import load_policy
-from archvault.tape.agent import TapeAgent
-from archvault.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
-from archvault.tape.driver import (
+from amberindex.catalog import InMemoryCatalogStore
+from amberindex.config import AmberindexConfig
+from amberindex.notify import RecordingNotifier
+from amberindex.packer import stage_path
+from amberindex.policy import load_policy
+from amberindex.tape.agent import TapeAgent
+from amberindex.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
+from amberindex.tape.driver import (
     DiskUsage,
     MockCartridge,
     MockTapeDriver,
     _parse_bconsole_job_status,
 )
-from archvault.tape.manifest import verify_tape_manifest
-from archvault.tape.watermark import BaculaUncopiedSummary, WatermarkMonitor
+from amberindex.tape.manifest import verify_tape_manifest
+from amberindex.tape.watermark import BaculaUncopiedSummary, WatermarkMonitor
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
@@ -37,8 +37,8 @@ class _FakeClock:
         self.now += seconds
 
 
-def _make_config(tmp_path: Path, *, abort_window: int = 30) -> ArchvaultConfig:
-    cfg = ArchvaultConfig()
+def _make_config(tmp_path: Path, *, abort_window: int = 30) -> AmberindexConfig:
+    cfg = AmberindexConfig()
     cfg.paths.nas_hot_root = tmp_path / "nas_hot"
     cfg.paths.staging_root = tmp_path / "staging"
     cfg.paths.artifacts_root = tmp_path / "artifacts"
@@ -80,11 +80,14 @@ def test_blank_tape_rejected_never_auto_formatted(tmp_path: Path) -> None:
     assert not any(c.startswith("stenc_on:") for c in driver.call_log)
     assert driver.loaded_cartridge is None  # ejected
     assert driver.encryption_status.enabled is False
-    assert any(m.priority == "high" and "archctl tape init" in m.message for m in notifier.messages)
+    assert any(
+        m.priority == "high" and "amberctl tape init" in m.message
+        for m in notifier.messages
+    )
 
 
 def test_30s_abort_window_cancels_auto_append(tmp_path: Path) -> None:
-    """Touching `/run/archvault/abort` during the 30s countdown safely aborts & ejects tape."""
+    """Touching `/run/amberindex/abort` during the 30s countdown safely aborts & ejects tape."""
     cfg = _make_config(tmp_path, abort_window=30)
     policy = load_policy(POLICY_PATH)
     store = InMemoryCatalogStore()
@@ -125,7 +128,7 @@ def test_30s_abort_window_cancels_auto_append(tmp_path: Path) -> None:
     )
     agent.manual_init_tape(volume_id="ARC-001A", pair_id="ARC-001")
 
-    # Trigger full-auto insertion; operator runs `archctl abort` at t=5s
+    # Trigger full-auto insertion; operator runs `amberctl abort` at t=5s
     res = agent.handle_tape_insertion()
     assert res.action == "aborted"
     assert res.aborted is True
@@ -249,7 +252,7 @@ def test_tape_capacity_93_percent_overflow_and_sealed_guards(tmp_path: Path) -> 
     agent = TapeAgent(store, driver, cfg, notifier)
     res_cap = agent.handle_tape_insertion()
     assert res_cap.action == "refused_capacity"
-    assert any("archctl tape seal ARC-002" in m.message for m in notifier.messages)
+    assert any("amberctl tape seal ARC-002" in m.message for m in notifier.messages)
 
     # Seal volume and verify sealed tape refuses writes
     store.update_volume_status("ARC-002A", "sealed")

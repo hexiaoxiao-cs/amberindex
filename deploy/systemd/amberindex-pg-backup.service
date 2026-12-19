@@ -1,0 +1,10 @@
+[Unit]
+Description=AmberIndex Daily PostgreSQL Catalog Backup (for Track 1 Bacula D2D2T Pickup)
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+ExecStart=/bin/sh -c 'mkdir -p /var/backups/amberindex && pg_dump --format=custom --compress=zstd --file=/var/backups/amberindex/amberindex-$(date +%%Y%%m%%d).dump amberindex && find /var/backups/amberindex -name "amberindex-*.dump" -mtime +14 -delete'
+StandardOutput=journal
+StandardError=journal

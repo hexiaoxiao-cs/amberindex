@@ -1,0 +1,252 @@
+"""Stage 1 online lightweight proxy generator (Pillow/libvips WebP + FFmpeg storyboard/audio)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Literal
+
+from PIL import Image, ImageOps
+
+from amberindex.plugins.base import (
+    ArtifactOutput,
+    ExtractionContext,
+    ExtractionResult,
+    mime_matches,
+)
+from amberindex.policy import PrivacyTier
+
+CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+
+
+def _default_run_cmd(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
+
+
+def _artifact_rel_path(sha256: str, filename: str) -> str:
+    return f"{sha256[:2]}/{sha256}/{filename}"
+
+
+class ProxyPlugin:
+    """Generates online proxy artifacts stored under `{artifacts_root}/{sha[:2]}/{sha}/`.
+
+    - Images -> `vlm_proxy_1024` (1024px WebP) + `thumb_webp` (320px WebP)
+    - Videos -> `storyboard_3x3` (3x3 tile WebP) + `audio_mono` (mono 16kHz opus if audio exists)
+    - PDFs   -> key page WebP rendering when `pdftoppm` is installed
+    """
+
+    name: str = "proxy"
+    version: int = 1
+    stage: Literal[1, 2] = 1
+    min_privacy_tier: int = int(PrivacyTier.TIER1_METADATA_ONLY)
+    mime_prefixes: tuple[str, ...] = ("image/", "video/", "application/pdf")
+
+    def __init__(
+        self,
+        *,
+        cmd_runner: CommandRunner | None = None,
+        ffmpeg_bin: str = "ffmpeg",
+        ffprobe_bin: str = "ffprobe",
+        pdftoppm_bin: str = "pdftoppm",
+    ) -> None:
+        self._run_cmd = cmd_runner or _default_run_cmd
+        self._ffmpeg = ffmpeg_bin
+        self._ffprobe = ffprobe_bin
+        self._pdftoppm = pdftoppm_bin
+
+    def _generate_image_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
+        assert ctx.source_path is not None
+        out_dir = ctx.artifacts_root / ctx.sha256[:2] / ctx.sha256
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        outputs: list[ArtifactOutput] = []
+        with Image.open(ctx.source_path) as img:
+            normalized = ImageOps.exif_transpose(img)
+            if normalized.mode not in ("RGB", "RGBA"):
+                normalized = normalized.convert("RGB")
+
+            for artifact_type, max_dim, quality in (
+                ("vlm_proxy_1024", 1024, 82),
+                ("thumb_webp", 320, 75),
+            ):
+                copy_img = normalized.copy()
+                copy_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                fname = f"{artifact_type}.webp"
+                dest = out_dir / fname
+                copy_img.save(dest, format="WEBP", quality=quality, method=4)
+                outputs.append(
+                    ArtifactOutput(
+                        artifact_type=artifact_type,
+                        rel_path=_artifact_rel_path(ctx.sha256, fname),
+                        size_bytes=dest.stat().st_size,
+                        meta={"width": copy_img.width, "height": copy_img.height, "format": "webp"},
+                    )
+                )
+        return outputs
+
+    def _has_audio_stream(self, source_path: Path) -> bool:
+        if not shutil.which(self._ffprobe) and self._run_cmd is _default_run_cmd:
+            return False
+        try:
+            proc = self._run_cmd(
+                [
+                    self._ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=index",
+                    "-of",
+                    "csv=p=0",
+                    str(source_path),
+                ]
+            )
+            return bool(proc.stdout.strip())
+        except Exception:
+            return False
+
+    def _generate_video_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
+        assert ctx.source_path is not None
+        if not shutil.which(self._ffmpeg) and self._run_cmd is _default_run_cmd:
+            return []
+
+        out_dir = ctx.artifacts_root / ctx.sha256[:2] / ctx.sha256
+        out_dir.mkdir(parents=True, exist_ok=True)
+        outputs: list[ArtifactOutput] = []
+
+        storyboard_name = "storyboard_3x3.webp"
+        storyboard_path = out_dir / storyboard_name
+        self._run_cmd(
+            [
+                self._ffmpeg,
+                "-y",
+                "-i",
+                str(ctx.source_path),
+                "-vf",
+                "fps=1/10,scale=340:-1,tile=3x3",
+                "-frames:v",
+                "1",
+                str(storyboard_path),
+            ]
+        )
+        if storyboard_path.is_file():
+            outputs.append(
+                ArtifactOutput(
+                    artifact_type="storyboard_3x3",
+                    rel_path=_artifact_rel_path(ctx.sha256, storyboard_name),
+                    size_bytes=storyboard_path.stat().st_size,
+                    meta={"grid": "3x3", "format": "webp"},
+                )
+            )
+
+        if self._has_audio_stream(ctx.source_path):
+            audio_name = "audio_mono.opus"
+            audio_path = out_dir / audio_name
+            self._run_cmd(
+                [
+                    self._ffmpeg,
+                    "-y",
+                    "-i",
+                    str(ctx.source_path),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "24k",
+                    str(audio_path),
+                ]
+            )
+            if audio_path.is_file():
+                outputs.append(
+                    ArtifactOutput(
+                        artifact_type="audio_mono",
+                        rel_path=_artifact_rel_path(ctx.sha256, audio_name),
+                        size_bytes=audio_path.stat().st_size,
+                        meta={"channels": 1, "sample_rate": 16000, "codec": "opus"},
+                    )
+                )
+
+        return outputs
+
+    def _generate_pdf_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
+        assert ctx.source_path is not None
+        if not shutil.which(self._pdftoppm) and self._run_cmd is _default_run_cmd:
+            return []
+
+        out_dir = ctx.artifacts_root / ctx.sha256[:2] / ctx.sha256
+        out_dir.mkdir(parents=True, exist_ok=True)
+        prefix = out_dir / "pdf_page"
+        self._run_cmd(
+            [
+                self._pdftoppm,
+                "-png",
+                "-r",
+                "120",
+                "-f",
+                "1",
+                "-l",
+                "1",
+                str(ctx.source_path),
+                str(prefix),
+            ]
+        )
+        png_candidates = sorted(out_dir.glob("pdf_page*.png"))
+        if not png_candidates:
+            return []
+
+        outputs: list[ArtifactOutput] = []
+        first_png = png_candidates[0]
+        try:
+            with Image.open(first_png) as img:
+                img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+                fname = "vlm_proxy_1024.webp"
+                dest = out_dir / fname
+                img.save(dest, format="WEBP", quality=82)
+                outputs.append(
+                    ArtifactOutput(
+                        artifact_type="vlm_proxy_1024",
+                        rel_path=_artifact_rel_path(ctx.sha256, fname),
+                        size_bytes=dest.stat().st_size,
+                        meta={"source": "pdf_page_1", "width": img.width, "height": img.height},
+                    )
+                )
+        finally:
+            for png in png_candidates:
+                png.unlink(missing_ok=True)
+        return outputs
+
+    def run(self, ctx: ExtractionContext) -> ExtractionResult:
+        if not ctx.policy.allows_proxy(ctx.privacy_tier):
+            return ExtractionResult(skipped=True, skip_reason="Tier 0 privacy blacklist")
+        if not mime_matches(ctx.mime_type, self.mime_prefixes):
+            return ExtractionResult(skipped=True, skip_reason=f"Unsupported mime {ctx.mime_type}")
+        if ctx.source_path is None or not ctx.source_path.is_file():
+            return ExtractionResult(skipped=True, skip_reason="No online source file available")
+
+        norm_mime = ctx.mime_type.split(";", 1)[0].strip().lower()
+        if norm_mime.startswith("image/"):
+            artifacts = self._generate_image_proxies(ctx)
+        elif norm_mime.startswith("video/"):
+            artifacts = self._generate_video_proxies(ctx)
+        elif norm_mime == "application/pdf":
+            artifacts = self._generate_pdf_proxies(ctx)
+        else:
+            artifacts = []
+
+        if not artifacts:
+            return ExtractionResult(
+                skipped=True,
+                skip_reason="No proxy generated (missing external tool or unsupported media)",
+            )
+
+        return ExtractionResult(
+            payload={"generated_artifacts": [a.artifact_type for a in artifacts]},
+            artifacts=tuple(artifacts),
+        )

@@ -1,7 +1,7 @@
 """Optional live PostgreSQL 17 + pgvector integration test suite.
 
-Run once PostgreSQL is up (`docker compose up -d` or Proxmox LXC):
-    ARCHVAULT_TEST_DB_DSN="postgresql://archvault:archvault-dev-password@127.0.0.1:5432/archvault" \
+Executed automatically in GitHub Actions CI (`postgres-integration` job), or locally via:
+    AMBERINDEX_TEST_DB_DSN="postgresql://amberindex:dev-pass@127.0.0.1:5432/amberindex" \
         uv run pytest tests/test_postgres_integration.py -v
 """
 
@@ -9,29 +9,34 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from archvault.catalog import PostgresCatalogStore
-from archvault.db import Database
-from archvault.policy import PrivacyTier
+from amberindex.catalog import PostgresCatalogStore
+from amberindex.db import Database
+from amberindex.policy import PrivacyTier
+from amberindex.tape.manifest import export_tape_manifest, import_tape_manifest
 
-TEST_DSN = os.environ.get("ARCHVAULT_TEST_DB_DSN")
+TEST_DSN = os.environ.get("AMBERINDEX_TEST_DB_DSN")
 
 pytestmark = pytest.mark.skipif(
     not TEST_DSN,
-    reason="Set ARCHVAULT_TEST_DB_DSN to run live PostgreSQL 17 + pgvector integration tests.",
+    reason="Set AMBERINDEX_TEST_DB_DSN to run live PostgreSQL 17 + pgvector integration tests.",
 )
 
 
-def test_postgres_migrations_skip_locked_privacy_purge_and_dual_copy_sql() -> None:
+def test_postgres_migrations_skip_locked_embeddings_privacy_purge_and_dual_copy(
+    tmp_path: Path,
+) -> None:
     assert TEST_DSN is not None
     with Database(TEST_DSN, min_size=1, max_size=4) as db:
         assert db.health_check() is True
+        # Idempotent migrations
         db.apply_migrations()
-        store = PostgresCatalogStore(db)
+        assert db.apply_migrations() == []
 
-        # Verify volume registration, SKIP LOCKED job claim/complete, and dual-copy SQL check
+        store = PostgresCatalogStore(db)
         store.register_volume(
             volume_id="PG-STAGING", driver="posix", tier="staging", status="online"
         )
@@ -62,7 +67,10 @@ def test_postgres_migrations_skip_locked_privacy_purge_and_dual_copy_sql() -> No
         store.upsert_location(
             sha256=sha,
             volume_id="PG-ARC-999A",
+            container_path="batches/BATCH-PG-TEST-001/bundle_001.tar",
             rel_path="photos/pg_test.jpg",
+            data_offset=512,
+            data_size=123,
             batch_id="BATCH-PG-TEST-001",
             verified_at=now,
             state="active",
@@ -73,7 +81,10 @@ def test_postgres_migrations_skip_locked_privacy_purge_and_dual_copy_sql() -> No
         store.upsert_location(
             sha256=sha,
             volume_id="PG-ARC-999B",
+            container_path="batches/BATCH-PG-TEST-001/bundle_001.tar",
             rel_path="photos/pg_test.jpg",
+            data_offset=512,
+            data_size=123,
             batch_id="BATCH-PG-TEST-001",
             verified_at=now,
             state="active",
@@ -81,15 +92,42 @@ def test_postgres_migrations_skip_locked_privacy_purge_and_dual_copy_sql() -> No
         # 2 distinct verified cold copies -> under_replicated == 0!
         assert store.count_under_replicated_files_in_batch("BATCH-PG-TEST-001") == 0
 
-        # Test SKIP LOCKED claim + completion
+        # Verify pgvector `halfvec(1536)` insert & readback
+        vec = [0.001 * (i % 10) for i in range(1536)]
+        store.upsert_embedding(sha256=sha, model_id="qwen4-embed-local", embedding=vec)
+        embeddings = store.list_embeddings(sha)
+        assert len(embeddings) == 1
+        assert len(embeddings[0]["embedding"]) == 1536
+
+        # Verify SKIP LOCKED claim, retry, and completion
         store.enqueue_job(sha256=sha, stage=1, plugin_name="pg_test_plugin")
         claimed = store.claim_next_job(stage=1, plugin_names=("pg_test_plugin",))
         assert claimed is not None and claimed["sha256"] == sha
-        store.complete_job(int(claimed["id"]), status="done")
+        assert store.fail_job(int(claimed["id"]), "transient") == "pending"
+        claimed2 = store.claim_next_job(stage=1, plugin_names=("pg_test_plugin",))
+        assert claimed2 is not None and claimed2["attempts"] == 2
+        store.complete_job(int(claimed2["id"]), status="done")
 
-        # Test Tier 0 downgrade purge
+        # Verify manifest export -> import round-trip on live PostgreSQL
         store.upsert_enrichment(
-            sha256=sha, plugin_name="qwen4_understand", plugin_version=1, payload={"summary": "x"}
+            sha256=sha,
+            plugin_name="qwen4_understand",
+            plugin_version=1,
+            payload={"doc_type": "photo", "summary": "PG integration photo"},
+        )
+        ltfs_mount = tmp_path / "pg_ltfs"
+        export_tape_manifest(store, volume_id="PG-ARC-999A", ltfs_mountpoint=ltfs_mount)
+        imp = import_tape_manifest(store, ltfs_mountpoint=ltfs_mount)
+        assert imp.volume_id == "PG-ARC-999A"
+        assert imp.checksums_verified is True
+        assert imp.objects_imported == 1
+
+        # Verify Tier 0 downgrade atomically purges enrichments, artifacts, and embeddings
+        store.upsert_artifact(
+            sha256=sha,
+            artifact_type="thumb_webp",
+            rel_path="ff/" + sha + "/thumb_webp.webp",
+            size_bytes=42,
         )
         res = store.upsert_object(
             sha256=sha,
@@ -98,4 +136,7 @@ def test_postgres_migrations_skip_locked_privacy_purge_and_dual_copy_sql() -> No
             privacy_tier=PrivacyTier.TIER0_BLACKLIST,
         )
         assert res.effective_tier == PrivacyTier.TIER0_BLACKLIST
+        assert res.downgraded_to_tier0 is True
+        assert store.list_artifacts(sha) == []
         assert store.list_enrichments(sha) == []
+        assert store.list_embeddings(sha) == []

@@ -28,7 +28,7 @@ build/
 secrets/
 
 # Local environment-specific configs & Docker overrides
-archvault.yaml
+amberindex.yaml
 policy.yaml
 *.local.yaml
 *.local.yml

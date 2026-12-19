@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly AmberIndex Staging Watermark & Eviction Timer
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

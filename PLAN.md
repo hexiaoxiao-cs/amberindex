@@ -1,4 +1,6 @@
-# Project Plan: Cold Archive, Dual-Track LTO-9 Automation & Multimodal Search Foundation (`archvault`)
+# Project Plan: Cold Archive, Dual-Track LTO-9 Automation & Multimodal Search Foundation (`amberindex`, originally specified as `archvault`)
+
+> **Naming Note:** Following repository creation, the Python package, CLI, systemd units, environment prefix, and Docker networks were unified under **`amberindex`** / **`amberctl`** (`AMBERINDEX_*`). This document retains the original architecture specification and milestone acceptance criteria.
 
 ## 1. Project Overview & Goals
 

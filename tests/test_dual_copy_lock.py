@@ -5,19 +5,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from archvault.catalog import InMemoryCatalogStore
-from archvault.config import ArchvaultConfig
-from archvault.notify import RecordingNotifier
-from archvault.packer import stage_path
-from archvault.policy import load_policy
-from archvault.tape.watermark import EvictionEngine
+from amberindex.catalog import InMemoryCatalogStore
+from amberindex.config import AmberindexConfig
+from amberindex.notify import RecordingNotifier
+from amberindex.packer import stage_path
+from amberindex.policy import load_policy
+from amberindex.tape.watermark import EvictionEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
 
 
-def _make_config(tmp_path: Path) -> ArchvaultConfig:
-    cfg = ArchvaultConfig()
+def _make_config(tmp_path: Path) -> AmberindexConfig:
+    cfg = AmberindexConfig()
     cfg.paths.staging_root = tmp_path / "staging"
     cfg.paths.circuit_breaker_flag_file = tmp_path / "run" / "staging_paused"
     cfg.paths.policy_file = POLICY_PATH
