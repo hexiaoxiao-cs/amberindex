@@ -1,0 +1,19 @@
+[Unit]
+Description=ArchVault Stage 1 Deterministic Extractor Worker (ExifTool, Tika, Proxy)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=archvault
+Group=archvault
+WorkingDirectory=/opt/archvault
+Environment=ARCHVAULT_CONFIG=/etc/archvault/archvault.yaml
+ExecStart=/opt/archvault/.venv/bin/python -m archvault.worker --stage 1
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

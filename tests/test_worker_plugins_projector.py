@@ -1,0 +1,243 @@
+"""Milestone 3 tests: Stage 1 & Stage 2 DAG worker, plugins, Tier 0 zero-leakage & projector."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+
+from archvault.catalog import InMemoryCatalogStore
+from archvault.config import ArchvaultConfig
+from archvault.plugins.base import ExtractionContext, PluginRegistry
+from archvault.plugins.exiftool_plugin import ExifToolPlugin
+from archvault.plugins.proxy_plugin import ProxyPlugin
+from archvault.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
+from archvault.plugins.tika_plugin import TikaPlugin
+from archvault.policy import TIER0_SAFE_SEARCH_FIELDS, PrivacyTier, load_policy
+from archvault.projector import InMemorySearchIndexClient, MeilisearchProjector
+from archvault.scanner import Scanner, compute_sha256
+from archvault.worker import Worker
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
+
+
+def _make_config(tmp_path: Path) -> ArchvaultConfig:
+    cfg = ArchvaultConfig()
+    cfg.paths.nas_hot_root = tmp_path / "nas_hot"
+    cfg.paths.staging_root = tmp_path / "staging"
+    cfg.paths.artifacts_root = tmp_path / "artifacts"
+    cfg.paths.ltfs_mountpoint = tmp_path / "mnt_ltfs"
+    cfg.paths.policy_file = POLICY_PATH
+    cfg.qwen4.base_url = "http://qwen4.internal:8000/v1"
+    cfg.qwen4.embedding_dimensions = 4
+    cfg.meilisearch.embedding_dimensions = 4
+    return cfg
+
+
+def test_stage1_to_stage2_dag_privacy_gating_and_projector_rebuild(tmp_path: Path) -> None:
+    """Tests Stage 1 -> Stage 2 DAG gating across Tier 0, Tier 1, Tier 2 + full Meili rebuild."""
+    cfg = _make_config(tmp_path)
+    policy = load_policy(POLICY_PATH)
+    nas_hot = cfg.paths.nas_hot_root
+
+    # Create 3 files covering all 3 privacy tiers:
+    # 1) Tier 2 photo (allowed for Stage 1 + Stage 2 local Qwen 4)
+    photo_path = nas_hot / "photos" / "2026" / "kyoto.jpg"
+    photo_path.parent.mkdir(parents=True)
+    Image.new("RGB", (1600, 1200), color=(40, 120, 200)).save(photo_path, format="JPEG")
+    photo_sha = compute_sha256(photo_path)
+
+    # 2) Tier 1 default document (Stage 1 allowed, NEVER Stage 2 AI!)
+    doc_path = nas_hot / "downloads" / "manual.txt"
+    doc_path.parent.mkdir(parents=True)
+    doc_path.write_text("HPE LTO-9 drive maintenance manual", encoding="utf-8")
+    doc_sha = compute_sha256(doc_path)
+
+    # 3) Tier 0 blacklisted tax file (ZERO artifacts/enrichments/embeddings/content)
+    tax_path = nas_hot / "tax" / "2026" / "return.txt"
+    tax_path.parent.mkdir(parents=True)
+    tax_path.write_text("TOP SECRET TAX SSN 123-45-6789", encoding="utf-8")
+    tax_sha = compute_sha256(tax_path)
+
+    store = InMemoryCatalogStore()
+    scanner = Scanner(store, policy, artifacts_root=cfg.paths.artifacts_root)
+    scanner.scan_volume(volume_id="NAS-HOT", root_dir=nas_hot, tier="hot")
+
+    # Also deliberately enqueue rogue Stage 1 & Stage 2 jobs on Tier 0 to prove defense-in-depth!
+    store.enqueue_job(sha256=tax_sha, stage=1, plugin_name="tika")
+    store.enqueue_job(sha256=tax_sha, stage=2, plugin_name="qwen4_understand")
+
+    tika_requests: list[httpx.Request] = []
+    qwen_requests: list[dict[str, Any]] = []
+
+    def _tika_handler(request: httpx.Request) -> httpx.Response:
+        tika_requests.append(request)
+        assert request.headers.get("X-Tika-OCRskipOcr") == "true"
+        assert request.headers.get("X-Tika-PDFocrStrategy") == "no_ocr"
+        body_text = request.content.decode("utf-8", errors="ignore")
+        return httpx.Response(
+            200,
+            json=[{"dc:title": "Manual", "X-TIKA:content": body_text}],
+        )
+
+    def _qwen_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        qwen_requests.append({"url": str(request.url), "body": payload})
+        if str(request.url).endswith("/chat/completions"):
+            # Confirm proxy image was sent as base64 WebP data URI (not raw file path)
+            user_blocks = payload["messages"][1]["content"]
+            assert any(b.get("type") == "image_url" for b in user_blocks)
+            structured = {
+                "doc_type": "photo",
+                "summary": "Blue sky photograph taken in Kyoto in 2026.",
+                "entities": ["Kyoto"],
+                "tags": ["travel", "kyoto", "sky"],
+                "inferred_date": "2026-04",
+                "extracted_key_text": "",
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen4-vl-local",
+                    "choices": [{"message": {"content": json.dumps(structured)}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
+                },
+            )
+        if str(request.url).endswith("/embeddings"):
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen4-embed-local",
+                    "data": [{"embedding": [0.25, 0.5, 0.75, 0.1]}],
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    tika_client = httpx.Client(transport=httpx.MockTransport(_tika_handler))
+    qwen_client = httpx.Client(transport=httpx.MockTransport(_qwen_handler))
+
+    registry = PluginRegistry()
+    registry.register(
+        ExifToolPlugin(
+            metadata_runner=lambda p: {
+                "EXIF:DateTimeOriginal": "2026:04:12 09:30:00",
+                "EXIF:Make": "Fujifilm",
+                "EXIF:Model": "X-T5",
+            }
+        )
+    )
+    registry.register(TikaPlugin(http_client=tika_client))
+    registry.register(ProxyPlugin())
+    registry.register(Qwen4UnderstandPlugin(http_client=qwen_client))
+    registry.register(Qwen4EmbedderPlugin(http_client=qwen_client))
+
+    worker = Worker(store, registry, cfg, policy)
+
+    # Drain Stage 1
+    s1_count = worker.drain_stage(1)
+    assert s1_count > 0
+
+    # Tier 2 photo got real WebP proxies (1024px + 320px) + exiftool enrichment
+    photo_arts = {a["artifact_type"]: a for a in store.list_artifacts(photo_sha)}
+    assert set(photo_arts.keys()) == {"vlm_proxy_1024", "thumb_webp"}
+    assert (cfg.paths.artifacts_root / photo_arts["vlm_proxy_1024"]["rel_path"]).is_file()
+    assert (cfg.paths.artifacts_root / photo_arts["thumb_webp"]["rel_path"]).is_file()
+
+    # Stage 2 was enqueued ONLY for Tier 2 photo (NOT Tier 1 doc, NOT Tier 0 tax)
+    assert [j["plugin_name"] for j in store.list_jobs(sha256=photo_sha, stage=2)] == [
+        "qwen4_understand"
+    ]
+    assert store.list_jobs(sha256=doc_sha, stage=2) == []
+
+    # Drain Stage 2 (runs qwen4_understand -> embedder; skips rogue tax job)
+    s2_count = worker.drain_stage(2)
+    assert s2_count == 3  # rogue tax job skipped + photo qwen4_understand + photo embedder
+
+    # Verify Qwen 4 was NEVER called for Tier 0 or Tier 1
+    assert len(qwen_requests) == 2  # 1 chat/completions + 1 embeddings for photo_sha only
+    assert len(tika_requests) == 1  # ONLY Tier 1 doc_path (NOT Tier 0 tax_path!)
+
+    # Verify Tier 0 zero-leakage in PostgreSQL SoT
+    assert store.list_artifacts(tax_sha) == []
+    assert store.list_enrichments(tax_sha) == []
+    assert store.list_embeddings(tax_sha) == []
+
+    # Verify Tier 2 photo enrichments + embeddings in PostgreSQL SoT
+    photo_enr = {e["plugin_name"]: e for e in store.list_enrichments(photo_sha)}
+    assert "exiftool" in photo_enr
+    assert "qwen4_understand" in photo_enr
+    assert photo_enr["qwen4_understand"]["payload"]["doc_type"] == "photo"
+    assert photo_enr["qwen4_understand"]["model_id"] == "qwen4-vl-local"
+    assert photo_enr["qwen4_understand"]["token_usage"]["total_tokens"] == 165
+    assert len(store.list_embeddings(photo_sha)) == 1
+
+    # Add Phase 2 AV1 lineage relation to verify projector surfaces it
+    store.upsert_relation(
+        source_sha256=photo_sha,
+        derived_sha256=doc_sha,
+        relation_type="av1_transcode",
+        params={"crf": 28, "immich_asset_id": "immich-123"},
+    )
+
+    # Project into Meilisearch via Stage 3 projector
+    meili = InMemorySearchIndexClient()
+    projector = MeilisearchProjector(
+        store, meili, index_name="archive_files", embedding_dimensions=4
+    )
+    projector.configure_index()
+    projector.drain()
+
+    # Check Tier 0 doc in Meilisearch has ZERO content fields
+    tax_doc = meili.get_document("archive_files", tax_sha)
+    assert tax_doc is not None
+    assert set(tax_doc.keys()).issubset(TIER0_SAFE_SEARCH_FIELDS)
+    assert "text_content" not in tax_doc
+    assert "summary" not in tax_doc
+    assert "_vectors" not in tax_doc
+    assert meili.search("archive_files", "123-45-6789") == []
+
+    # Check Tier 2 photo is searchable via both keyword and hybrid vector search
+    hits = meili.search("archive_files", "Kyoto", filters={"doc_type": "photo", "taken_year": 2026})
+    assert [h["id"] for h in hits] == [photo_sha]
+    assert hits[0]["has_av1_online"] is True
+
+    # Simulate total Meilisearch loss and verify `reindex_all(full=True)` rebuilds cleanly from SoT
+    meili.clear_index("archive_files")
+    assert meili.get_document("archive_files", photo_sha) is None
+
+    rebuilt = projector.reindex_all(full=True)
+    assert rebuilt == 3
+    rebuilt_photo = meili.get_document("archive_files", photo_sha)
+    assert rebuilt_photo is not None
+    assert rebuilt_photo["summary"] == "Blue sky photograph taken in Kyoto in 2026."
+    assert rebuilt_photo["_vectors"]["default"] == [0.25, 0.5, 0.75, 0.1]
+    rebuilt_tax = meili.get_document("archive_files", tax_sha)
+    assert rebuilt_tax is not None
+    assert set(rebuilt_tax.keys()).issubset(TIER0_SAFE_SEARCH_FIELDS)
+
+
+def test_extraction_context_forbids_ltfs_tape_reads(tmp_path: Path) -> None:
+    """Invariant 2: ExtractionContext rejects any file inside ltfs_mountpoint."""
+    cfg = _make_config(tmp_path)
+    policy = load_policy(POLICY_PATH)
+    tape_file = cfg.paths.ltfs_mountpoint / "batches" / "BATCH-1" / "video.mov"
+    tape_file.parent.mkdir(parents=True)
+    tape_file.write_bytes(b"tape")
+
+    with pytest.raises(ValueError, match="Invariant 2"):
+        ExtractionContext(
+            sha256="a" * 64,
+            rel_path="video.mov",
+            mime_type="video/quicktime",
+            size_bytes=4,
+            privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+            artifacts_root=cfg.paths.artifacts_root,
+            config=cfg,
+            policy=policy,
+            source_path=tape_file,
+        )

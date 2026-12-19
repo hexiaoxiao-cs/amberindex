@@ -1,0 +1,756 @@
+"""`archctl` Typer + Rich CLI entrypoint for ArchVault (Section 9)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any
+
+import httpx
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from archvault.catalog import CatalogStore, PostgresCatalogStore
+from archvault.config import ArchvaultConfig, load_config
+from archvault.db import Database
+from archvault.notify import Notifier, NtfyNotifier
+from archvault.packer import stage_path
+from archvault.policy import PrivacyPolicy, load_policy
+from archvault.projector import MeilisearchAdapter, MeilisearchProjector, SearchIndexClient
+from archvault.scanner import Scanner
+from archvault.tape.agent import TapeAgent
+from archvault.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
+from archvault.tape.driver import DiskUsage, RealLtoDriver, TapeDriver, get_filesystem_usage
+from archvault.tape.restore import ElevatorRestorer
+from archvault.tape.watermark import (
+    BaculaUncopiedSummary,
+    EvictionEngine,
+    WatermarkMonitor,
+    query_bareos_uncopied_jobs,
+)
+
+app = typer.Typer(
+    name="archctl",
+    help="ArchVault: Cold archive, dual-track LTO-9 automation & multimodal search CLI.",
+    no_args_is_help=True,
+)
+tape_app = typer.Typer(help="LTO-9 tape initialization, sealing, automation & Bacula checks.")
+policy_app = typer.Typer(help="Privacy policy diagnostics (Strict Default-Deny).")
+
+app.add_typer(tape_app, name="tape")
+app.add_typer(policy_app, name="policy")
+
+console = Console()
+
+
+@dataclass(slots=True)
+class CliRuntime:
+    """Bundled runtime services used by CLI commands (injectable for E2E tests)."""
+
+    config: ArchvaultConfig
+    policy: PrivacyPolicy
+    store: CatalogStore
+    search_client: SearchIndexClient
+    tape_driver: TapeDriver
+    notifier: Notifier
+    volume_roots: dict[str, Path] = field(default_factory=dict)
+    usage_provider: Callable[[Path], DiskUsage] = get_filesystem_usage
+    bacula_provider: Callable[[], BaculaUncopiedSummary] | None = None
+    embed_query_fn: Callable[[str], list[float]] | None = None
+    _db: Database | None = None
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+
+
+_RUNTIME_OVERRIDE: CliRuntime | None = None
+
+
+@contextmanager
+def runtime_override(rt: CliRuntime):
+    """Test helper allowing CLI tests to inject mock/in-memory services cleanly."""
+    global _RUNTIME_OVERRIDE
+    prev = _RUNTIME_OVERRIDE
+    _RUNTIME_OVERRIDE = rt
+    try:
+        yield rt
+    finally:
+        _RUNTIME_OVERRIDE = prev
+
+
+@contextmanager
+def _get_runtime(config_path: Path | None = None):
+    if _RUNTIME_OVERRIDE is not None:
+        yield _RUNTIME_OVERRIDE
+        return
+
+    cfg = load_config(config_path)
+    policy = load_policy(cfg.paths.policy_file)
+    db = Database.from_config(cfg.database, open_pool=True)
+    rt = CliRuntime(
+        config=cfg,
+        policy=policy,
+        store=PostgresCatalogStore(db),
+        search_client=MeilisearchAdapter(cfg.meilisearch.url, cfg.meilisearch.api_key),
+        tape_driver=RealLtoDriver(
+            sd_config_path=cfg.tape.track1_sd_config_path,
+            track1_label_regex=cfg.tape.track1_label_regex,
+            track1_engine=(
+                "bacula" if cfg.tape.track1_engine == "bacula" else "bareos"
+            ),
+        ),
+        notifier=NtfyNotifier(cfg.ntfy),
+        volume_roots={
+            "NAS-HOT": cfg.paths.nas_hot_root,
+            "STAGING": cfg.paths.staging_root,
+        },
+        _db=db,
+    )
+    try:
+        yield rt
+    finally:
+        rt.close()
+
+
+def _format_bytes(num_bytes: int | None) -> str:
+    if num_bytes is None:
+        return "-"
+    val = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _embed_query_via_qwen4(cfg: ArchvaultConfig, query: str) -> list[float] | None:
+    try:
+        url = cfg.qwen4.base_url.rstrip("/") + "/embeddings"
+        headers = {
+            "Authorization": f"Bearer {cfg.qwen4.api_key}",
+            "Content-Type": "application/json",
+        }
+        with httpx.Client(timeout=cfg.qwen4.timeout_seconds) as client:
+            resp = client.post(
+                url,
+                json={"model": cfg.qwen4.embedding_model, "input": query},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return [float(x) for x in data["data"][0]["embedding"]]
+    except Exception:
+        return None
+
+
+@app.command()
+def status(
+    config: Annotated[Path | None, typer.Option("--config", help="Path to archvault.yaml")] = None,
+) -> None:
+    """Show staging usage vs. 90% cap, pending batches, Bacula queue, tape pairs, and jobs."""
+    with _get_runtime(config) as rt:
+        cfg = rt.config
+        staging_root = cfg.paths.staging_root
+        if staging_root.exists():
+            usage = rt.usage_provider(staging_root)
+            pct = usage.usage_percent
+            usage_str = (
+                f"{pct:.1f}% ({_format_bytes(usage.used_bytes)} / "
+                f"{_format_bytes(usage.total_bytes)}) "
+                f"vs {cfg.watermark.circuit_breaker_percent:.0f}% cap"
+            )
+        else:
+            usage_str = f"missing staging root ({staging_root})"
+
+        cb_active = cfg.paths.circuit_breaker_flag_file.exists()
+        console.print(f"[bold]Staging Usage:[/bold] {usage_str}")
+        console.print(
+            f"[bold]Circuit Breaker:[/bold] "
+            f"{'[red]PAUSED[/red]' if cb_active else '[green]NORMAL[/green]'}"
+        )
+
+        # Track 1 (Bareos / Bacula) summary
+        bacula_summary: BaculaUncopiedSummary | None = None
+        if rt.bacula_provider is not None:
+            bacula_summary = rt.bacula_provider()
+        elif cfg.database.track1_catalog_dsn:
+            bacula_summary = query_bareos_uncopied_jobs(
+                cfg.database.track1_catalog_dsn,
+                disk_pool=cfg.tape.track1_disk_pool,
+            )
+        if bacula_summary is not None:
+            t1_label = cfg.tape.track1_engine.capitalize()
+            console.print(
+                f"[bold]{t1_label} Uncopied DiskPool:[/bold] {bacula_summary.job_count} job(s), "
+                f"{_format_bytes(bacula_summary.total_bytes)} "
+                f"(oldest {bacula_summary.oldest_job_age_days:.1f}d)"
+            )
+
+        # Pending staging batches
+        batches_table = Table(title="Pending Staging Batches")
+        batches_table.add_column("Batch ID")
+        batches_table.add_column("Pair")
+        batches_table.add_column("Size")
+        batches_table.add_column("Stage 1")
+        batches_table.add_column("Copy A")
+        batches_table.add_column("Copy B")
+        for b in rt.store.list_staging_batches(unevicted_only=True):
+            batches_table.add_row(
+                str(b["batch_id"]),
+                str(b["pair_id"]),
+                _format_bytes(int(b["total_bytes"])),
+                "DONE" if b["stage1_done"] else "PENDING",
+                str(b["copy_a_volume"] or "-")
+                + (" (verified)" if b["copy_a_verified"] else ""),
+                str(b["copy_b_volume"] or "-")
+                + (" (verified)" if b["copy_b_verified"] else ""),
+            )
+        console.print(batches_table)
+
+        # Cold tape volumes
+        vol_table = Table(title="Cold Archive Tape Volumes")
+        vol_table.add_column("Volume")
+        vol_table.add_column("Pair")
+        vol_table.add_column("Status")
+        vol_table.add_column("Used")
+        vol_table.add_column("Free")
+        for v in rt.store.list_volumes(tier="cold"):
+            cap = v.get("capacity_bytes")
+            used = int(v.get("used_bytes") or 0)
+            free = (int(cap) - used) if cap is not None else None
+            vol_table.add_row(
+                str(v["volume_id"]),
+                str(v.get("pair_id") or "-"),
+                str(v["status"]),
+                _format_bytes(used),
+                _format_bytes(free),
+            )
+        console.print(vol_table)
+
+        # Job queue counts
+        counts = rt.store.count_jobs_by_stage_and_status()
+        job_table = Table(title="Job Queue Summary")
+        job_table.add_column("Stage")
+        job_table.add_column("Pending")
+        job_table.add_column("Running")
+        job_table.add_column("Done")
+        job_table.add_column("Skipped")
+        job_table.add_column("Failed")
+        for stg in (1, 2, 3):
+            job_table.add_row(
+                f"Stage {stg}",
+                str(counts.get((stg, "pending"), 0)),
+                str(counts.get((stg, "running"), 0)),
+                str(counts.get((stg, "done"), 0)),
+                str(counts.get((stg, "skipped"), 0)),
+                str(counts.get((stg, "failed"), 0)),
+            )
+        console.print(job_table)
+
+
+@app.command()
+def scan(
+    volume: Annotated[
+        str, typer.Option("--volume", help="Volume ID to scan (NAS-HOT or STAGING)")
+    ] = "NAS-HOT",
+    root: Annotated[
+        Path | None, typer.Option("--root", help="Override root directory to scan")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Run incremental `stat_cache` + `sha256` scan and enqueue Stage 1 jobs."""
+    with _get_runtime(config) as rt:
+        vol_id = volume.upper()
+        if root is not None:
+            scan_root = root
+        elif vol_id == "NAS-HOT":
+            scan_root = rt.config.paths.nas_hot_root
+        elif vol_id == "STAGING":
+            scan_root = rt.config.paths.staging_root
+        else:
+            scan_root = rt.volume_roots.get(vol_id, rt.config.paths.nas_hot_root)
+
+        tier = "staging" if vol_id == "STAGING" else "hot"
+        scanner = Scanner(
+            rt.store,
+            rt.policy,
+            artifacts_root=rt.config.paths.artifacts_root,
+            chunk_size=rt.config.worker.scanner_chunk_bytes,
+        )
+        stats = scanner.scan_volume(volume_id=vol_id, root_dir=scan_root, tier=tier)
+        console.print(
+            f"[green]Scan complete ({vol_id}):[/green] "
+            f"scanned={stats.scanned_files} cache_hits={stats.cache_hits} "
+            f"hashed={stats.hashed_files} new={stats.new_objects} "
+            f"reused={stats.reused_objects} modified={stats.modified_files} "
+            f"vanished={stats.vanished_files} tier0={stats.tier0_files} "
+            f"stage1_jobs={stats.enqueued_stage1_jobs}"
+        )
+
+
+@app.command()
+def stage(
+    path: Annotated[Path, typer.Argument(help="File or directory path to stage for cold archive")],
+    pair: Annotated[
+        str, typer.Option("--pair", help="Target tape pair ID (e.g., ARC-001)")
+    ] = "ARC-001",
+    pack_small: Annotated[
+        bool,
+        typer.Option(
+            "--pack-small/--no-pack-small",
+            help="Pack small files into uncompressed .tar",
+        ),
+    ] = True,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Stage files into a new batch, packing small files into uncompressed `.tar` bundles."""
+    with _get_runtime(config) as rt:
+        cfg = rt.config
+        result = stage_path(
+            source_path=path,
+            staging_root=cfg.paths.staging_root,
+            pair_id=pair,
+            store=rt.store,
+            policy=rt.policy,
+            pack_small=pack_small,
+            small_file_threshold_bytes=cfg.tape.small_file_threshold_mb * 1024 * 1024,
+            tar_target_max_bytes=cfg.tape.tar_target_max_gb * 1024 * 1024 * 1024,
+            circuit_breaker_flag_file=cfg.paths.circuit_breaker_flag_file,
+            rel_base=cfg.paths.nas_hot_root,
+        )
+        console.print(
+            f"[green]Staged {result.batch_id}[/green] -> pair={result.pair_id}, "
+            f"bundles={len(result.bundles)}, loose={len(result.loose_files)}, "
+            f"size={_format_bytes(result.total_bytes)}, stage1_done={result.stage1_done}"
+        )
+
+
+@app.command()
+def search(
+    query: Annotated[str, typer.Argument(help="Search query string")],
+    tier: Annotated[
+        str | None, typer.Option("--tier", help="Filter by tier: hot|staging|cold")
+    ] = None,
+    vol: Annotated[
+        str | None, typer.Option("--vol", help="Filter by volume_id (e.g. ARC-001A)")
+    ] = None,
+    doc_type: Annotated[
+        str | None, typer.Option("--type", help="Filter by doc_type (photo, paper, etc.)")
+    ] = None,
+    hybrid: Annotated[
+        bool,
+        typer.Option("--hybrid/--keyword", help="Enable hybrid BM25 + semantic vector search"),
+    ] = False,
+    limit: Annotated[int, typer.Option("--limit")] = 20,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Search Meilisearch `archive_files` and enrich hits with live PostgreSQL locations."""
+    with _get_runtime(config) as rt:
+        filters: dict[str, Any] = {}
+        if tier:
+            filters["tiers"] = tier
+        if vol:
+            filters["volume_ids"] = vol
+        if doc_type:
+            filters["doc_type"] = doc_type
+
+        query_vec: list[float] | None = None
+        if hybrid:
+            if rt.embed_query_fn is not None:
+                query_vec = rt.embed_query_fn(query)
+            else:
+                query_vec = _embed_query_via_qwen4(rt.config, query)
+
+        hits = rt.search_client.search(
+            rt.config.meilisearch.index_name,
+            query,
+            filters=filters or None,
+            vector=query_vec,
+            hybrid=hybrid and query_vec is not None,
+            limit=limit,
+        )
+
+        table = Table(title=f"Search Results ({len(hits)})")
+        table.add_column("SHA-256", no_wrap=True)
+        table.add_column("Paths")
+        table.add_column("Volumes")
+        table.add_column("Type")
+        table.add_column("Summary / Lineage")
+
+        for hit in hits:
+            sha = str(hit["id"])
+            live_locs = rt.store.list_locations_for_sha256(sha, active_only=True)
+            vols = sorted({str(loc["volume_id"]) for loc in live_locs})
+            paths = sorted({str(loc["rel_path"]) for loc in live_locs})
+            relations = rt.store.list_relations(sha)
+            summary = str(hit.get("summary") or "")
+            if relations:
+                rel_note = ", ".join(
+                    f"{r['relation_type']}:{str(r['derived_sha256'])[:10]}"
+                    for r in relations
+                )
+                summary = f"{summary} [lineage: {rel_note}]".strip()
+
+            table.add_row(
+                sha[:16],
+                ", ".join(paths[:3]) or "-",
+                ", ".join(vols) or "-",
+                str(hit.get("doc_type") or hit.get("mime_type") or "-"),
+                summary[:120] or "-",
+            )
+
+        console.print(table)
+
+
+@app.command()
+def locate(
+    sha256: Annotated[str, typer.Argument(help="Full SHA-256 file_id")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Print full 1:N location ledger and lineage relations for a `sha256`."""
+    with _get_runtime(config) as rt:
+        obj = rt.store.get_object(sha256)
+        if obj is None:
+            console.print(f"[red]Object not found:[/red] {sha256}")
+            raise typer.Exit(code=1)
+
+        console.print(
+            f"[bold]Object:[/bold] {sha256} | size={_format_bytes(int(obj['size_bytes']))} "
+            f"| mime={obj['mime_type']} | privacy_tier={obj['privacy_tier']}"
+        )
+
+        loc_table = Table(title="Physical Locations")
+        loc_table.add_column("Volume")
+        loc_table.add_column("Container")
+        loc_table.add_column("Rel Path")
+        loc_table.add_column("Offset")
+        loc_table.add_column("Verified At")
+        loc_table.add_column("State")
+        for loc in rt.store.list_locations_for_sha256(sha256, active_only=False):
+            loc_table.add_row(
+                str(loc["volume_id"]),
+                str(loc["container_path"] or "-"),
+                str(loc["rel_path"]),
+                str(loc["data_offset"]) if loc["data_offset"] is not None else "-",
+                str(loc["verified_at"]) if loc["verified_at"] is not None else "-",
+                str(loc["state"]),
+            )
+        console.print(loc_table)
+
+        relations = rt.store.list_relations(sha256)
+        if relations:
+            rel_table = Table(title="Lineage Relations")
+            rel_table.add_column("Source SHA-256")
+            rel_table.add_column("Derived SHA-256")
+            rel_table.add_column("Type")
+            rel_table.add_column("Params")
+            for rel in relations:
+                rel_table.add_row(
+                    str(rel["source_sha256"])[:16],
+                    str(rel["derived_sha256"])[:16],
+                    str(rel["relation_type"]),
+                    str(rel["params"]),
+                )
+            console.print(rel_table)
+
+
+@app.command()
+def restore(
+    sha256s: Annotated[list[str], typer.Argument(help="One or more SHA-256 file IDs to restore")],
+    out: Annotated[Path, typer.Option("--out", help="Destination directory for restored files")],
+    volume: Annotated[
+        str | None, typer.Option("--volume", help="Specific volume_id to restore from")
+    ] = None,
+    mount: Annotated[
+        Path | None, typer.Option("--mount", help="Override mounted volume root path")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Elevator-sorted O(1) `lseek` restore with streaming SHA-256 verification."""
+    with _get_runtime(config) as rt:
+        restorer = ElevatorRestorer(rt.store)
+        plan = restorer.plan_restore(sha256s, preferred_volume=volume)
+
+        total_files = 0
+        total_bytes = 0
+        total_elapsed = 0.0
+
+        for vol_id, items in plan.items():
+            vol_meta = rt.store.get_volume(vol_id)
+            if mount is not None:
+                vol_root = mount
+            elif vol_id in rt.volume_roots:
+                vol_root = rt.volume_roots[vol_id]
+            elif vol_meta is not None and vol_meta["tier"] == "cold":
+                vol_root = rt.config.paths.ltfs_mountpoint
+            elif (
+                vol_meta is not None
+                and isinstance(vol_meta.get("meta"), dict)
+                and vol_meta["meta"].get("root")
+            ):
+                vol_root = Path(str(vol_meta["meta"]["root"]))
+            else:
+                vol_root = rt.config.paths.ltfs_mountpoint
+
+            report = restorer.restore_volume_items(
+                volume_root=vol_root,
+                items=items,
+                out_dir=out,
+            )
+            total_files += len(report.items)
+            total_bytes += report.total_bytes
+            total_elapsed += report.elapsed_seconds
+
+        throughput = (
+            (total_bytes / (1024 * 1024)) / total_elapsed if total_elapsed > 0 else 0.0
+        )
+        console.print(
+            f"[green]Restored {total_files} file(s)[/green] ({_format_bytes(total_bytes)}) "
+            f"to {out} — SHA-256 verified ({throughput:.2f} MiB/s)"
+        )
+
+
+@tape_app.command("init")
+def tape_init(
+    volume_id: Annotated[str, typer.Argument(help="LTFS volume label, e.g. ARC-001A")],
+    pair: Annotated[str, typer.Option("--pair", help="Tape pair ID, e.g. ARC-001")],
+    capacity_tb: Annotated[
+        float, typer.Option("--capacity-tb", help="Native tape capacity TB")
+    ] = 18.0,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip interactive confirmation")] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Manual workflow to verify `stenc` encryption, run `mkltfs`, and register volume."""
+    if not yes and not typer.confirm(
+        f"Format currently inserted tape with LTFS label {volume_id} (pair {pair})? "
+        "THIS ERASES EXISTING MEDIA."
+    ):
+        raise typer.Abort()
+
+    with _get_runtime(config) as rt:
+        agent = TapeAgent(rt.store, rt.tape_driver, rt.config, rt.notifier)
+        vol = agent.manual_init_tape(
+            volume_id=volume_id,
+            pair_id=pair,
+            capacity_bytes=int(capacity_tb * 1_000_000_000_000),
+        )
+        console.print(
+            f"[green]Initialized LTFS volume {vol['volume_id']}[/green] "
+            f"(pair={vol['pair_id']}, kad={vol['encryption_kad']})"
+        )
+
+
+@tape_app.command("seal")
+def tape_seal(
+    pair_id: Annotated[str, typer.Argument(help="Tape pair ID to seal (e.g. ARC-001)")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Mark `<pair_id>A` and `<pair_id>B` as `sealed` (read-only)."""
+    with _get_runtime(config) as rt:
+        vols = rt.store.list_volumes(pair_id=pair_id)
+        if not vols:
+            console.print(f"[red]No registered volumes found for pair {pair_id!r}[/red]")
+            raise typer.Exit(code=1)
+        sealed_ids: list[str] = []
+        for vol in vols:
+            vid = str(vol["volume_id"])
+            rt.store.update_volume_status(vid, "sealed")
+            sealed_ids.append(vid)
+        console.print(f"[green]Sealed tape pair {pair_id}:[/green] {', '.join(sealed_ids)}")
+
+
+@tape_app.command("run-once")
+def tape_run_once(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Run one cycle of the `udev` full-auto tape insertion handler."""
+    with _get_runtime(config) as rt:
+        agent = TapeAgent(rt.store, rt.tape_driver, rt.config, rt.notifier)
+        res = agent.handle_tape_insertion()
+        console.print(
+            f"Tape agent action=[bold]{res.action}[/bold] volume={res.volume_id or '-'} "
+            f"batches={list(res.batches_written)} evicted={list(res.evicted_batches)}"
+        )
+        if res.action == "error":
+            raise typer.Exit(code=1)
+
+
+def _run_track1_check(sd_conf: Path, dir_conf: Path | None, engine_label: str) -> None:
+    sd_res = verify_bareos_sd_config(sd_conf)
+    ok = sd_res.ok
+    for err in sd_res.errors:
+        console.print(f"[red]ERROR:[/red] {err}")
+
+    if dir_conf is not None:
+        dir_res = verify_bareos_dir_config(dir_conf)
+        ok = ok and dir_res.ok
+        for err in dir_res.errors:
+            console.print(f"[red]ERROR:[/red] {err}")
+        for warn in dir_res.warnings:
+            console.print(f"[yellow]WARN:[/yellow] {warn}")
+
+    if not ok:
+        raise typer.Exit(code=1)
+    console.print(f"[green]{engine_label} coexistence safeguards verified OK.[/green]")
+
+
+@tape_app.command("check-bareos")
+def tape_check_bareos(
+    sd_conf: Annotated[
+        Path, typer.Argument(help="Path to /etc/bareos/bareos-sd.d (or .conf file)")
+    ] = Path("/etc/bareos/bareos-sd.d"),
+    dir_conf: Annotated[
+        Path | None, typer.Option("--dir-conf", help="Path to /etc/bareos/bareos-dir.d")
+    ] = None,
+) -> None:
+    """Pre-flight verifier for Bareos SD & Director single-drive coexistence safeguards."""
+    _run_track1_check(sd_conf, dir_conf, "Bareos")
+
+
+@tape_app.command("check-bacula")
+def tape_check_bacula(
+    sd_conf: Annotated[Path, typer.Argument(help="Path to bacula-sd.conf")],
+    dir_conf: Annotated[
+        Path | None, typer.Option("--dir-conf", help="Path to bacula-dir.conf")
+    ] = None,
+) -> None:
+    """Pre-flight verifier for Bacula SD & Director single-drive coexistence safeguards."""
+    _run_track1_check(sd_conf, dir_conf, "Bacula")
+
+
+@app.command()
+def abort(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Touch `/run/archvault/abort` to cancel an active 30s auto-flush countdown."""
+    with _get_runtime(config) as rt:
+        flag = rt.config.paths.abort_flag_file
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text("abort\n", encoding="utf-8")
+        console.print(f"[yellow]Abort signal written:[/yellow] {flag}")
+
+
+@policy_app.command("check")
+def policy_check(
+    path: Annotated[str, typer.Argument(help="Relative or absolute file path to evaluate")],
+    mime: Annotated[str | None, typer.Option("--mime", help="Optional MIME type")] = None,
+    is_dir: Annotated[bool, typer.Option("--dir", help="Evaluate path as a directory")] = False,
+    policy_file: Annotated[
+        Path | None, typer.Option("--policy", help="Override policy.yaml path")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Dry-run `policy.yaml` against a path and print resulting Privacy Tier (0/1/2)."""
+    if policy_file is not None:
+        pol = load_policy(policy_file)
+        decision = pol.classify(path, mime_type=mime, is_dir=is_dir)
+    else:
+        with _get_runtime(config) as rt:
+            decision = rt.policy.classify(
+                path, mime_type=mime, root=rt.config.paths.nas_hot_root, is_dir=is_dir
+            )
+    console.print(f"[bold]Path:[/bold] {decision.normalized_path}")
+    console.print(f"[bold]Privacy Tier:[/bold] Tier {int(decision.tier)} ({decision.tier.name})")
+    console.print(f"[bold]Matched Rule:[/bold] {decision.matched_rule} ({decision.rule_kind})")
+    console.print(f"[bold]Reason:[/bold] {decision.reason}")
+    console.print(
+        f"[bold]Capabilities:[/bold] Stage1={decision.allows_stage1} "
+        f"Stage2_AI={decision.allows_stage2_ai} "
+        f"MeiliContent={decision.allows_meilisearch_content}"
+    )
+
+
+@app.command()
+def reindex(
+    full: Annotated[
+        bool, typer.Option("--full", help="Drop & rebuild Meilisearch index from PostgreSQL SoT")
+    ] = True,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Rebuild Meilisearch `archive_files` index completely from PostgreSQL SoT."""
+    with _get_runtime(config) as rt:
+        projector = MeilisearchProjector(
+            rt.store,
+            rt.search_client,
+            index_name=rt.config.meilisearch.index_name,
+            embedding_dimensions=rt.config.meilisearch.embedding_dimensions,
+        )
+        count = projector.reindex_all(full=full)
+        console.print(
+            f"[green]Reindexed {count} document(s)[/green] into "
+            f"`{rt.config.meilisearch.index_name}` (full={full})."
+        )
+
+
+@app.command("link-av1")
+def link_av1(
+    source_sha256: Annotated[str, typer.Argument(help="Original lossless/raw asset SHA-256")],
+    derived_sha256: Annotated[str, typer.Argument(help="Online AV1/proxy asset SHA-256")],
+    immich_id: Annotated[str | None, typer.Option("--immich-id", help="Immich asset ID")] = None,
+    crf: Annotated[int | None, typer.Option("--crf", help="AV1 encoder CRF value")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Record Phase 2 AV1 lineage in `object_relations`."""
+    with _get_runtime(config) as rt:
+        params: dict[str, Any] = {}
+        if immich_id is not None:
+            params["immich_asset_id"] = immich_id
+        if crf is not None:
+            params["crf"] = crf
+        rt.store.upsert_relation(
+            source_sha256=source_sha256,
+            derived_sha256=derived_sha256,
+            relation_type="av1_transcode",
+            params=params,
+        )
+        rt.store.enqueue_job(sha256=source_sha256, stage=3, plugin_name="projector")
+        rt.store.enqueue_job(sha256=derived_sha256, stage=3, plugin_name="projector")
+        console.print(
+            f"[green]Linked AV1 lineage:[/green] {source_sha256[:12]} -> {derived_sha256[:12]}"
+        )
+
+
+@app.command()
+def watermark(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Run staging watermark monitor (70%/85%/90% circuit breaker) & dual-copy eviction sweep."""
+    with _get_runtime(config) as rt:
+        eviction = EvictionEngine(
+            rt.store, rt.config, rt.notifier, usage_provider=rt.usage_provider
+        ).evict_eligible_batches()
+        monitor = WatermarkMonitor(
+            rt.store,
+            rt.config,
+            rt.notifier,
+            usage_provider=rt.usage_provider,
+            bacula_provider=rt.bacula_provider,
+        )
+        wm_status = monitor.check()
+        console.print(
+            f"Watermark level=[bold]{wm_status.level}[/bold] ({wm_status.usage_percent:.1f}%) "
+            f"circuit_breaker={wm_status.circuit_breaker_active} "
+            f"evicted={list(eviction.evicted_batches)}"
+        )
+
+
+@app.command()
+def migrate(
+    migrations_dir: Annotated[Path | None, typer.Option("--dir")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Apply pending PostgreSQL schema migrations from `migrations/`."""
+    cfg = load_config(config)
+    with Database.from_config(cfg.database) as db:
+        applied = db.apply_migrations(migrations_dir)
+        console.print(
+            f"[green]Migrations applied:[/green] {applied if applied else 'up to date'}"
+        )
+
+
+if __name__ == "__main__":
+    app()

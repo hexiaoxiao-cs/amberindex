@@ -1,0 +1,157 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-archvault}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-archvault-dev-password}
+      POSTGRES_DB: ${POSTGRES_DB:-archvault}
+    ports:
+      - "${ARCHVAULT_BIND_ADDR:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    networks:
+      - archvault_net
+      - archvault_ai_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-archvault} -d ${POSTGRES_DB:-archvault}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.13
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-archvault-dev-master-key-16chars}
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "${ARCHVAULT_BIND_ADDR:-127.0.0.1}:${MEILI_PORT:-7700}:7700"
+    volumes:
+      - meili_data:/meili_data
+    networks:
+      - archvault_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7700/health || wget -qO- http://127.0.0.1:7700/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  tika:
+    image: apache/tika:3.1.0.0
+    restart: unless-stopped
+    command: ["-c", "/etc/tika/tika-config.xml"]
+    ports:
+      - "127.0.0.1:${TIKA_PORT:-9998}:9998"
+    volumes:
+      - ./deploy/tika/tika-config.xml:/etc/tika/tika-config.xml:ro
+    networks:
+      - archvault_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9998/tika >/dev/null 2>&1 || curl -fsS http://127.0.0.1:9998/tika >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.11
+    restart: unless-stopped
+    command: ["serve"]
+    environment:
+      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
+      NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
+    ports:
+      - "${ARCHVAULT_BIND_ADDR:-127.0.0.1}:${NTFY_PORT:-8090}:80"
+    volumes:
+      - ntfy_cache:/var/cache/ntfy
+    networks:
+      - archvault_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://127.0.0.1:80/v1/health -O - | grep -q '\"healthy\":true'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Python workers are enabled under the `workers` profile once configured with NAS mounts.
+  worker-stage1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["workers"]
+    restart: unless-stopped
+    command: ["uv", "run", "python", "-m", "archvault.worker", "--stage", "1"]
+    environment:
+      ARCHVAULT_CONFIG: /etc/archvault/archvault.yaml
+      ARCHVAULT_DATABASE__DSN: postgresql://${POSTGRES_USER:-archvault}:${POSTGRES_PASSWORD:-archvault-dev-password}@postgres:5432/${POSTGRES_DB:-archvault}
+      ARCHVAULT_TIKA__URL: http://tika:9998
+    volumes:
+      - ./deploy/config:/etc/archvault:ro
+      - ${NAS_HOT_HOST_PATH:-./.data/nas_hot}:/mnt/nas_hot:ro
+      - ${STAGING_HOST_PATH:-./.data/tape_staging}:/mnt/tape_staging:ro
+      - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      tika:
+        condition: service_healthy
+    networks:
+      - archvault_net
+
+  # STRICT NETWORK ISOLATION: AI worker attaches ONLY to `archvault_ai_internal` (`internal: true`)
+  # so it has zero outbound internet routing and only reads lightweight online proxies.
+  worker-stage2-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["workers"]
+    restart: unless-stopped
+    command: ["uv", "run", "python", "-m", "archvault.worker", "--stage", "2"]
+    environment:
+      ARCHVAULT_CONFIG: /etc/archvault/archvault.yaml
+      ARCHVAULT_DATABASE__DSN: postgresql://${POSTGRES_USER:-archvault}:${POSTGRES_PASSWORD:-archvault-dev-password}@postgres:5432/${POSTGRES_DB:-archvault}
+      ARCHVAULT_QWEN4__BASE_URL: ${QWEN4_BASE_URL:-http://qwen4.internal:8000/v1}
+      ARCHVAULT_QWEN4__API_KEY: ${QWEN4_API_KEY:-local-no-key}
+    volumes:
+      - ./deploy/config:/etc/archvault:ro
+      - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - archvault_ai_internal
+
+  worker-projector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["workers"]
+    restart: unless-stopped
+    command: ["uv", "run", "python", "-m", "archvault.projector"]
+    environment:
+      ARCHVAULT_CONFIG: /etc/archvault/archvault.yaml
+      ARCHVAULT_DATABASE__DSN: postgresql://${POSTGRES_USER:-archvault}:${POSTGRES_PASSWORD:-archvault-dev-password}@postgres:5432/${POSTGRES_DB:-archvault}
+      ARCHVAULT_MEILISEARCH__URL: http://meilisearch:7700
+      ARCHVAULT_MEILISEARCH__API_KEY: ${MEILI_MASTER_KEY:-archvault-dev-master-key-16chars}
+    volumes:
+      - ./deploy/config:/etc/archvault:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+    networks:
+      - archvault_net
+
+networks:
+  archvault_net:
+    driver: bridge
+  archvault_ai_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  pgdata:
+  meili_data:
+  ntfy_cache:

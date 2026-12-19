@@ -1,0 +1,47 @@
+default_tier: 1  # Unmatched paths get basic FS/hash metadata ONLY; never sent to AI
+
+tier0_blacklist:
+  # Any match here IMMEDIATELY forces Tier 0 (no Tika, no Proxy, no Qwen 4, no Meilisearch content)
+  path_globs:
+    - "**/tax/**"
+    - "**/taxes/**"
+    - "**/finance/**"
+    - "**/bank/**"
+    - "**/banking/**"
+    - "**/id_docs/**"
+    - "**/passport/**"
+    - "**/medical/**"
+    - "**/health/**"
+    - "**/legal/**"
+    - "**/private/**"
+    - "**/.ssh/**"
+    - "**/.gnupg/**"
+    - "**/secrets/**"
+  filename_globs:
+    - "*.key"
+    - "*.pem"
+    - "*.p12"
+    - "*.pfx"
+    - "*.kdbx"
+    - ".env"
+    - ".env.*"
+    - "*secret*"
+    - "*password*"
+    - "*recovery*"
+    - "*seedphrase*"
+    - "*ssn*"
+
+tier2_ai_allowlist:
+  # ONLY explicitly listed directories (and not matching Tier 0) may run Stage 2 local Qwen 4
+  path_globs:
+    - "photos/**"
+    - "videos/**"
+    - "immich_archive/**"
+    - "papers/**"
+    - "books/**"
+    - "notes/**"
+    - "projects/**"
+  exclude_mime_prefixes:
+    - "application/octet-stream"
+    - "application/x-executable"
+  max_file_size_mb_for_tika: 200

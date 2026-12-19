@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<properties>
+  <parsers>
+    <!-- Disable Tesseract OCR parser completely (skipOcr=true); OCR/visual understanding runs asynchronously in Stage 2 local Qwen 4 -->
+    <parser class="org.apache.tika.parser.DefaultParser">
+      <parser-exclude class="org.apache.tika.parser.ocr.TesseractOCRParser"/>
+    </parser>
+    <parser class="org.apache.tika.parser.pdf.PDFParser">
+      <params>
+        <param name="ocrStrategy" type="string">no_ocr</param>
+      </params>
+    </parser>
+  </parsers>
+</properties>
