@@ -230,12 +230,33 @@ def enqueue_job(
                 INSERT INTO jobs (sha256, stage, plugin_name, priority, max_attempts)
                 VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (sha256, plugin_name) DO UPDATE SET
-                    status = 'pending',
-                    attempts = 0,
-                    locked_until = NULL,
+                    status = CASE
+                        WHEN jobs.status = 'running'
+                             AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                            THEN 'running'
+                        ELSE 'pending'
+                    END,
+                    dirty = CASE
+                        WHEN jobs.status = 'running'
+                             AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                            THEN TRUE
+                        ELSE FALSE
+                    END,
+                    attempts = CASE
+                        WHEN jobs.status = 'running'
+                             AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                            THEN jobs.attempts
+                        ELSE 0
+                    END,
+                    locked_until = CASE
+                        WHEN jobs.status = 'running'
+                             AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                            THEN jobs.locked_until
+                        ELSE NULL
+                    END,
                     last_error = NULL,
                     updated_at = now()
-                WHERE jobs.stage = 3 AND jobs.status <> 'running'
+                WHERE jobs.stage = 3
                 RETURNING id
                 """,
                 (sha256, stage, plugin_name, priority, max_attempts),
@@ -254,6 +275,40 @@ def enqueue_job(
         return int(row["id"]) if row is not None else None
 
 
+def reap_expired_jobs(
+    conn: psycopg.Connection[dict[str, Any]],
+    *,
+    stage: int,
+    plugin_names: Sequence[str] | None = None,
+) -> int:
+    """Reap expired `running` jobs whose `attempts >= max_attempts` so locks never deadlock."""
+    plugin_filter = list(plugin_names) if plugin_names else None
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE jobs
+            SET status = CASE WHEN dirty THEN 'pending' ELSE 'failed' END,
+                dirty = FALSE,
+                attempts = CASE WHEN dirty THEN 0 ELSE attempts END,
+                locked_until = NULL,
+                last_error = COALESCE(last_error, 'Worker lease expired after max_attempts'),
+                updated_at = now()
+            WHERE stage = %(stage)s
+              AND status IN ('pending', 'running')
+              AND status = 'running'
+              AND locked_until IS NOT NULL
+              AND locked_until < now()
+              AND attempts >= max_attempts
+              AND (
+                  %(plugin_names)s::text[] IS NULL
+                  OR plugin_name = ANY(%(plugin_names)s::text[])
+              )
+            """,
+            {"stage": stage, "plugin_names": plugin_filter},
+        )
+        return int(cur.rowcount or 0)
+
+
 def claim_next_job(
     conn: psycopg.Connection[dict[str, Any]],
     *,
@@ -263,8 +318,10 @@ def claim_next_job(
 ) -> dict[str, Any] | None:
     """Atomically claim the next runnable job for `stage` using `FOR UPDATE SKIP LOCKED`.
 
-    Reclaims expired `running` locks whose `attempts < max_attempts` automatically.
+    Reaps expired max-attempt locks to `failed` (or `pending` if dirty) and reclaims
+    expired `running` locks whose `attempts < max_attempts` automatically.
     """
+    reap_expired_jobs(conn, stage=stage, plugin_names=plugin_names)
     plugin_filter = list(plugin_names) if plugin_names else None
     with conn.cursor() as cur:
         cur.execute(
@@ -273,6 +330,7 @@ def claim_next_job(
                 SELECT id
                 FROM jobs
                 WHERE stage = %(stage)s
+                  AND status IN ('pending', 'running')
                   AND (
                       status = 'pending'
                       OR (
@@ -292,6 +350,7 @@ def claim_next_job(
             )
             UPDATE jobs AS j
             SET status = 'running',
+                dirty = FALSE,
                 attempts = j.attempts + 1,
                 locked_until = now() + make_interval(secs => %(lock_timeout)s),
                 updated_at = now()
@@ -314,14 +373,16 @@ def complete_job(
     *,
     status: str = "done",
 ) -> None:
-    """Mark a claimed job as completed (`done` or `skipped`)."""
+    """Mark a claimed job completed (`done` or `skipped`), or requeue if marked `dirty`."""
     if status not in {"done", "skipped"}:
         raise ValueError(f"complete_job status must be 'done' or 'skipped', got {status!r}")
     with conn.cursor() as cur:
         cur.execute(
             """
             UPDATE jobs
-            SET status = %s,
+            SET status = CASE WHEN dirty THEN 'pending' ELSE %s END,
+                dirty = FALSE,
+                attempts = CASE WHEN dirty THEN 0 ELSE attempts END,
                 locked_until = NULL,
                 last_error = NULL,
                 updated_at = now()
@@ -336,12 +397,17 @@ def fail_job(
     job_id: int,
     error_message: str,
 ) -> str:
-    """Record a job failure; requeues as `pending` if attempts remain, else marks `failed`."""
+    """Record a job failure; requeues as `pending` if attempts remain or `dirty`, else `failed`."""
     with conn.cursor() as cur:
         cur.execute(
             """
             UPDATE jobs
-            SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+            SET status = CASE
+                    WHEN dirty OR attempts < max_attempts THEN 'pending'
+                    ELSE 'failed'
+                END,
+                dirty = FALSE,
+                attempts = CASE WHEN dirty THEN 0 ELSE attempts END,
                 locked_until = NULL,
                 last_error = %s,
                 updated_at = now()

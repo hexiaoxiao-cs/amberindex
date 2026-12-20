@@ -13,6 +13,7 @@ Enforces:
 from __future__ import annotations
 
 import hashlib
+import logging
 import mimetypes
 import os
 from collections.abc import Iterator, Sequence
@@ -28,6 +29,8 @@ from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
 if TYPE_CHECKING:
     from amberindex.config import AmberindexConfig
     from amberindex.plugins.base import PluginRegistry
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_STAGE1_PLUGINS: tuple[str, ...] = ("exiftool", "tika", "proxy")
@@ -194,8 +197,13 @@ def _unlink_purged_artifacts(
                 continue
             if resolved_target.is_file():
                 resolved_target.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning(
+                "Failed to unlink purged Tier 0 artifact %s (%s: %s)",
+                raw_target,
+                type(exc).__name__,
+                exc,
+            )
 
 
 class Scanner:
@@ -231,30 +239,6 @@ class Scanner:
         self.allow_sensitive_on_local = allow_sensitive_on_local
         self.tika_locality = tika_locality
         self.remote_tier0_policy = remote_tier0_policy
-
-    def _enqueue_stage1_for_object(
-        self,
-        *,
-        sha256: str,
-        privacy_tier: PrivacyTier,
-        size_bytes: int,
-    ) -> int:
-        plugins = select_stage1_plugins_for_object(
-            self.policy,
-            privacy_tier=privacy_tier,
-            size_bytes=size_bytes,
-            stage1_plugins=self.stage1_plugins,
-            allow_sensitive_on_local=self.allow_sensitive_on_local,
-            tika_locality=self.tika_locality,
-            remote_tier0_policy=self.remote_tier0_policy,
-            registry=self.registry,
-            config=self.config,
-        )
-        enqueued = 0
-        for plugin_name in plugins:
-            if self.store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name) is not None:
-                enqueued += 1
-        return enqueued
 
     @staticmethod
     def _iter_scandir_files(
@@ -306,9 +290,18 @@ class Scanner:
 
         yield from _walk_dir(root, "", True)
 
-    def _hash_one_file(self, full_path: Path) -> tuple[str, str]:
-        """Compute streaming SHA-256 + MIME type in one open() (releases GIL in OpenSSL C)."""
-        return compute_sha256_and_mime(full_path, chunk_size=self.chunk_size)
+    def _hash_one_file(self, full_path: Path) -> tuple[str, str] | None:
+        """Compute streaming SHA-256 + MIME in one open(); returns None if file vanished."""
+        try:
+            return compute_sha256_and_mime(full_path, chunk_size=self.chunk_size)
+        except OSError as exc:
+            logger.warning(
+                "Skipping unreadable/vanished file during scan: %s (%s: %s)",
+                full_path,
+                type(exc).__name__,
+                exc,
+            )
+            return None
 
     def _flush_hash_chunk(
         self,
@@ -320,6 +313,7 @@ class Scanner:
         purge_existing: bool,
         stats: ScanStats,
         pool: ThreadPoolExecutor | None,
+        seen_paths: set[str],
     ) -> None:
         if not chunk:
             return
@@ -329,9 +323,13 @@ class Scanner:
             hashed_results = [self._hash_one_file(item[0]) for item in chunk]
 
         jobs_to_enqueue: list[tuple[str, int, str]] = []
-        for (_full_path, rel_path, st, cached), (sha256, mime_type) in zip(
+        for (_full_path, rel_path, st, cached), hashed in zip(
             chunk, hashed_results, strict=True
         ):
+            if hashed is None:
+                seen_paths.discard(rel_path)
+                continue
+            sha256, mime_type = hashed
             mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
             stats.hashed_files += 1
             decision = self.policy.classify(rel_path, mime_type=mime_type)
@@ -350,6 +348,7 @@ class Scanner:
             )
             if upsert_res.downgraded_to_tier0:
                 stats.tier0_downgrades += 1
+            if upsert_res.purged_artifact_paths:
                 _unlink_purged_artifacts(
                     self.artifacts_root,
                     upsert_res.purged_artifact_paths,
@@ -486,10 +485,15 @@ class Scanner:
                     decision = self.policy.classify(rel_path, mime_type=mime_type)
                     if decision.tier == PrivacyTier.TIER0_BLACKLIST:
                         stats.tier0_files += 1
+                    has_derived = bool(cached.get("has_derived_data", True))
                     needs_tier_update = (
                         cached_tier is None
                         or int(decision.tier) < int(cached_tier)
-                        or (decision.tier == PrivacyTier.TIER0_BLACKLIST and purge_existing)
+                        or (
+                            decision.tier == PrivacyTier.TIER0_BLACKLIST
+                            and purge_existing
+                            and has_derived
+                        )
                     )
                     if needs_tier_update:
                         upsert_res = self.store.upsert_object(
@@ -502,11 +506,22 @@ class Scanner:
                         cached["privacy_tier"] = int(upsert_res.effective_tier)
                         if upsert_res.downgraded_to_tier0:
                             stats.tier0_downgrades += 1
+                        if upsert_res.purged_artifact_paths:
                             _unlink_purged_artifacts(
                                 self.artifacts_root,
                                 upsert_res.purged_artifact_paths,
                                 readonly_roots=self.readonly_roots + ((volume_id, root),),
                             )
+                        if (
+                            upsert_res.downgraded_to_tier0
+                            or upsert_res.purged_artifact_paths
+                            or (
+                                decision.tier == PrivacyTier.TIER0_BLACKLIST
+                                and purge_existing
+                                and has_derived
+                            )
+                        ):
+                            cached["has_derived_data"] = False
                             self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
                     continue
 
@@ -520,6 +535,7 @@ class Scanner:
                         purge_existing=purge_existing,
                         stats=stats,
                         pool=pool,
+                        seen_paths=seen_paths,
                     )
                     pending_chunk.clear()
 
@@ -532,6 +548,7 @@ class Scanner:
                     purge_existing=purge_existing,
                     stats=stats,
                     pool=pool,
+                    seen_paths=seen_paths,
                 )
         finally:
             if pool is not None:

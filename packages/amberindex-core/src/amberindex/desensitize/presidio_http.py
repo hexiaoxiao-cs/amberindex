@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
 from amberindex.desensitize.base import (
-    CJK_RE,
     DEFAULT_PRESIDIO_ENTITIES,
-    LATIN_RE,
     PROTECTED_SPAN_RE,
     DesensitizationReport,
     apply_span_redactions,
     overlaps_any,
+    select_languages_for_chunk,
     split_chunks,
 )
 
@@ -43,29 +43,30 @@ class PresidioHttpBackend:
         self.score_threshold = float(score_threshold)
         self.timeout_seconds = float(timeout_seconds)
         self._http_client = http_client
+        self._owned_client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self) -> httpx.Client:
+        if self._http_client is not None:
+            return self._http_client
+        with self._client_lock:
+            if self._owned_client is None:
+                self._owned_client = httpx.Client(timeout=self.timeout_seconds)
+            return self._owned_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._owned_client is not None:
+                self._owned_client.close()
+                self._owned_client = None
 
     def _select_languages_for_chunk(self, chunk: str) -> list[str]:
-        selected: list[str] = []
-        has_cjk = bool(CJK_RE.search(chunk))
-        has_latin = bool(LATIN_RE.search(chunk))
-        if has_cjk and "zh" in self.languages:
-            selected.append("zh")
-        for lang in self.languages:
-            if lang == "zh":
-                continue
-            if has_latin or not selected:
-                selected.append(lang)
-        if not selected:
-            selected.append(self.languages[0])
-        return selected
+        return select_languages_for_chunk(chunk, self.languages)
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> Any:
         try:
-            if self._http_client is not None:
-                resp = self._http_client.post(url, json=payload, timeout=self.timeout_seconds)
-            else:
-                with httpx.Client(timeout=self.timeout_seconds) as client:
-                    resp = client.post(url, json=payload)
+            client = self._get_client()
+            resp = client.post(url, json=payload, timeout=self.timeout_seconds)
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:

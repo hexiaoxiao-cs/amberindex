@@ -1,10 +1,31 @@
 (() => {
   "use strict";
 
+  const AUTH_TOKEN_KEY = "amberindex_auth_token";
   const state = {
     activeTab: "search",
     searchTimer: null,
+    searchSeq: 0,
+    searchAbortCtrl: null,
+    authPromptOpen: false,
   };
+
+  function getStoredAuthToken() {
+    try {
+      return sessionStorage.getItem(AUTH_TOKEN_KEY) || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function setStoredAuthToken(tok) {
+    try {
+      if (tok) sessionStorage.setItem(AUTH_TOKEN_KEY, tok);
+      else sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    } catch (_) {
+      // ignore storage restrictions
+    }
+  }
 
   function escapeHtml(val) {
     return String(val ?? "")
@@ -49,15 +70,38 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
   }
 
-  async function apiFetch(url, options = {}) {
+  async function apiFetch(url, options = {}, _retriedAuth = false) {
     const method = String(options.method || "GET").toUpperCase();
     const extraHeaders = method !== "GET" && method !== "HEAD"
       ? { "X-AmberIndex-Action": "1" }
       : {};
+    const token = getStoredAuthToken();
+    const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
     const resp = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...extraHeaders, ...(options.headers || {}) },
       ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...extraHeaders,
+        ...authHeaders,
+        ...(options.headers || {}),
+      },
     });
+    if (resp.status === 401 && !_retriedAuth && !state.authPromptOpen) {
+      state.authPromptOpen = true;
+      try {
+        const entered = window.prompt(
+          "AmberIndex Web UI requires an auth token (`web.auth_token`). Enter bearer token:"
+        );
+        if (entered && entered.trim()) {
+          setStoredAuthToken(entered.trim());
+          state.authPromptOpen = false;
+          return apiFetch(url, options, true);
+        }
+        setStoredAuthToken("");
+      } finally {
+        state.authPromptOpen = false;
+      }
+    }
     if (!resp.ok) {
       let detail = `${resp.status} ${resp.statusText}`;
       try {
@@ -171,8 +215,16 @@
     const grid = document.getElementById("search-results");
     metaEl.textContent = "Searching...";
 
+    if (state.searchAbortCtrl) {
+      state.searchAbortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    state.searchAbortCtrl = ctrl;
+    const seq = ++state.searchSeq;
+
     try {
-      const data = await apiFetch(`/api/search?${params.toString()}`);
+      const data = await apiFetch(`/api/search?${params.toString()}`, { signal: ctrl.signal });
+      if (seq !== state.searchSeq) return;
       metaEl.textContent = `${data.total} result(s)${data.hybrid_used ? " · Hybrid AI" : ""}`;
       if (!data.hits.length) {
         grid.innerHTML = `
@@ -277,6 +329,9 @@
         card.addEventListener("click", () => openObjectDrawer(card.dataset.sha));
       });
     } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
       metaEl.textContent = "Error";
       grid.innerHTML = `<div class="empty-state">Search failed: ${escapeHtml(err.message)}</div>`;
     }
@@ -1079,7 +1134,14 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") closeDrawer();
-      if (e.key === "/" && document.activeElement.tagName !== "INPUT") {
+      const active = document.activeElement;
+      const isEditing =
+        active &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable);
+      if (e.key === "/" && !isEditing) {
         e.preventDefault();
         switchTab("search");
         searchInput.focus();

@@ -135,6 +135,11 @@ class MtlsNodeClient:
         resp.raise_for_status()
         return resp.json().get("task")
 
+    def extend_task_lease(self, task_id: int) -> dict[str, Any]:
+        resp = self._client.post(f"/api/node-rpc/tasks/{task_id}/extend")
+        resp.raise_for_status()
+        return dict(resp.json())
+
     def complete_task(
         self, task_id: int, *, result: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -201,13 +206,41 @@ class ArchiverNodeAgent:
                 task_id=task_id, task_type=task_type, status="failed", error=err
             )
 
+        # Keep heartbeat & task lease alive on a background thread so multi-hour tape/optical
+        # tasks never go `stale` or suffer duplicate lease expiry.
+        lease_stop = threading.Event()
+        keepalive_interval = max(
+            1.0, min(float(self.config.node_agent.heartbeat_interval_seconds), 60.0)
+        )
+
+        def _keepalive_loop() -> None:
+            while not lease_stop.wait(keepalive_interval):
+                try:
+                    self.send_heartbeat()
+                except Exception as exc:
+                    logger.debug("Background heartbeat during task #%d failed: %s", task_id, exc)
+                try:
+                    self.client.extend_task_lease(task_id)
+                except Exception as exc:
+                    logger.debug("Background lease extend for task #%d failed: %s", task_id, exc)
+
+        keepalive_thread = threading.Thread(
+            target=_keepalive_loop,
+            name=f"amber-lease-{task_id}",
+            daemon=True,
+        )
+        keepalive_thread.start()
         try:
             result = handler(payload)
+            lease_stop.set()
+            keepalive_thread.join(timeout=2.0)
             self.client.complete_task(task_id, result=result)
             return ExecutedNodeTask(
                 task_id=task_id, task_type=task_type, status="done", result=result
             )
         except Exception as exc:
+            lease_stop.set()
+            keepalive_thread.join(timeout=2.0)
             err = f"{type(exc).__name__}: {exc}"
             logger.exception("Archiver task %d (%s) failed", task_id, task_type)
             self.client.fail_task(task_id, error=err)
@@ -247,8 +280,10 @@ class ArchiverNodeAgent:
 
 def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
     """Wire built-in local Archiver execution handlers for a live Archiver node."""
+    from amberindex.storage_guard import collect_readonly_storage_roots
     from amberindex.tape.agent import TapeAgent
     from amberindex.tape.driver import RealLtoDriver
+    from amberindex.tape.restore import ElevatorRestorer
     from amberindex.tape.watermark import EvictionEngine
     from amberindex.targets import OpticalDiscTarget, RemoteNasTarget, RemovableDiskTarget
 
@@ -260,6 +295,8 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
             bconsole_config_path=rt.config.tape.bconsole_config_path,
         )
         res = TapeAgent(rt.store, drv, rt.config, rt.notifier).handle_tape_insertion()
+        if res.action == "error":
+            raise RuntimeError(res.error or "TapeAgent encountered an unhandled error")
         return {
             "action": res.action,
             "volume_id": res.volume_id,
@@ -282,6 +319,36 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
             "file_count": len(plan.files),
             "planned_bytes": plan.planned_bytes,
             "fill_percent": plan.fill_percent,
+        }
+
+    def _optical_build(payload: dict[str, Any]) -> dict[str, Any]:
+        target = OpticalDiscTarget(
+            store=rt.store, config=rt.config, policy=rt.policy, volume_roots=rt.volume_roots
+        )
+        plan = target.plan_disc(
+            volume_id=str(payload["volume_id"]),
+            media_profile=str(payload.get("media_profile", "bdr-25g")),
+            par2_redundancy_percent=int(payload.get("par2_percent", 10)),
+            profile_filter=payload.get("profile"),
+        )
+        work_dir = Path(
+            str(payload.get("work_dir") or (rt.config.paths.staging_root / "optical_work"))
+        )
+        output_iso = Path(str(payload["output_iso"])) if payload.get("output_iso") else None
+        res = target.build_iso(
+            plan,
+            work_dir=work_dir,
+            output_iso=output_iso,
+            generate_par2=bool(payload.get("generate_par2", True)),
+            geo_zone=str(payload.get("geo_zone", "home")),
+        )
+        return {
+            "volume_id": res.volume_id,
+            "staging_tree": str(res.staging_tree),
+            "iso_path": str(res.iso_path) if res.iso_path else None,
+            "files_copied": res.files_copied,
+            "total_bytes": res.total_bytes,
+            "par2_generated": res.par2_generated,
         }
 
     def _optical_verify(payload: dict[str, Any]) -> dict[str, Any]:
@@ -352,13 +419,46 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
             "freed_bytes": res.freed_bytes,
         }
 
+    def _restore(payload: dict[str, Any]) -> dict[str, Any]:
+        shas = [str(s) for s in (payload.get("sha256s") or []) if str(s)]
+        if not shas:
+            raise ValueError("restore task payload requires non-empty `sha256s` list")
+        out_dir = Path(str(payload["out_dir"]))
+        volume = payload.get("volume_id")
+        restorer = ElevatorRestorer(rt.store)
+        plan = restorer.plan_restore(shas, preferred_volume=str(volume) if volume else None)
+        ro_roots = collect_readonly_storage_roots(rt.config)
+        restored_files = 0
+        total_bytes = 0
+        for vol_id, items in plan.items():
+            vol_root = (
+                Path(str(payload["volume_root"]))
+                if payload.get("volume_root")
+                else rt.volume_roots.get(vol_id, rt.config.paths.ltfs_mountpoint)
+            )
+            rep = restorer.restore_volume_items(
+                volume_root=vol_root,
+                items=items,
+                out_dir=out_dir,
+                readonly_roots=ro_roots,
+            )
+            restored_files += len(rep.items)
+            total_bytes += rep.total_bytes
+        return {
+            "restored_files": restored_files,
+            "total_bytes": total_bytes,
+            "volumes": sorted(plan.keys()),
+        }
+
     return {
         "tape_flush": _tape_flush,
         "optical_plan": _optical_plan,
+        "optical_build": _optical_build,
         "optical_verify": _optical_verify,
         "remote_sync": _remote_sync,
         "hdd_flush": _hdd_flush,
         "watermark_evict": _watermark_evict,
+        "restore": _restore,
     }
 
 

@@ -8,10 +8,11 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from cryptography import x509
 from fastapi.testclient import TestClient
@@ -25,21 +26,49 @@ from amberindex.bareos_sync import (
 )
 from amberindex.catalog import InMemoryCatalogStore
 from amberindex.compliance import ComplianceEvaluator
-from amberindex.config import AmberindexConfig, BareosSyncConfig, PathsConfig
+from amberindex.config import (
+    AmberindexConfig,
+    BareosSyncConfig,
+    MtlsConfig,
+    PathsConfig,
+    PrivacyRuntimeConfig,
+    TikaConfig,
+    WebConfig,
+)
 from amberindex.desensitize.pipeline import build_desensitizer, clear_desensitizer_cache
-from amberindex.mtls import MtlsAuthError, clear_mtls_caches, verify_peer_certificate
+from amberindex.location_fmt import format_bareos_container_path
+from amberindex.mtls import (
+    MtlsAuthError,
+    build_server_ssl_context,
+    clear_mtls_caches,
+    verify_peer_certificate,
+)
 from amberindex.notify import RecordingNotifier
 from amberindex.packer import TarPacker
-from amberindex.pki import init_ca, issue_node_cert, revoke_cert
-from amberindex.plugins.base import ExtractionContext, ExtractionResult, PluginRegistry
+from amberindex.pki import init_ca, issue_node_cert, issue_server_cert, revoke_cert
+from amberindex.plugins.base import (
+    ArtifactOutput,
+    ExtractionContext,
+    ExtractionResult,
+    PluginRegistry,
+)
 from amberindex.plugins.exiftool_plugin import ExifToolPlugin
+from amberindex.plugins.tika_plugin import TikaPlugin
 from amberindex.policy import PolicyConfig, PrivacyPolicy, PrivacyTier, load_policy
 from amberindex.projector import InMemorySearchIndexClient, MeilisearchProjector
 from amberindex.scanner import Scanner, compute_sha256
 from amberindex.tape import manifest as manifest_mod
-from amberindex.tape.manifest import export_tape_manifest, verify_tape_manifest
+from amberindex.tape.manifest import (
+    ManifestVerificationError,
+    export_tape_manifest,
+    import_tape_manifest,
+    verify_tape_manifest,
+)
+from amberindex.tape.restore import ElevatorRestorer, RestoreError
+from amberindex.tape.watermark import EvictionEngine
 from amberindex.targets.optical_disc import OpticalDiscTarget
-from amberindex.web.app import create_app
+from amberindex.targets.removable_disk import RemovableDiskTarget
+from amberindex.web.app import create_app, create_node_rpc_app
 from amberindex.web.deps import WebServices
 from amberindex.worker import Worker
 
@@ -276,12 +305,12 @@ def test_bareos_syncer_skips_fallback_index_when_all_rows_have_sha256(
 
     fallback_called = False
 
-    def _forbid_fallback() -> dict[tuple[str, int], str]:
+    def _forbid_fallback(*_args: Any, **_kwargs: Any) -> dict[tuple[str, int], str]:
         nonlocal fallback_called
         fallback_called = True
         return {}
 
-    syncer._build_existing_fallback_index = _forbid_fallback  # type: ignore[method-assign]
+    store.find_objects_by_rel_path_and_size = _forbid_fallback  # type: ignore[method-assign]
 
     get_obj_calls = 0
     orig_get_obj = store.get_object
@@ -679,3 +708,777 @@ def test_optical_disc_par2_uses_recursive_dir_avoiding_arg_max(tmp_path: Path) -
     assert "-B" in cmd
     # Constant argv size (never scales with 40 or 50,000 files!)
     assert len(cmd) <= 8
+
+
+# ---------------------------------------------------------------------------
+# DeepInvestigator Round 2 Hardening Regression Tests (P0 & P1)
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_commit_job_result_blocks_stale_write_and_unlinks_artifact_on_tier0_race(
+    tmp_path: Path,
+) -> None:
+    """Mid-flight Tier 0 downgrade during Stage 1/2 MUST abort commit and unlink disk artifact."""
+    store = InMemoryCatalogStore()
+    store.register_volume(volume_id="NAS-HOT", driver="posix", tier="hot", status="online")
+    policy = load_policy(POLICY_PATH)
+    cfg = AmberindexConfig(
+        paths=PathsConfig(
+            nas_hot_root=tmp_path / "hot",
+            staging_root=tmp_path / "staging",
+            artifacts_root=tmp_path / "artifacts",
+        ),
+        privacy=PrivacyRuntimeConfig(allow_sensitive_on_local=False),
+    )
+    (cfg.paths.nas_hot_root / "photos").mkdir(parents=True)
+    cfg.paths.artifacts_root.mkdir(parents=True)
+
+    f = cfg.paths.nas_hot_root / "photos" / "race.jpg"
+    raw = b"\xff\xd8\xff\xe0race-image-bytes"
+    f.write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest()
+
+    store.upsert_object(
+        sha256=sha,
+        size_bytes=len(raw),
+        mime_type="image/jpeg",
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+    )
+    store.upsert_location(sha256=sha, volume_id="NAS-HOT", rel_path="photos/race.jpg")
+    store.enqueue_job(sha256=sha, stage=1, plugin_name="race_proxy")
+
+    written_artifact_path = cfg.paths.artifacts_root / sha[:2] / sha / "thumb_webp.webp"
+
+    class _RacePlugin:
+        name = "race_proxy"
+        version = 1
+        stage = 1
+        min_privacy_tier = 1
+        depends_on = ()
+        mime_prefixes = ("image/",)
+
+        def run(self, ctx: ExtractionContext) -> ExtractionResult:
+            written_artifact_path.parent.mkdir(parents=True, exist_ok=True)
+            written_artifact_path.write_bytes(b"fake-webp")
+            # Simulate concurrent Scanner discovering same sha256 under Tier 0 path mid-flight!
+            store.upsert_object(
+                sha256=ctx.sha256,
+                size_bytes=ctx.size_bytes,
+                mime_type=ctx.mime_type,
+                privacy_tier=PrivacyTier.TIER0_BLACKLIST,
+                purge_existing_tier0=True,
+            )
+            return ExtractionResult(
+                payload={"width": 100},
+                artifacts=(
+                    ArtifactOutput(
+                        artifact_type="thumb_webp",
+                        rel_path=f"{ctx.sha256[:2]}/{ctx.sha256}/thumb_webp.webp",
+                        size_bytes=9,
+                    ),
+                ),
+            )
+
+    reg = PluginRegistry()
+    reg.register(_RacePlugin())  # type: ignore[arg-type]
+    worker = Worker(store, reg, cfg, policy)
+    assert worker.run_once(stage=1) is True
+
+    # Zero stale enrichments/artifacts persisted, job marked skipped, and disk file unlinked!
+    assert store.list_enrichments(sha) == []
+    assert store.list_artifacts(sha) == []
+    assert not written_artifact_path.exists()
+    jobs = store.list_jobs(sha256=sha, stage=1)
+    assert jobs[0]["status"] == "skipped"
+
+
+def test_stage3_dirty_flag_requeues_and_reaps_expired_max_attempt_jobs() -> None:
+    """Enqueueing Stage 3 while running sets `dirty` so completion re-queues; zombies get reaped."""
+    store = InMemoryCatalogStore()
+    sha = hashlib.sha256(b"dirty-and-zombie").hexdigest()
+    store.upsert_object(
+        sha256=sha,
+        size_bytes=16,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+    )
+
+    # 1. Single-job dirty flag
+    store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+    claimed = store.claim_next_job(stage=3)
+    assert claimed is not None
+    # Concurrent mutation arrives while projector is actively pushing the old snapshot
+    store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+    store.complete_job(int(claimed["id"]), status="done")
+
+    # MUST transition back to `pending` (zero lost Meilisearch updates!)
+    reclaimed = store.claim_next_job(stage=3)
+    assert reclaimed is not None and reclaimed["id"] == claimed["id"]
+    # Batch completion also honors dirty flag
+    store.enqueue_jobs_batch([(sha, 3, "projector")])
+    store.complete_jobs_batch([int(reclaimed["id"])], status="done")
+    reclaimed2 = store.claim_next_job(stage=3)
+    assert reclaimed2 is not None and reclaimed2["id"] == claimed["id"]
+    store.complete_job(int(reclaimed2["id"]), status="done")
+    assert store.claim_next_job(stage=3) is None
+
+    # 2. Max-attempt crash reaper: expired `running` job at `attempts == max_attempts` -> `failed`
+    store.enqueue_job(sha256=sha, stage=1, plugin_name="flaky", max_attempts=1)
+    j = store.claim_next_job(stage=1)
+    assert j is not None and j["attempts"] == 1
+    # Force lease expiry into the past
+    store.jobs[int(j["id"])]["locked_until"] = datetime.now(UTC) - timedelta(seconds=10)
+    assert store.claim_next_job(stage=1) is None
+    assert store.jobs[int(j["id"])]["status"] == "failed"
+
+
+def test_worker_drain_stage2_refunds_empty_slot_and_drains_embedder_child(tmp_path: Path) -> None:
+    """`drain_stage(2)` must refund unused slots when queue temporarily empties for child jobs."""
+    store = InMemoryCatalogStore()
+    store.register_volume(volume_id="NAS-HOT", driver="posix", tier="hot", status="online")
+    policy = load_policy(POLICY_PATH)
+    cfg = AmberindexConfig(
+        paths=PathsConfig(
+            nas_hot_root=tmp_path / "hot",
+            staging_root=tmp_path / "staging",
+            artifacts_root=tmp_path / "artifacts",
+        )
+    )
+    (cfg.paths.nas_hot_root / "notes").mkdir(parents=True)
+    p = cfg.paths.nas_hot_root / "notes" / "child.txt"
+    p.write_text("hello world", encoding="utf-8")
+    sha = compute_sha256(p)
+    store.upsert_object(
+        sha256=sha,
+        size_bytes=11,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+    )
+    store.upsert_location(sha256=sha, volume_id="NAS-HOT", rel_path="notes/child.txt")
+    store.enqueue_job(sha256=sha, stage=2, plugin_name="qwen4_understand")
+
+    class _UnderstandPlugin:
+        name = "qwen4_understand"
+        version = 1
+        stage = 2
+        min_privacy_tier = 2
+        depends_on = ()
+        mime_prefixes = ("",)
+
+        def run(self, ctx: ExtractionContext) -> ExtractionResult:
+            time.sleep(0.05)
+            return ExtractionResult(payload={"doc_type": "note", "summary": "Hello"})
+
+    class _EmbedPlugin:
+        name = "embedder"
+        version = 1
+        stage = 2
+        min_privacy_tier = 2
+        depends_on = ("qwen4_understand",)
+        mime_prefixes = ("",)
+
+        def run(self, ctx: ExtractionContext) -> ExtractionResult:
+            return ExtractionResult(
+                payload={"model_id": "test-embed"},
+                embedding=[0.1, 0.2, 0.3],
+                embedding_model_id="test-embed",
+            )
+
+    reg = PluginRegistry()
+    reg.register(_UnderstandPlugin())  # type: ignore[arg-type]
+    reg.register(_EmbedPlugin())  # type: ignore[arg-type]
+
+    worker = Worker(store, reg, cfg, policy)
+    processed = worker.drain_stage(2, max_jobs=4, concurrency=4)
+    assert processed == 2
+    assert len(store.list_embeddings(sha)) == 1
+
+
+def test_remote_tika_blocks_binary_and_remote_web_redacts_compliance_and_restore_cmd(
+    tmp_path: Path,
+) -> None:
+    """Remote Tika refuses binary docs; remote Web redacts Tier 0 paths and Bareos restore_cmd."""
+    policy = load_policy(POLICY_PATH)
+    cfg = AmberindexConfig(
+        paths=PathsConfig(
+            nas_hot_root=tmp_path / "hot",
+            staging_root=tmp_path / "staging",
+            artifacts_root=tmp_path / "artifacts",
+        ),
+        tika=TikaConfig(url="https://tika.example.invalid", locality="remote"),
+        web=WebConfig(locality="remote"),
+        privacy=PrivacyRuntimeConfig(
+            allow_sensitive_on_local=True,
+            desensitize_remote_requests=True,
+            desensitizer_engine="regex",
+        ),
+    )
+
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nsecret-tax-id-123-45-6789")
+
+    called_http = False
+
+    def _forbid_http(request: httpx.Request) -> httpx.Response:
+        nonlocal called_http
+        called_http = True
+        return httpx.Response(200, json=[])
+
+    tika_client = httpx.Client(transport=httpx.MockTransport(_forbid_http))
+    plugin = TikaPlugin(http_client=tika_client)
+    res = plugin.run(
+        ExtractionContext(
+            sha256="a" * 64,
+            size_bytes=pdf.stat().st_size,
+            mime_type="application/pdf",
+            privacy_tier=PrivacyTier.TIER1_METADATA_ONLY,
+            source_path=pdf,
+            rel_path="docs/invoice.pdf",
+            artifacts_root=cfg.paths.artifacts_root,
+            config=cfg,
+            policy=policy,
+        )
+    )
+    tika_client.close()
+    assert res.skipped is True
+    assert "binary document" in (res.skip_reason or "")
+    assert called_http is False
+
+    # Remote Web UI: `/api/compliance` masks Tier 0 path and `/api/objects/{sha}` scrubs command
+    store = InMemoryCatalogStore()
+    store.register_volume(volume_id="NAS-HOT", driver="posix", tier="hot", status="online")
+    store.register_volume(volume_id="BAR-001", driver="bareos", tier="cold", status="offline")
+
+    t0_sha = hashlib.sha256(b"tax-secret").hexdigest()
+    store.upsert_object(
+        sha256=t0_sha,
+        size_bytes=10,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER0_BLACKLIST,
+    )
+    store.upsert_location(
+        sha256=t0_sha, volume_id="NAS-HOT", rel_path="tax/john.doe@corp.com-ssn.pdf", state="active"
+    )
+
+    t1_sha = hashlib.sha256(b"bareos-doc").hexdigest()
+    store.upsert_object(
+        sha256=t1_sha,
+        size_bytes=10,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER1_METADATA_ONLY,
+    )
+    store.upsert_location(
+        sha256=t1_sha,
+        volume_id="BAR-001",
+        container_path=format_bareos_container_path(
+            job_id=99,
+            client_name="nas-fd",
+            start_file=0,
+            end_file=1,
+            part_index=1,
+            total_parts=1,
+        ),
+        rel_path="/mnt/nas/finance/tax/alice@example.com_statement.pdf",
+        state="active",
+    )
+
+    svc = WebServices(
+        config=cfg,
+        policy=policy,
+        store=store,
+        search_client=InMemorySearchIndexClient(),
+        notifier=RecordingNotifier(),
+    )
+    client = TestClient(create_app(services=svc))
+
+    comp = client.get("/api/compliance").json()
+    sample_paths = [o["path"] for o in comp["non_compliant_sample"]]
+    assert "[REDACTED_TIER0]" in sample_paths
+    assert all("john.doe@corp.com" not in p for p in sample_paths)
+
+    obj_resp = client.get(f"/api/objects/{t1_sha}").json()
+    restore_cmd = obj_resp["restore_commands"][0]["command"]
+    assert "alice@example.com" not in restore_cmd
+    assert "finance/tax" not in restore_cmd
+
+
+def test_optical_disc_manifest_checksums_and_dr_import_preserves_driver_and_verified(
+    tmp_path: Path,
+) -> None:
+    """Optical build checksums ALL files/; DR import restores driver='optical' + verified."""
+    store = InMemoryCatalogStore()
+    hot_root = tmp_path / "hot"
+    (hot_root / "photos").mkdir(parents=True)
+    cfg = AmberindexConfig(
+        paths=PathsConfig(
+            nas_hot_root=hot_root,
+            staging_root=tmp_path / "staging",
+            artifacts_root=tmp_path / "artifacts",
+        )
+    )
+    policy = PrivacyPolicy(PolicyConfig())
+    store.register_volume(volume_id="NAS-HOT", driver="posix", tier="hot", status="online")
+
+    f1 = hot_root / "photos" / "keep.jpg"
+    f1.write_bytes(b"\xff\xd8\xff\xe0keep-forever")
+    sha1 = compute_sha256(f1)
+    store.upsert_object(
+        sha256=sha1,
+        size_bytes=f1.stat().st_size,
+        mime_type="image/jpeg",
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+    )
+    store.upsert_location(sha256=sha1, volume_id="NAS-HOT", rel_path="photos/keep.jpg")
+
+    optical = OpticalDiscTarget(
+        store=store, config=cfg, policy=policy, volume_roots={"NAS-HOT": hot_root}
+    )
+    plan = optical.plan_disc(volume_id="BD-DR-01", media_profile="bdr-25g")
+    build = optical.build_iso(plan, work_dir=tmp_path / "work", generate_par2=False)
+
+    sums_text = (build.staging_tree / "_catalog" / "SHA256SUMS").read_text(encoding="utf-8")
+    assert "files/nas-hot/photos/keep.jpg" in sums_text
+    # Atomic write must leave zero `.tmp` files behind
+    assert list((build.staging_tree / "_catalog").glob("*.tmp")) == []
+
+    # DR import into brand-new empty catalog restores driver='optical', status='sealed', verified!
+    fresh_store = InMemoryCatalogStore()
+    imp = import_tape_manifest(fresh_store, ltfs_mountpoint=build.staging_tree)
+    assert imp.checksums_verified is True
+    vol = fresh_store.get_volume("BD-DR-01")
+    assert vol is not None
+    assert vol["driver"] == "optical"
+    assert vol["status"] == "sealed"
+    locs = fresh_store.list_locations_for_sha256(sha1, active_only=True)
+    assert len(locs) == 1
+    assert locs[0]["verified_at"] is not None
+
+    # Tampering with a disc file MUST cause `import_tape_manifest` to reject it!
+    (build.staging_tree / "files" / "nas-hot" / "photos" / "keep.jpg").write_bytes(b"BITROT!")
+    with pytest.raises(ManifestVerificationError):
+        import_tape_manifest(InMemoryCatalogStore(), ltfs_mountpoint=build.staging_tree)
+
+
+def test_elevator_restorer_skips_non_posix_bareos_volume_in_favor_of_disk() -> None:
+    """`ElevatorRestorer.plan_restore()` must skip Bareos/remote_nas non-POSIX locations."""
+    store = InMemoryCatalogStore()
+    store.register_volume(volume_id="BAR-DISK-1", driver="bareos", tier="staging", status="online")
+    store.register_volume(volume_id="DISK-001B", driver="disk", tier="cold", status="offline")
+    now = datetime.now(UTC)
+
+    sha = hashlib.sha256(b"restore-me").hexdigest()
+    store.upsert_object(
+        sha256=sha,
+        size_bytes=10,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER1_METADATA_ONLY,
+    )
+    store.upsert_location(
+        sha256=sha,
+        volume_id="BAR-DISK-1",
+        container_path="bareos:job=10:client=nas:files=0-0:part=1/1:type=B:pool=DiskPool",
+        rel_path="/mnt/nas/doc.txt",
+        verified_at=now,
+    )
+    store.upsert_location(
+        sha256=sha,
+        volume_id="DISK-001B",
+        container_path="",
+        rel_path="batches/B1/loose/doc.txt",
+        verified_at=now,
+    )
+
+    restorer = ElevatorRestorer(store)
+    plan = restorer.plan_restore([sha])
+    assert list(plan.keys()) == ["DISK-001B"]
+
+    # Object ONLY on Bareos -> clear RestoreError guidance instead of invalid path crash
+    sha_only_bar = hashlib.sha256(b"bareos-only").hexdigest()
+    store.upsert_object(
+        sha256=sha_only_bar,
+        size_bytes=11,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER1_METADATA_ONLY,
+    )
+    store.upsert_location(
+        sha256=sha_only_bar,
+        volume_id="BAR-DISK-1",
+        container_path="bareos:job=11:client=nas:files=0-0:part=1/1:type=B:pool=DiskPool",
+        rel_path="/mnt/nas/only_bar.txt",
+        verified_at=now,
+    )
+    with pytest.raises(RestoreError, match="non-POSIX volumes"):
+        restorer.plan_restore([sha_only_bar])
+
+
+def test_mtls_role_enforcement_fail_closed_crl_cert_unpin_and_task_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """Fail-closed CRL, operator-vs-archiver RBAC, lease extend, cert unpin, and 409 state guard."""
+    clear_mtls_caches()
+    pki_dir = tmp_path / "pki"
+    init_ca(pki_dir)
+    srv = issue_server_cert(pki_dir, common_name="core.local", out_prefix="pg-server")
+    assert srv.cert_path.name == "pg-server.crt"
+    arch1 = issue_node_cert(pki_dir, node_id="archiver-rot-01", role="archiver")
+    op1 = issue_node_cert(pki_dir, node_id="operator-cli-01", role="operator")
+
+    # Missing configured CRL file MUST fail closed (503 in verifier, FileNotFoundError in SSL ctx)
+    missing_crl = pki_dir / "does-not-exist.crl"
+    cert_obj = x509.load_pem_x509_certificate(arch1.cert_path.read_bytes())
+    with pytest.raises(MtlsAuthError) as exc_info:
+        verify_peer_certificate(cert_obj, ca_cert_path=pki_dir / "ca.crt", crl_path=missing_crl)
+    assert exc_info.value.status_code == 503
+    with pytest.raises(FileNotFoundError):
+        build_server_ssl_context(
+            MtlsConfig(
+                enabled=True,
+                ca_cert=pki_dir / "ca.crt",
+                server_cert=srv.cert_path,
+                server_key=srv.key_path,
+                crl_file=missing_crl,
+            )
+        )
+
+    # Set up Node API app with trust_proxy_headers=True and single configured header
+    store = InMemoryCatalogStore()
+    cfg = AmberindexConfig(
+        paths=PathsConfig(
+            nas_hot_root=tmp_path / "hot",
+            staging_root=tmp_path / "staging",
+            artifacts_root=tmp_path / "artifacts",
+        ),
+        mtls=MtlsConfig(
+            enabled=True,
+            ca_cert=pki_dir / "ca.crt",
+            server_cert=srv.cert_path,
+            server_key=srv.key_path,
+            crl_file=pki_dir / "crl.pem",
+            trust_proxy_headers=True,
+            trusted_proxies=["testclient"],
+            proxy_cert_header="x-ssl-client-cert",
+        ),
+    )
+    svc = WebServices(
+        config=cfg,
+        policy=load_policy(POLICY_PATH),
+        store=store,
+        search_client=InMemorySearchIndexClient(),
+        notifier=RecordingNotifier(),
+    )
+    client = TestClient(create_node_rpc_app(services=svc))
+
+    from urllib.parse import quote
+
+    op_hdr = {"x-ssl-client-cert": quote(op1.cert_path.read_text(encoding="utf-8"))}
+    arch_hdr = {"x-ssl-client-cert": quote(arch1.cert_path.read_text(encoding="utf-8"))}
+
+    # Operator cert allowed on `/whoami`, rejected (403) on archiver mutation endpoints!
+    assert client.get("/api/node-rpc/whoami", headers=op_hdr).status_code == 200
+    assert (
+        client.post(
+            "/api/node-rpc/heartbeat",
+            json={"node_id": "operator-cli-01", "capabilities": ["tape_flush"]},
+            headers=op_hdr,
+        ).status_code
+        == 403
+    )
+
+    # Register archiver node -> heartbeat -> enqueue -> claim -> extend -> fail -> 409 guard
+    hb = client.post(
+        "/api/node-rpc/heartbeat",
+        json={"node_id": "archiver-rot-01", "capabilities": ["tape_flush"]},
+        headers=arch_hdr,
+    )
+    assert hb.status_code == 200
+
+    task = store.enqueue_node_task(
+        task_type="tape_flush",
+        target_node_id="archiver-rot-01",
+        required_capability="tape_flush",
+        max_attempts=2,
+    )
+    claimed = client.post(
+        "/api/node-rpc/tasks/claim",
+        json={"capabilities": ["tape_flush", "optical_build"]},
+        headers=arch_hdr,
+    ).json()["task"]
+    assert claimed is not None and claimed["id"] == task["id"]
+
+    ext = client.post(
+        f"/api/node-rpc/tasks/{task['id']}/extend",
+        headers=arch_hdr,
+    )
+    assert ext.status_code == 200 and ext.json()["ok"] is True
+
+    # Failing requeues and clears `claimed_by_node_id`!
+    fail_r = client.post(
+        f"/api/node-rpc/tasks/{task['id']}/fail",
+        json={"error": "transient-scsi"},
+        headers=arch_hdr,
+    )
+    assert fail_r.status_code == 200 and fail_r.json()["task"]["status"] == "pending"
+    t_row = store.get_node_task(int(task["id"]))
+    assert t_row is not None and t_row["claimed_by_node_id"] is None
+
+    # Completing a non-running task MUST return HTTP 409 Conflict
+    dup = client.post(
+        f"/api/node-rpc/tasks/{task['id']}/complete",
+        json={"result": {}},
+        headers=arch_hdr,
+    )
+    assert dup.status_code == 409
+
+    # Rotate archiver certificate: pinned mismatch blocked until `unpin_archiver_node_cert`!
+    arch2 = issue_node_cert(pki_dir, node_id="archiver-rot-01", role="archiver")
+    arch2_hdr = {"x-ssl-client-cert": quote(arch2.cert_path.read_text(encoding="utf-8"))}
+    assert (
+        client.post(
+            "/api/node-rpc/heartbeat",
+            json={"node_id": "archiver-rot-01"},
+            headers=arch2_hdr,
+        ).status_code
+        == 403
+    )
+    unpinned = store.unpin_archiver_node_cert("archiver-rot-01")
+    assert unpinned is not None and unpinned["cert_fingerprint"] is None
+    assert (
+        client.post(
+            "/api/node-rpc/heartbeat",
+            json={"node_id": "archiver-rot-01"},
+            headers=arch2_hdr,
+        ).status_code
+        == 200
+    )
+
+
+def test_bareos_pagination_tier0_downgrade_eviction_stage1_and_disk_same_vol_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers Bareos pagination + Tier 0 downgrade, stage1_done eviction gate, disk slot guard."""
+    store = InMemoryCatalogStore()
+    policy = load_policy(POLICY_PATH)
+    cfg = AmberindexConfig(
+        paths=PathsConfig(
+            nas_hot_root=tmp_path / "hot",
+            staging_root=tmp_path / "staging",
+            artifacts_root=tmp_path / "artifacts",
+            circuit_breaker_flag_file=tmp_path / "run" / "paused",
+        ),
+        bareos=BareosSyncConfig(enabled=True, index_offline_files=True, sync_batch_limit=2),
+        privacy=PrivacyRuntimeConfig(allow_sensitive_on_local=False),
+    )
+    now = datetime.now(UTC)
+    sha1 = hashlib.sha256(b"paged-1").hexdigest()
+    sha2 = hashlib.sha256(b"paged-2-tax").hexdigest()
+    # Pre-seed sha2 as Tier 2 with an enrichment; Bareos seeing it under `/tax/` MUST downgrade it!
+    store.upsert_object(
+        sha256=sha2,
+        size_bytes=20,
+        mime_type="text/plain",
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+    )
+    store.upsert_enrichment(
+        sha256=sha2, plugin_name="qwen4_understand", plugin_version=1, payload={"summary": "old"}
+    )
+
+    all_rows = [
+        BareosCatalogRow(
+            file_id=1, job_id=10, file_index=1, md5=encode_bareos_sha256(sha1),
+            lstat=_make_lstat(size=10), full_path="/photos/a.jpg", job_name="NAS",
+            job_type="B", job_level="F", prior_job_id=0, job_end_time=now,
+            client_name="nas-fd", pool_name="TapePool", volume_name="BAR-001",
+            media_type="LTO-9", slot=1, vol_status="Used", vol_index=1, start_file=0, end_file=0,
+        ),
+        BareosCatalogRow(
+            file_id=2, job_id=10, file_index=2, md5=encode_bareos_sha256(sha2),
+            lstat=_make_lstat(size=20), full_path="/tax/2026_return.pdf", job_name="NAS",
+            job_type="B", job_level="F", prior_job_id=0, job_end_time=now,
+            client_name="nas-fd", pool_name="TapePool", volume_name="BAR-001",
+            media_type="LTO-9", slot=1, vol_status="Used", vol_index=1, start_file=1, end_file=1,
+        ),
+        BareosCatalogRow(
+            file_id=3, job_id=10, file_index=2, md5=encode_bareos_sha256(sha2),
+            lstat=_make_lstat(size=20), full_path="/tax/2026_return.pdf", job_name="NAS",
+            job_type="B", job_level="F", prior_job_id=0, job_end_time=now,
+            client_name="nas-fd", pool_name="TapePool", volume_name="BAR-002",
+            media_type="LTO-9", slot=2, vol_status="Used", vol_index=2, start_file=0, end_file=0,
+        ),
+    ]
+
+    class _PagedReader:
+        def fetch_file_volume_rows(
+            self,
+            *,
+            min_job_id: int = 0,
+            limit: int = 50_000,
+            after_job_id: int = 0,
+            after_file_index: int = 0,
+        ) -> list[BareosCatalogRow]:
+            out = [
+                r
+                for r in all_rows
+                if (
+                    (after_job_id == 0 and r.job_id > min_job_id)
+                    or (
+                        after_job_id > 0
+                        and (r.job_id, r.file_index) > (after_job_id, after_file_index)
+                    )
+                )
+            ]
+            return out[:limit]
+
+        def fetch_volume_statuses(self) -> list[BareosVolumeStatus]:
+            return [
+                BareosVolumeStatus("BAR-001", "LTO-9", "TapePool", "Used", True, 1),
+                BareosVolumeStatus("BAR-002", "LTO-9", "TapePool", "Used", True, 2),
+            ]
+
+    res = BareosCatalogSyncer(store, cfg, policy, reader=_PagedReader()).sync()
+    assert res.rows_scanned == 3
+    assert res.spanning_files_mapped == 1  # spanning file at page boundary stayed intact!
+    obj2 = store.get_object(sha2)
+    assert obj2 is not None and int(obj2["privacy_tier"]) == int(PrivacyTier.TIER0_BLACKLIST)
+    assert store.list_enrichments(sha2) == []
+
+    # EvictionEngine blocks `stage1_done=False`
+    store.register_volume(volume_id="STAGING", driver="posix", tier="staging")
+    store.register_volume(volume_id="ARC-1A", pair_id="ARC-1", driver="ltfs", tier="cold")
+    store.register_volume(volume_id="ARC-1B", pair_id="ARC-1", driver="ltfs", tier="cold")
+    store.create_staging_batch(batch_id="BATCH-S1-NO", pair_id="ARC-1", stage1_done=False)
+    store.record_batch_copy_verified(
+        batch_id="BATCH-S1-NO", copy_slot="A", volume_id="ARC-1A", verified_at=now
+    )
+    store.record_batch_copy_verified(
+        batch_id="BATCH-S1-NO", copy_slot="B", volume_id="ARC-1B", verified_at=now
+    )
+    can_ev, reason = EvictionEngine(store, cfg, RecordingNotifier()).evaluate_batch_eviction(
+        "BATCH-S1-NO"
+    )
+    assert can_ev is False and reason == "stage1_not_done"
+
+    # RemovableDiskTarget refuses writing Copy B onto the same volume holding Copy A
+    disk_mnt = tmp_path / "disk_a"
+    disk_mnt.mkdir()
+    disk = RemovableDiskTarget(
+        volume_id="DISK-1A",
+        pair_id="ARC-1",
+        mountpoint=disk_mnt,
+        store=store,
+        config=cfg,
+    )
+    disk.init_volume()
+    store.create_staging_batch(batch_id="BATCH-SAME", pair_id="ARC-1", stage1_done=True)
+    store.record_batch_copy_verified(
+        batch_id="BATCH-SAME", copy_slot="A", volume_id="DISK-1A", verified_at=now
+    )
+    with pytest.raises(RuntimeError, match="already holds the other copy"):
+        disk.flush_pending_batches(copy_slot="B")
+
+    # Web `/api/sources` default `scan_disk=False` must never call `os.walk`!
+    cfg.paths.nas_hot_root.mkdir(parents=True)
+    import os as _os
+
+    def _forbid_walk(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("os.walk must not run on default GET /api/sources")
+
+    monkeypatch.setattr(_os, "walk", _forbid_walk)
+    svc = WebServices(
+        config=cfg,
+        policy=policy,
+        store=store,
+        search_client=InMemorySearchIndexClient(),
+        notifier=RecordingNotifier(),
+    )
+    client = TestClient(create_app(services=svc))
+    assert client.get("/api/sources").status_code == 200
+
+
+def test_scanner_lockdown_purges_once_and_skips_vanished_file_mid_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lockdown purges Tier 0 artifacts once (0 writes on next clean hit) and tolerates ENOENT."""
+    store = InMemoryCatalogStore()
+    policy = load_policy(POLICY_PATH)
+    hot = tmp_path / "hot"
+    artifacts = tmp_path / "artifacts"
+    (hot / "tax").mkdir(parents=True)
+    artifacts.mkdir(parents=True)
+
+    f = hot / "tax" / "w2.txt"
+    f.write_text("sensitive-tax-data", encoding="utf-8")
+    sha = compute_sha256(f)
+
+    # First scan with local sensitive allowed; pretend proxy artifact + enrichment exist
+    Scanner(
+        store,
+        policy,
+        artifacts_root=artifacts,
+        allow_sensitive_on_local=True,
+        stage1_plugins=(),
+    ).scan_volume(volume_id="NAS-HOT", root_dir=hot, tier="hot")
+    art_rel = f"{sha[:2]}/{sha}/thumb_webp.webp"
+    art_abs = artifacts / art_rel
+    art_abs.parent.mkdir(parents=True, exist_ok=True)
+    art_abs.write_bytes(b"thumb")
+    store.upsert_artifact(sha256=sha, artifact_type="thumb_webp", rel_path=art_rel, size_bytes=5)
+    store.upsert_enrichment(
+        sha256=sha, plugin_name="tika", plugin_version=1, payload={"text_content": "secret"}
+    )
+
+    # Second scan under lockdown (`allow_sensitive_on_local=False`) MUST purge & unlink!
+    Scanner(
+        store,
+        policy,
+        artifacts_root=artifacts,
+        allow_sensitive_on_local=False,
+        stage1_plugins=(),
+    ).scan_volume(volume_id="NAS-HOT", root_dir=hot, tier="hot")
+    assert store.list_artifacts(sha) == []
+    assert store.list_enrichments(sha) == []
+    assert not art_abs.exists()
+
+    # Third scan on clean Tier 0 cache hit MUST issue ZERO `upsert_object` writes!
+    upsert_calls = 0
+    orig_upsert = store.upsert_object
+
+    def _spy_upsert(*args: Any, **kwargs: Any) -> Any:
+        nonlocal upsert_calls
+        upsert_calls += 1
+        return orig_upsert(*args, **kwargs)
+
+    store.upsert_object = _spy_upsert  # type: ignore[method-assign]
+    Scanner(
+        store,
+        policy,
+        artifacts_root=artifacts,
+        allow_sensitive_on_local=False,
+        stage1_plugins=(),
+    ).scan_volume(volume_id="NAS-HOT", root_dir=hot, tier="hot")
+    assert upsert_calls == 0
+
+    # File vanishing between walk and hash MUST NOT crash the volume scan
+    store.upsert_object = orig_upsert  # type: ignore[method-assign]
+    vanish = hot / "tax" / "ephemeral.txt"
+    vanish.write_text("bye", encoding="utf-8")
+    import amberindex.scanner as scanner_mod
+
+    orig_hash = scanner_mod.compute_sha256_and_mime
+
+    def _vanish_then_hash(path: Path, *args: Any, **kwargs: Any) -> tuple[str, str]:
+        if path.name == "ephemeral.txt":
+            path.unlink(missing_ok=True)
+            raise FileNotFoundError(str(path))
+        return orig_hash(path, *args, **kwargs)
+
+    monkeypatch.setattr(scanner_mod, "compute_sha256_and_mime", _vanish_then_hash)
+    stats = Scanner(
+        store,
+        policy,
+        artifacts_root=artifacts,
+        allow_sensitive_on_local=False,
+        stage1_plugins=(),
+    ).scan_volume(volume_id="NAS-HOT", root_dir=hot, tier="hot")
+    assert stats.hashed_files == 0
+    assert stats.cache_hits == 1
+    assert len(store.list_locations_for_volume("NAS-HOT", active_only=True)) == 1

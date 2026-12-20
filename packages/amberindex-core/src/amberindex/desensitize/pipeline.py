@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
@@ -18,9 +19,12 @@ from amberindex.desensitize.presidio_http import PresidioHttpBackend
 from amberindex.desensitize.presidio_local import (
     PresidioLocalBackend,
     available_spacy_models,
+    clear_package_probe_caches,
     presidio_packages_installed,
 )
 from amberindex.desensitize.regex_backend import DeterministicRegexBackend
+
+_RESTORE_CMD_FILE_RE = re.compile(r'file="([^"]+)"')
 
 if TYPE_CHECKING:
     from amberindex.config import PresidioConfig, PrivacyRuntimeConfig
@@ -181,6 +185,12 @@ class Desensitizer:
                         ]
                     else:
                         cleaned[key] = val
+                elif key_lower in {"restore_command", "command"} and isinstance(val, str):
+                    scrubbed_cmd = _RESTORE_CMD_FILE_RE.sub(
+                        lambda m: f'file="{self.desensitize_path(m.group(1), report=report)}"',
+                        val,
+                    )
+                    cleaned[key] = self.desensitize_text(scrubbed_cmd, report=report)
                 elif key_lower in {"id", "sha256", "mime_type", "volume_ids", "tiers"}:
                     cleaned[key] = val
                 else:
@@ -264,9 +274,10 @@ _DESENSITIZER_CACHE: dict[tuple[Any, ...], Desensitizer] = {}
 
 
 def clear_desensitizer_cache() -> None:
-    """Clear the process-wide `build_desensitizer()` instance cache."""
+    """Clear the process-wide `build_desensitizer()` instance & package probe caches."""
     with _DESENSITIZER_CACHE_LOCK:
         _DESENSITIZER_CACHE.clear()
+    clear_package_probe_caches()
 
 
 def build_desensitizer(

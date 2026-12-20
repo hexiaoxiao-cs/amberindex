@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.metadata
 import importlib.util
 import re
@@ -11,11 +12,10 @@ from collections.abc import Sequence
 from typing import Any
 
 from amberindex.desensitize.base import (
-    CJK_RE,
-    LATIN_RE,
     PROTECTED_SPAN_RE,
     DesensitizationReport,
     overlaps_any,
+    select_languages_for_chunk,
     split_chunks,
 )
 
@@ -24,14 +24,36 @@ _PRESIDIO_CACHE_LOCK = threading.Lock()
 _PRESIDIO_ENGINE_CACHE: dict[tuple[tuple[str, str], ...], tuple[Any, Any, tuple[str, ...]]] = {}
 
 
-def _module_available(name: str) -> bool:
-    """Check package availability via import metadata WITHOUT importing heavy ML/NLP libraries."""
-    if name in sys.modules:
-        return sys.modules[name] is not None
+@functools.lru_cache(maxsize=64)
+def _find_spec_cached(name: str) -> bool:
     try:
         return importlib.util.find_spec(name) is not None
     except (ImportError, ValueError):
         return False
+
+
+@functools.lru_cache(maxsize=64)
+def _dist_installed_cached(model: str) -> bool:
+    for dist_name in (model, model.replace("_", "-"), model.replace("-", "_")):
+        try:
+            importlib.metadata.distribution(dist_name)
+            return True
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return False
+
+
+def clear_package_probe_caches() -> None:
+    """Clear memoized package/model probe caches (useful in tests)."""
+    _find_spec_cached.cache_clear()
+    _dist_installed_cached.cache_clear()
+
+
+def _module_available(name: str) -> bool:
+    """Check package availability via import metadata WITHOUT importing heavy ML/NLP libraries."""
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return _find_spec_cached(name)
 
 
 def _spacy_model_installed(model: str) -> bool:
@@ -40,13 +62,7 @@ def _spacy_model_installed(model: str) -> bool:
         return False
     if _module_available(model):
         return True
-    for dist_name in (model, model.replace("_", "-"), model.replace("-", "_")):
-        try:
-            importlib.metadata.distribution(dist_name)
-            return True
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    return False
+    return _dist_installed_cached(model)
 
 
 def presidio_packages_installed() -> bool:
@@ -145,19 +161,7 @@ class PresidioLocalBackend:
             self._supported_entities_by_lang[lang] = [e for e in self.entities if e in avail]
 
     def _select_languages_for_chunk(self, chunk: str) -> list[str]:
-        selected: list[str] = []
-        has_cjk = bool(CJK_RE.search(chunk))
-        has_latin = bool(LATIN_RE.search(chunk))
-        if has_cjk and "zh" in self.languages:
-            selected.append("zh")
-        for lang in self.languages:
-            if lang == "zh":
-                continue
-            if has_latin or not selected:
-                selected.append(lang)
-        if not selected and self.languages:
-            selected.append(self.languages[0])
-        return selected
+        return select_languages_for_chunk(chunk, self.languages)
 
     def redact_text(self, text: str, *, report: DesensitizationReport | None = None) -> str:
         from presidio_anonymizer.entities import OperatorConfig

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import uuid
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -18,6 +19,7 @@ from amberindex.db import (
     complete_job,
     enqueue_job,
     fail_job,
+    reap_expired_jobs,
     register_volume,
 )
 from amberindex.policy import PrivacyTier
@@ -946,7 +948,7 @@ class PostgresCatalogStore(PostgresNodesMixin):
         return grouped
 
     def get_stat_cache_with_objects(self, volume_id: str) -> dict[str, dict[str, Any]]:
-        """Single JOIN preload of `stat_cache` + `objects` metadata (avoids huge `ANY(%s)`)."""
+        """Single JOIN preload of `stat_cache` + `objects` metadata & derived-data presence."""
         with self.db.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 """
@@ -957,7 +959,12 @@ class PostgresCatalogStore(PostgresNodesMixin):
                     sc.mtime_ns,
                     sc.sha256,
                     o.mime_type,
-                    o.privacy_tier
+                    o.privacy_tier,
+                    (
+                        EXISTS (SELECT 1 FROM artifacts a WHERE a.sha256 = sc.sha256)
+                        OR EXISTS (SELECT 1 FROM enrichments e WHERE e.sha256 = sc.sha256)
+                        OR EXISTS (SELECT 1 FROM object_embeddings emb WHERE emb.sha256 = sc.sha256)
+                    ) AS has_derived_data
                 FROM stat_cache sc
                 LEFT JOIN objects o ON o.sha256 = sc.sha256
                 WHERE sc.volume_id = %s
@@ -990,49 +997,53 @@ class PostgresCatalogStore(PostgresNodesMixin):
         limit: int = 250,
         lock_timeout_seconds: int = 300,
     ) -> list[dict[str, Any]]:
-        """Atomically claim up to `limit` runnable jobs in ONE `FOR UPDATE SKIP LOCKED` query."""
+        """Atomically reap expired locks and claim up to `limit` jobs via `SKIP LOCKED`."""
         plugin_filter = list(plugin_names) if plugin_names else None
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                WITH candidates AS (
-                    SELECT id
-                    FROM jobs
-                    WHERE stage = %(stage)s
-                      AND (
-                          status = 'pending'
-                          OR (
-                              status = 'running'
-                              AND locked_until IS NOT NULL
-                              AND locked_until < now()
-                              AND attempts < max_attempts
+        with self.db.transaction() as conn:
+            reap_expired_jobs(conn, stage=stage, plugin_names=plugin_names)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH candidates AS (
+                        SELECT id
+                        FROM jobs
+                        WHERE stage = %(stage)s
+                          AND status IN ('pending', 'running')
+                          AND (
+                              status = 'pending'
+                              OR (
+                                  status = 'running'
+                                  AND locked_until IS NOT NULL
+                                  AND locked_until < now()
+                                  AND attempts < max_attempts
+                              )
                           )
-                      )
-                      AND (
-                          %(plugin_names)s::text[] IS NULL
-                          OR plugin_name = ANY(%(plugin_names)s::text[])
-                      )
-                    ORDER BY priority DESC, id ASC
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT %(limit)s
+                          AND (
+                              %(plugin_names)s::text[] IS NULL
+                              OR plugin_name = ANY(%(plugin_names)s::text[])
+                          )
+                        ORDER BY priority DESC, id ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT %(limit)s
+                    )
+                    UPDATE jobs AS j
+                    SET status = 'running',
+                        dirty = FALSE,
+                        attempts = j.attempts + 1,
+                        locked_until = now() + make_interval(secs => %(lock_timeout)s),
+                        updated_at = now()
+                    FROM candidates AS c
+                    WHERE j.id = c.id
+                    RETURNING j.*
+                    """,
+                    {
+                        "stage": stage,
+                        "plugin_names": plugin_filter,
+                        "limit": max(1, int(limit)),
+                        "lock_timeout": lock_timeout_seconds,
+                    },
                 )
-                UPDATE jobs AS j
-                SET status = 'running',
-                    attempts = j.attempts + 1,
-                    locked_until = now() + make_interval(secs => %(lock_timeout)s),
-                    updated_at = now()
-                FROM candidates AS c
-                WHERE j.id = c.id
-                RETURNING j.*
-                """,
-                {
-                    "stage": stage,
-                    "plugin_names": plugin_filter,
-                    "limit": max(1, int(limit)),
-                    "lock_timeout": lock_timeout_seconds,
-                },
-            )
-            return [dict(r) for r in cur.fetchall()]
+                return [dict(r) for r in cur.fetchall()]
 
     def complete_jobs_batch(
         self, job_ids: Sequence[int], *, status: str = "done"
@@ -1048,7 +1059,9 @@ class PostgresCatalogStore(PostgresNodesMixin):
             cur.execute(
                 """
                 UPDATE jobs
-                SET status = %s,
+                SET status = CASE WHEN dirty THEN 'pending' ELSE %s END,
+                    dirty = FALSE,
+                    attempts = CASE WHEN dirty THEN 0 ELSE attempts END,
                     locked_until = NULL,
                     last_error = NULL,
                     updated_at = now()
@@ -1060,41 +1073,174 @@ class PostgresCatalogStore(PostgresNodesMixin):
     def enqueue_jobs_batch(
         self, entries: Sequence[tuple[str, int, str]]
     ) -> int:
-        """Idempotently enqueue many `(sha256, stage, plugin_name)` jobs in ONE transaction."""
+        """Idempotently enqueue many `(sha256, stage, plugin_name)` jobs in deterministic order."""
         if not entries:
             return 0
-        deduped = list(dict.fromkeys((str(s), int(stg), str(p)) for s, stg, p in entries))
+        deduped = sorted(set((str(s), int(stg), str(p)) for s, stg, p in entries))
         stage3 = [(s, stg, p) for s, stg, p in deduped if stg == 3]
         other = [(s, stg, p) for s, stg, p in deduped if stg != 3]
         count = 0
         with self.db.transaction() as conn, conn.cursor() as cur:
             if other:
-                cur.executemany(
+                cur.execute(
                     """
                     INSERT INTO jobs (sha256, stage, plugin_name)
-                    VALUES (%s, %s, %s)
+                    SELECT * FROM UNNEST(%s::text[], %s::smallint[], %s::text[])
                     ON CONFLICT (sha256, plugin_name) DO NOTHING
                     """,
-                    other,
+                    (
+                        [x[0] for x in other],
+                        [x[1] for x in other],
+                        [x[2] for x in other],
+                    ),
                 )
-                count += len(other)
+                count += max(0, int(cur.rowcount or 0))
             if stage3:
-                cur.executemany(
+                cur.execute(
                     """
                     INSERT INTO jobs (sha256, stage, plugin_name)
-                    VALUES (%s, %s, %s)
+                    SELECT * FROM UNNEST(%s::text[], %s::smallint[], %s::text[])
                     ON CONFLICT (sha256, plugin_name) DO UPDATE SET
-                        status = 'pending',
-                        attempts = 0,
-                        locked_until = NULL,
+                        status = CASE
+                            WHEN jobs.status = 'running'
+                                 AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                                THEN 'running'
+                            ELSE 'pending'
+                        END,
+                        dirty = CASE
+                            WHEN jobs.status = 'running'
+                                 AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                                THEN TRUE
+                            ELSE FALSE
+                        END,
+                        attempts = CASE
+                            WHEN jobs.status = 'running'
+                                 AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                                THEN jobs.attempts
+                            ELSE 0
+                        END,
+                        locked_until = CASE
+                            WHEN jobs.status = 'running'
+                                 AND (jobs.locked_until IS NULL OR jobs.locked_until >= now())
+                                THEN jobs.locked_until
+                            ELSE NULL
+                        END,
                         last_error = NULL,
                         updated_at = now()
-                    WHERE jobs.stage = 3 AND jobs.status <> 'running'
+                    WHERE jobs.stage = 3
                     """,
-                    stage3,
+                    (
+                        [x[0] for x in stage3],
+                        [x[1] for x in stage3],
+                        [x[2] for x in stage3],
+                    ),
                 )
-                count += len(stage3)
+                count += max(0, int(cur.rowcount or 0))
         return count
+
+    def commit_job_result(
+        self,
+        *,
+        job_id: int,
+        sha256: str,
+        plugin_name: str,
+        plugin_version: int,
+        min_allowed_tier: int,
+        allow_tier0: bool = False,
+        artifacts: Sequence[dict[str, Any]] = (),
+        payload: dict[str, Any] | None = None,
+        model_id: str | None = None,
+        prompt_hash: str | None = None,
+        token_usage: dict[str, Any] | None = None,
+        embedding: Sequence[float] | None = None,
+        embedding_model_id: str | None = None,
+    ) -> tuple[bool, PrivacyTier | None]:
+        """Atomically lock `objects` (`FOR SHARE`), re-verify privacy tier, persist & complete.
+
+        Serializes against concurrent `apply_object_privacy_tier(..., FOR UPDATE)` so a mid-flight
+        Tier 0 downgrade can NEVER allow stale Stage 1/2 derived data to be persisted.
+        """
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT privacy_tier FROM objects WHERE sha256 = %s FOR SHARE",
+                (sha256,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                complete_job(conn, job_id, status="skipped")
+                return False, None
+
+            current_tier = PrivacyTier(int(row["privacy_tier"]))
+            allowed = (
+                allow_tier0
+                if current_tier == PrivacyTier.TIER0_BLACKLIST
+                else int(current_tier) >= int(min_allowed_tier)
+            )
+            if not allowed:
+                complete_job(conn, job_id, status="skipped")
+                return False, current_tier
+
+            for art in artifacts:
+                cur.execute(
+                    """
+                    INSERT INTO artifacts (sha256, artifact_type, rel_path, size_bytes, meta)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (sha256, artifact_type) DO UPDATE SET
+                        rel_path = EXCLUDED.rel_path,
+                        size_bytes = EXCLUDED.size_bytes,
+                        meta = EXCLUDED.meta,
+                        created_at = now()
+                    """,
+                    (
+                        sha256,
+                        str(art["artifact_type"]),
+                        str(art["rel_path"]),
+                        int(art["size_bytes"]),
+                        Jsonb(dict(art.get("meta") or {})),
+                    ),
+                )
+
+            if payload or model_id:
+                cur.execute(
+                    """
+                    INSERT INTO enrichments (
+                        sha256, plugin_name, plugin_version,
+                        model_id, prompt_hash, token_usage, payload
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (sha256, plugin_name, plugin_version) DO UPDATE SET
+                        model_id = EXCLUDED.model_id,
+                        prompt_hash = EXCLUDED.prompt_hash,
+                        token_usage = EXCLUDED.token_usage,
+                        payload = EXCLUDED.payload,
+                        extracted_at = now()
+                    """,
+                    (
+                        sha256,
+                        plugin_name,
+                        int(plugin_version),
+                        model_id,
+                        prompt_hash,
+                        Jsonb(token_usage) if token_usage is not None else None,
+                        Jsonb(dict(payload or {})),
+                    ),
+                )
+
+            if embedding is not None and embedding_model_id:
+                vec_literal = "[" + ",".join(f"{float(v):.6f}" for v in embedding) + "]"
+                cur.execute(
+                    """
+                    INSERT INTO object_embeddings (sha256, model_id, embedding)
+                    VALUES (%s, %s, %s::halfvec)
+                    ON CONFLICT (sha256, model_id) DO UPDATE SET
+                        embedding = EXCLUDED.embedding,
+                        created_at = now()
+                    """,
+                    (sha256, embedding_model_id, vec_literal),
+                )
+
+            complete_job(conn, job_id, status="done")
+            return True, current_tier
 
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]:
         with self.db.connection() as conn, conn.cursor() as cur:
@@ -1116,6 +1262,129 @@ class PostgresCatalogStore(PostgresNodesMixin):
                 WHERE l.state = 'active'
                 ORDER BY l.sha256 ASC, l.volume_id ASC
                 """
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def iter_active_object_locations_for_compliance(self) -> Iterator[dict[str, Any]]:
+        """Stream active object locations via a server-side cursor (O(1) RAM at 1M+ files)."""
+        cursor_name = f"amber_comp_{uuid.uuid4().hex[:12]}"
+        with self.db.transaction() as conn, conn.cursor(name=cursor_name) as cur:
+            cur.itersize = 2000
+            cur.execute(
+                """
+                SELECT
+                    l.sha256,
+                    o.size_bytes,
+                    o.privacy_tier,
+                    l.rel_path,
+                    l.volume_id,
+                    l.verified_at
+                FROM locations l
+                JOIN objects o ON o.sha256 = l.sha256
+                WHERE l.state = 'active'
+                ORDER BY l.sha256 ASC, l.volume_id ASC
+                """
+            )
+            for row in cur:
+                yield dict(row)
+
+    def has_active_staging_locations_for_batch(self, batch_id: str) -> bool:
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM locations
+                    WHERE batch_id = %s
+                      AND volume_id = 'STAGING'
+                      AND state = 'active'
+                ) AS present
+                """,
+                (batch_id,),
+            )
+            row = cur.fetchone()
+            return bool(row and row["present"])
+
+    def get_volume_summary_stats(self, volume_id: str) -> tuple[int, int]:
+        """Return `(active_file_count, active_total_bytes)` for `volume_id` in one SQL query."""
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS file_count,
+                    COALESCE(SUM(o.size_bytes), 0) AS total_bytes
+                FROM locations l
+                JOIN objects o ON o.sha256 = l.sha256
+                WHERE l.volume_id = %s
+                  AND l.state = 'active'
+                """,
+                (volume_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return (0, 0)
+            return (int(row["file_count"] or 0), int(row["total_bytes"] or 0))
+
+    def find_objects_by_rel_path_and_size(
+        self, pairs: Sequence[tuple[str, int]]
+    ) -> dict[tuple[str, int], str]:
+        """Targeted lookup `(rel_path, size_bytes) -> sha256` on non-Bareos active locations."""
+        unique = sorted({(str(p), int(sz)) for p, sz in pairs if p})
+        if not unique:
+            return {}
+        out: dict[tuple[str, int], str] = {}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                WITH req(rel_path, size_bytes) AS (
+                    SELECT * FROM UNNEST(%s::text[], %s::bigint[])
+                )
+                SELECT l.rel_path, o.size_bytes, l.sha256
+                FROM req r
+                JOIN locations l
+                  ON l.rel_path = r.rel_path
+                 AND l.state = 'active'
+                JOIN objects o
+                  ON o.sha256 = l.sha256
+                 AND o.size_bytes = r.size_bytes
+                JOIN volumes v
+                  ON v.volume_id = l.volume_id
+                 AND v.driver NOT IN ('bareos', 'bacula')
+                """,
+                ([p for p, _ in unique], [sz for _, sz in unique]),
+            )
+            for r in cur.fetchall():
+                out[(str(r["rel_path"]), int(r["size_bytes"]))] = str(r["sha256"])
+        return out
+
+    def list_active_locations_matching_patterns(
+        self,
+        volume_id: str,
+        *,
+        prefixes: Sequence[str] = (),
+        suffixes: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Fetch active locations on `volume_id` matching any prefix or case-insensitive suffix."""
+        clauses: list[str] = []
+        params: list[Any] = [volume_id]
+        for pref in prefixes:
+            clauses.append("rel_path LIKE %s")
+            params.append(f"{pref}%")
+        for sfx in suffixes:
+            clauses.append("LOWER(rel_path) LIKE %s")
+            params.append(f"%{sfx.lower()}")
+        if not clauses:
+            return []
+        where_pat = " OR ".join(clauses)
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT * FROM locations
+                WHERE volume_id = %s
+                  AND state = 'active'
+                  AND ({where_pat})
+                """,
+                params,
             )
             return [dict(r) for r in cur.fetchall()]
 

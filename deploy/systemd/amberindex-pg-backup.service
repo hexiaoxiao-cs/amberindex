@@ -5,6 +5,7 @@ After=network-online.target postgresql.service
 [Service]
 Type=oneshot
 User=postgres
+UMask=0077
 ExecStart=/bin/sh -c 'mkdir -p /var/backups/amberindex && pg_dump --format=custom --compress=zstd --file=/var/backups/amberindex/amberindex-$(date +%%Y%%m%%d).dump amberindex && find /var/backups/amberindex -name "amberindex-*.dump" -mtime +14 -delete'
 StandardOutput=journal
 StandardError=journal

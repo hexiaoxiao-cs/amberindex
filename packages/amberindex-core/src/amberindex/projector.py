@@ -12,7 +12,8 @@ from __future__ import annotations
 import argparse
 import logging
 import math
-import time
+import signal
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -81,13 +82,25 @@ class SearchIndexClient(Protocol):
 class MeilisearchAdapter:
     """Production adapter over the official `meilisearch` Python SDK."""
 
-    def __init__(self, url: str, api_key: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        api_key: str,
+        *,
+        task_timeout_ms: int = 120_000,
+        settings_timeout_ms: int = 600_000,
+    ) -> None:
         import meilisearch  # type: ignore[import-untyped]
 
         self._client = meilisearch.Client(url, api_key or None)
+        self._task_timeout_ms = int(task_timeout_ms)
+        self._settings_timeout_ms = int(settings_timeout_ms)
 
-    def _wait_checked(self, task_uid: int) -> None:
-        result = self._client.wait_for_task(task_uid)
+    def _wait_checked(self, task_uid: int, *, timeout_in_ms: int | None = None) -> None:
+        result = self._client.wait_for_task(
+            task_uid,
+            timeout_in_ms=timeout_in_ms or self._task_timeout_ms,
+        )
         status = getattr(result, "status", None) or (
             result.get("status") if isinstance(result, dict) else None
         )
@@ -107,12 +120,12 @@ class MeilisearchAdapter:
     ) -> None:
         task = self._client.create_index(index_name, {"primaryKey": "id"})
         # Ignore `index_already_exists` if index is already present
-        self._client.wait_for_task(task.task_uid)
+        self._client.wait_for_task(task.task_uid, timeout_in_ms=self._settings_timeout_ms)
         idx = self._client.index(index_name)
         t1 = idx.update_filterable_attributes(list(filterable_attributes))
-        self._wait_checked(t1.task_uid)
+        self._wait_checked(t1.task_uid, timeout_in_ms=self._settings_timeout_ms)
         t2 = idx.update_searchable_attributes(list(searchable_attributes))
-        self._wait_checked(t2.task_uid)
+        self._wait_checked(t2.task_uid, timeout_in_ms=self._settings_timeout_ms)
         t3 = idx.update_embedders(
             {
                 "default": {
@@ -121,14 +134,22 @@ class MeilisearchAdapter:
                 }
             }
         )
-        self._wait_checked(t3.task_uid)
+        self._wait_checked(t3.task_uid, timeout_in_ms=self._settings_timeout_ms)
 
     def clear_index(self, index_name: str) -> None:
         try:
             task = self._client.delete_index(index_name)
-            self._client.wait_for_task(task.task_uid)
-        except Exception:
-            pass
+            self._client.wait_for_task(task.task_uid, timeout_in_ms=self._settings_timeout_ms)
+        except Exception as exc:
+            if "index_not_found" in str(exc).lower():
+                return
+            logger.warning(
+                "Meilisearch clear_index(%s) error (%s: %s)",
+                index_name,
+                type(exc).__name__,
+                exc,
+            )
+            raise
 
     def upsert_documents(self, index_name: str, docs: Sequence[dict[str, Any]]) -> None:
         if not docs:
@@ -553,7 +574,13 @@ class MeilisearchProjector:
             return 0
 
         shas = [str(job["sha256"]) for job in claimed]
-        docs_by_sha = self.build_documents_bulk(shas)
+        try:
+            docs_by_sha = self.build_documents_bulk(shas)
+        except Exception as exc:
+            logger.exception("Bulk document build failed for %d claimed jobs", len(claimed))
+            for job in claimed:
+                self.store.fail_job(int(job["id"]), f"{type(exc).__name__}: {exc}")
+            return len(claimed)
 
         docs: list[dict[str, Any]] = []
         ready_ids: list[int] = []
@@ -626,9 +653,18 @@ def _main() -> None:
             n = projector.drain(batch_size=cfg.worker.projector_batch_size)
             logger.info("Projected %d queued objects.", n)
             return
-        while True:
+        stop_event = threading.Event()
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            logger.info("Shutdown signal received; stopping projector after current batch...")
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+
+        while not stop_event.is_set():
             if projector.run_batch(batch_size=cfg.worker.projector_batch_size) == 0:
-                time.sleep(cfg.worker.poll_interval_seconds)
+                stop_event.wait(cfg.worker.poll_interval_seconds)
 
 
 if __name__ == "__main__":

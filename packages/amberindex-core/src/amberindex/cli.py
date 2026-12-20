@@ -453,7 +453,7 @@ def compliance(
 ) -> None:
     """Evaluate 3-2-1-1-0 Protection Profiles across NAS, Blu-ray, Offsite NAS, LTO & Bareos."""
     with get_runtime(config) as rt:
-        report = ComplianceEvaluator(rt.store, rt.policy).evaluate()
+        report = ComplianceEvaluator(rt.store, rt.policy).evaluate(include_all_objects=False)
         console.print(
             f"[bold]Overall 3-2-1-1-0 Compliance:[/bold] "
             f"{report.compliant_objects}/{report.total_objects} "

@@ -110,6 +110,25 @@ class PostgresNodesMixin:
                 raise KeyError(f"Archiver node not found: {node_id!r}")
             return dict(row)
 
+    def unpin_archiver_node_cert(self, node_id: str) -> dict[str, Any]:
+        """Clear a node's pinned certificate fingerprint so a renewed CA-signed cert can bind."""
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE archiver_nodes
+                SET cert_fingerprint = NULL,
+                    cert_subject = NULL,
+                    updated_at = now()
+                WHERE node_id = %s
+                RETURNING *
+                """,
+                (node_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Archiver node not found: {node_id!r}")
+            return dict(row)
+
     def enqueue_node_task(
         self,
         *,
@@ -181,12 +200,31 @@ class PostgresNodesMixin:
         if not caps:
             return None
         with self.db.transaction() as conn, conn.cursor() as cur:
+            # Reap expired max-attempt running tasks so crashed nodes never leave permanent locks
+            cur.execute(
+                """
+                UPDATE node_tasks
+                SET status = 'failed',
+                    claimed_by_node_id = NULL,
+                    locked_until = NULL,
+                    error = COALESCE(error, 'Archiver node lease expired after max_attempts'),
+                    updated_at = now()
+                WHERE required_capability = ANY(%(caps)s::text[])
+                  AND status IN ('pending', 'running')
+                  AND status = 'running'
+                  AND locked_until IS NOT NULL
+                  AND locked_until < now()
+                  AND attempts >= max_attempts
+                """,
+                {"caps": caps},
+            )
             cur.execute(
                 """
                 WITH candidate AS (
                     SELECT id
                     FROM node_tasks
                     WHERE required_capability = ANY(%(caps)s::text[])
+                      AND status IN ('pending', 'running')
                       AND (target_node_id IS NULL OR target_node_id = %(node_id)s)
                       AND (
                           status = 'pending'
@@ -220,6 +258,28 @@ class PostgresNodesMixin:
             row = cur.fetchone()
             return dict(row) if row is not None else None
 
+    def extend_node_task_lease(
+        self,
+        task_id: int,
+        *,
+        node_id: str,
+        lock_timeout_seconds: int = 1800,
+    ) -> bool:
+        """Renew `locked_until` for an active long-running task owned by `node_id`."""
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE node_tasks
+                SET locked_until = now() + make_interval(secs => %s),
+                    updated_at = now()
+                WHERE id = %s
+                  AND claimed_by_node_id = %s
+                  AND status = 'running'
+                """,
+                (lock_timeout_seconds, task_id, node_id),
+            )
+            return bool(cur.rowcount)
+
     def complete_node_task(
         self,
         task_id: int,
@@ -229,12 +289,16 @@ class PostgresNodesMixin:
     ) -> dict[str, Any]:
         with self.db.transaction() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT claimed_by_node_id FROM node_tasks WHERE id = %s FOR UPDATE",
+                "SELECT status, claimed_by_node_id FROM node_tasks WHERE id = %s FOR UPDATE",
                 (task_id,),
             )
             owner = cur.fetchone()
             if owner is None:
                 raise KeyError(f"Node task not found: {task_id}")
+            if owner["status"] != "running":
+                raise RuntimeError(
+                    f"Task {task_id} is in status {owner['status']!r}, expected 'running'."
+                )
             if owner["claimed_by_node_id"] != node_id:
                 raise PermissionError(
                     f"Task {task_id} is owned by {owner['claimed_by_node_id']!r}, not {node_id!r}."
@@ -265,12 +329,16 @@ class PostgresNodesMixin:
     ) -> dict[str, Any]:
         with self.db.transaction() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT claimed_by_node_id FROM node_tasks WHERE id = %s FOR UPDATE",
+                "SELECT status, claimed_by_node_id FROM node_tasks WHERE id = %s FOR UPDATE",
                 (task_id,),
             )
             owner = cur.fetchone()
             if owner is None:
                 raise KeyError(f"Node task not found: {task_id}")
+            if owner["status"] != "running":
+                raise RuntimeError(
+                    f"Task {task_id} is in status {owner['status']!r}, expected 'running'."
+                )
             if owner["claimed_by_node_id"] != node_id:
                 raise PermissionError(
                     f"Task {task_id} is owned by {owner['claimed_by_node_id']!r}, not {node_id!r}."
@@ -279,6 +347,10 @@ class PostgresNodesMixin:
                 """
                 UPDATE node_tasks
                 SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+                    claimed_by_node_id = CASE
+                        WHEN attempts < max_attempts THEN NULL
+                        ELSE claimed_by_node_id
+                    END,
                     error = %s,
                     locked_until = NULL,
                     updated_at = now()

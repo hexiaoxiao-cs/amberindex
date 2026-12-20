@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import inspect
+import mimetypes
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -42,7 +44,8 @@ from amberindex.location_fmt import (
     parse_bareos_container_path,
 )
 from amberindex.policy import PrivacyPolicy, normalize_rel_path
-from amberindex.scanner import detect_mime_type
+from amberindex.scanner import _unlink_purged_artifacts
+from amberindex.storage_guard import collect_readonly_storage_roots
 
 # Bareos custom integer Base64 alphabet from `core/src/lib/base64.cc` (`FromBase64`)
 _BAREOS_B64_ALPHABET = (
@@ -50,6 +53,12 @@ _BAREOS_B64_ALPHABET = (
 )
 _BAREOS_B64_MAP: dict[str, int] = {ch: idx for idx, ch in enumerate(_BAREOS_B64_ALPHABET)}
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _guess_mime_from_rel_path(rel_path: str) -> str:
+    """Extension-only MIME guess for remote Bareos paths (never touches local filesystem)."""
+    guessed, _ = mimetypes.guess_type(Path(rel_path).name)
+    return guessed or "application/octet-stream"
 
 
 def decode_bareos_sha256(raw_md5_col: str | None) -> str | None:
@@ -262,7 +271,12 @@ class PostgresBareosCatalogReader:
         return cur.fetchone() is not None
 
     def fetch_file_volume_rows(
-        self, *, min_job_id: int = 0, limit: int = 50_000
+        self,
+        *,
+        min_job_id: int = 0,
+        limit: int = 50_000,
+        after_job_id: int = 0,
+        after_file_index: int = 0,
     ) -> list[BareosCatalogRow]:
         with self._connect_readonly() as conn, conn.cursor() as cur:
             modern = self._has_modern_file_name_column(cur)
@@ -274,6 +288,14 @@ class PostgresBareosCatalogReader:
                 name_expr = "p.path || fn.name"
                 filename_join = "JOIN filename fn ON fn.filenameid = f.filenameid"
                 name_filter = "AND fn.name <> ''"
+
+            if after_job_id > 0:
+                cursor_predicate = (
+                    "(f.jobid > %(after_job_id)s "
+                    "OR (f.jobid = %(after_job_id)s AND f.fileindex > %(after_file_index)s))"
+                )
+            else:
+                cursor_predicate = "j.jobid > %(min_job_id)s"
 
             cur.execute(
                 f"""
@@ -308,7 +330,7 @@ class PostgresBareosCatalogReader:
                  AND f.fileindex BETWEEN jm.firstindex AND jm.lastindex
                 JOIN media m ON m.mediaid = jm.mediaid
                 JOIN pool pl ON pl.poolid = m.poolid
-                WHERE j.jobid > %(min_job_id)s
+                WHERE {cursor_predicate}
                   AND j.type IN ('B', 'C', 'A')
                   AND j.jobstatus IN ('T', 'W')
                   AND f.fileindex > 0
@@ -318,7 +340,12 @@ class PostgresBareosCatalogReader:
                 ORDER BY f.jobid ASC, f.fileindex ASC, jm.volindex ASC
                 LIMIT %(limit)s
                 """,
-                {"min_job_id": min_job_id, "limit": limit},
+                {
+                    "min_job_id": min_job_id,
+                    "after_job_id": after_job_id,
+                    "after_file_index": after_file_index,
+                    "limit": limit,
+                },
             )
             rows = cur.fetchall()
 
@@ -418,18 +445,9 @@ class BareosCatalogSyncer:
                 raw = raw[len(norm_prefix) :]
         return normalize_rel_path(raw)
 
-    def _build_existing_fallback_index(self) -> dict[tuple[str, int], str]:
-        """Build `(normalized_rel_path, size_bytes) -> sha256` index in one bulk query.
-
-        Invoked LAZILY only if a Bareos row lacks a SHA-256 digest (`File.Md5` non-SHA256).
-        """
-        fallback: dict[tuple[str, int], str] = {}
-        for row in self.store.list_active_object_locations_for_compliance():
-            if row.get("driver") in {"bareos", "bacula"}:
-                continue
-            rel = normalize_rel_path(str(row["rel_path"]))
-            fallback[(rel, int(row["size_bytes"]))] = str(row["sha256"])
-        return fallback
+    def _reader_supports_keyset(self) -> bool:
+        sig = inspect.signature(self.reader.fetch_file_volume_rows)
+        return "after_job_id" in sig.parameters and "after_file_index" in sig.parameters
 
     def _evict_purged_bareos_volumes(
         self, volume_statuses: Sequence[BareosVolumeStatus]
@@ -474,42 +492,19 @@ class BareosCatalogSyncer:
         return evicted_vols, affected_shas
 
     def sync(self, *, min_job_id: int = 0) -> BareosSyncResult:
-        """Execute a read-only sync pass mapping Bareos file hashes to physical tape volumes."""
+        """Execute a paginated read-only sync mapping Bareos file hashes to physical volumes."""
         vol_statuses = self.reader.fetch_volume_statuses()
         evicted_vols, dirty_shas = self._evict_purged_bareos_volumes(vol_statuses)
 
-        rows = self.reader.fetch_file_volume_rows(
-            min_job_id=min_job_id,
-            limit=self.config.bareos.sync_batch_limit,
-        )
-        if not rows:
-            if dirty_shas:
-                self.store.enqueue_jobs_batch(
-                    [(sha, 3, "projector") for sha in sorted(dirty_shas)]
-                )
-            return BareosSyncResult(
-                stale_volumes_evicted=tuple(evicted_vols),
-                projector_jobs_enqueued=len(dirty_shas),
-            )
+        page_limit = max(1, int(self.config.bareos.sync_batch_limit))
+        supports_keyset = self._reader_supports_keyset()
+        after_job_id = 0
+        after_file_index = 0
+        ro_roots = collect_readonly_storage_roots(self.config)
+        purge_tier0 = not self.config.privacy.allow_sensitive_on_local
 
-        # Group segments by `(job_id, file_index)` to detect multi-tape spanning files cleanly
-        grouped: dict[tuple[int, int], list[BareosCatalogRow]] = defaultdict(list)
-        for row in rows:
-            grouped[(row.job_id, row.file_index)].append(row)
-
-        # Pre-decode SHA-256 digests and bulk-check existence in ONE SQL round-trip
-        decoded_by_key: dict[tuple[int, int], str | None] = {}
-        unique_decoded_shas: set[str] = set()
-        for key, segments in grouped.items():
-            ordered_first = min(segments, key=lambda r: (r.vol_index, r.start_file))
-            sha = decode_bareos_sha256(ordered_first.md5)
-            decoded_by_key[key] = sha
-            if sha is not None:
-                unique_decoded_shas.add(sha)
-
-        known_shas: set[str] = set(self.store.get_objects_bulk(list(unique_decoded_shas)).keys())
-        fallback_index: dict[tuple[str, int], str] | None = None
         registered_vols: set[str] = set()
+        rows_scanned = 0
         matched_sha = 0
         matched_fallback = 0
         offline_created = 0
@@ -517,105 +512,207 @@ class BareosCatalogSyncer:
         spanning_files = 0
         skipped_unmatched = 0
 
-        for key, segments in grouped.items():
-            # Deduplicate repeated media segments on the same volume while keeping VolIndex order
-            ordered = sorted(segments, key=lambda r: (r.vol_index, r.start_file))
-            first = ordered[0]
-            lstat = decode_bareos_lstat(first.lstat)
-            rel_norm = self._normalize_client_rel_path(first.client_name, first.full_path)
+        while True:
+            if supports_keyset and after_job_id > 0:
+                page = self.reader.fetch_file_volume_rows(  # type: ignore[call-arg]
+                    min_job_id=min_job_id,
+                    limit=page_limit,
+                    after_job_id=after_job_id,
+                    after_file_index=after_file_index,
+                )
+            else:
+                page = self.reader.fetch_file_volume_rows(
+                    min_job_id=min_job_id,
+                    limit=page_limit,
+                )
+            if not page:
+                break
 
-            sha256 = decoded_by_key[key]
-            if sha256 is not None:
-                if sha256 not in known_shas:
-                    if not self.config.bareos.index_offline_files:
+            has_more = supports_keyset and len(page) >= page_limit
+            if has_more:
+                # Hold back trailing boundary `(job_id, file_index)` so multi-tape spanning
+                # segments are never split across page boundaries.
+                last_key = (page[-1].job_id, page[-1].file_index)
+                trimmed = [r for r in page if (r.job_id, r.file_index) != last_key]
+                if trimmed:
+                    page = trimmed
+                after_job_id = page[-1].job_id
+                after_file_index = page[-1].file_index
+
+            rows_scanned += len(page)
+
+            # Group segments by `(job_id, file_index)` to detect multi-tape spanning files cleanly
+            grouped: dict[tuple[int, int], list[BareosCatalogRow]] = defaultdict(list)
+            for row in page:
+                grouped[(row.job_id, row.file_index)].append(row)
+
+            # Pre-decode SHA-256 digests and bulk-check existence in ONE SQL round-trip
+            decoded_by_key: dict[tuple[int, int], str | None] = {}
+            unique_decoded_shas: set[str] = set()
+            fallback_pairs: list[tuple[str, int]] = []
+            for key, segments in grouped.items():
+                ordered_first = min(segments, key=lambda r: (r.vol_index, r.start_file))
+                sha = decode_bareos_sha256(ordered_first.md5)
+                decoded_by_key[key] = sha
+                if sha is not None:
+                    unique_decoded_shas.add(sha)
+                else:
+                    lstat_pre = decode_bareos_lstat(ordered_first.lstat)
+                    rel_pre = self._normalize_client_rel_path(
+                        ordered_first.client_name, ordered_first.full_path
+                    )
+                    fallback_pairs.append((rel_pre, lstat_pre.st_size))
+
+            known_objs = (
+                self.store.get_objects_bulk(list(unique_decoded_shas))
+                if unique_decoded_shas
+                else {}
+            )
+            fallback_index = (
+                self.store.find_objects_by_rel_path_and_size(fallback_pairs)
+                if fallback_pairs
+                else {}
+            )
+            if fallback_index:
+                extra_shas = [s for s in set(fallback_index.values()) if s not in known_objs]
+                if extra_shas:
+                    known_objs.update(self.store.get_objects_bulk(extra_shas))
+
+            for key, segments in grouped.items():
+                # Deduplicate repeated media segments on one volume in VolIndex order
+                ordered = sorted(segments, key=lambda r: (r.vol_index, r.start_file))
+                first = ordered[0]
+                lstat = decode_bareos_lstat(first.lstat)
+                rel_norm = self._normalize_client_rel_path(first.client_name, first.full_path)
+                mime = _guess_mime_from_rel_path(rel_norm)
+                decision = self.policy.classify(rel_norm, mime_type=mime)
+
+                sha256 = decoded_by_key[key]
+                if sha256 is not None:
+                    if sha256 not in known_objs:
+                        if not self.config.bareos.index_offline_files:
+                            skipped_unmatched += 1
+                            continue
+                        upsert_res = self.store.upsert_object(
+                            sha256=sha256,
+                            size_bytes=lstat.st_size,
+                            mime_type=mime,
+                            privacy_tier=decision.tier,
+                            purge_existing_tier0=purge_tier0,
+                        )
+                        if upsert_res.purged_artifact_paths:
+                            _unlink_purged_artifacts(
+                                self.config.paths.artifacts_root,
+                                upsert_res.purged_artifact_paths,
+                                readonly_roots=ro_roots,
+                            )
+                        known_objs[sha256] = {
+                            "sha256": sha256,
+                            "size_bytes": lstat.st_size,
+                            "mime_type": mime,
+                            "privacy_tier": int(upsert_res.effective_tier),
+                        }
+                        offline_created += 1
+                    matched_sha += 1
+                else:
+                    sha256 = fallback_index.get((rel_norm, lstat.st_size))
+                    if sha256 is None:
                         skipped_unmatched += 1
                         continue
-                    mime = detect_mime_type(Path(rel_norm))
-                    decision = self.policy.classify(rel_norm, mime_type=mime)
-                    self.store.upsert_object(
+                    matched_fallback += 1
+
+                # Enforce Invariant 5 (`min(existing_tier, new_tier)`) on ALL matched objects so a
+                # Tier 0 Bareos backup path always downgrades & purges an existing higher-tier hash.
+                existing_obj = known_objs.get(sha256)
+                if (
+                    existing_obj is not None
+                    and int(decision.tier) < int(existing_obj["privacy_tier"])
+                ):
+                    upsert_res = self.store.upsert_object(
                         sha256=sha256,
-                        size_bytes=lstat.st_size,
-                        mime_type=mime,
+                        size_bytes=int(existing_obj["size_bytes"]),
+                        mime_type=str(existing_obj["mime_type"]),
                         privacy_tier=decision.tier,
+                        purge_existing_tier0=purge_tier0,
                     )
-                    known_shas.add(sha256)
-                    offline_created += 1
-                matched_sha += 1
-            else:
-                if fallback_index is None:
-                    fallback_index = self._build_existing_fallback_index()
-                sha256 = fallback_index.get((rel_norm, lstat.st_size))
-                if sha256 is None:
-                    skipped_unmatched += 1
-                    continue
-                matched_fallback += 1
+                    if upsert_res.purged_artifact_paths:
+                        _unlink_purged_artifacts(
+                            self.config.paths.artifacts_root,
+                            upsert_res.purged_artifact_paths,
+                            readonly_roots=ro_roots,
+                        )
+                    existing_obj["privacy_tier"] = int(upsert_res.effective_tier)
+                    dirty_shas.add(sha256)
 
-            # Collapse contiguous segments on the same volume into `(volume, min_start, max_end)`
-            per_volume: list[tuple[BareosCatalogRow, int, int]] = []
-            for seg in ordered:
-                if per_volume and per_volume[-1][0].volume_name == seg.volume_name:
-                    prev_seg, prev_start, prev_end = per_volume[-1]
-                    per_volume[-1] = (
-                        prev_seg,
-                        min(prev_start, seg.start_file),
-                        max(prev_end, seg.end_file),
+                # Collapse contiguous segments on one volume into `(volume, start, end)`
+                per_volume: list[tuple[BareosCatalogRow, int, int]] = []
+                for seg in ordered:
+                    if per_volume and per_volume[-1][0].volume_name == seg.volume_name:
+                        prev_seg, prev_start, prev_end = per_volume[-1]
+                        per_volume[-1] = (
+                            prev_seg,
+                            min(prev_start, seg.start_file),
+                            max(prev_end, seg.end_file),
+                        )
+                    else:
+                        per_volume.append((seg, seg.start_file, seg.end_file))
+
+                total_parts = len(per_volume)
+                if total_parts > 1:
+                    spanning_files += 1
+
+                mtime_dt = (
+                    datetime.fromtimestamp(lstat.st_mtime, tz=UTC)
+                    if lstat.st_mtime > 0
+                    else first.job_end_time
+                )
+                verified_ts = first.job_end_time or datetime.now(UTC)
+
+                for part_idx, (seg, start_f, end_f) in enumerate(per_volume, start=1):
+                    if seg.volume_name not in registered_vols:
+                        is_tape = self._is_tape_media(seg.media_type, seg.pool_name)
+                        self.store.register_volume(
+                            volume_id=seg.volume_name,
+                            driver="bareos",
+                            tier="cold" if is_tape else "staging",
+                            status="offline" if is_tape else "online",
+                            meta={
+                                "media_type": seg.media_type,
+                                "pool": seg.pool_name,
+                                "slot": seg.slot,
+                                "volstatus": seg.vol_status,
+                                "label": f"Bareos {seg.media_type} ({seg.pool_name})",
+                            },
+                        )
+                        registered_vols.add(seg.volume_name)
+
+                    container_path = format_bareos_container_path(
+                        job_id=seg.job_id,
+                        client_name=seg.client_name,
+                        start_file=start_f,
+                        end_file=end_f,
+                        part_index=part_idx,
+                        total_parts=total_parts,
+                        job_type=seg.job_type,
+                        pool_name=seg.pool_name,
                     )
-                else:
-                    per_volume.append((seg, seg.start_file, seg.end_file))
-
-            total_parts = len(per_volume)
-            if total_parts > 1:
-                spanning_files += 1
-
-            mtime_dt = (
-                datetime.fromtimestamp(lstat.st_mtime, tz=UTC)
-                if lstat.st_mtime > 0
-                else first.job_end_time
-            )
-            verified_ts = first.job_end_time or datetime.now(UTC)
-
-            for part_idx, (seg, start_f, end_f) in enumerate(per_volume, start=1):
-                if seg.volume_name not in registered_vols:
-                    is_tape = self._is_tape_media(seg.media_type, seg.pool_name)
-                    self.store.register_volume(
+                    self.store.upsert_location(
+                        sha256=sha256,
                         volume_id=seg.volume_name,
-                        driver="bareos",
-                        tier="cold" if is_tape else "staging",
-                        status="offline" if is_tape else "online",
-                        meta={
-                            "media_type": seg.media_type,
-                            "pool": seg.pool_name,
-                            "slot": seg.slot,
-                            "volstatus": seg.vol_status,
-                            "label": f"Bareos {seg.media_type} ({seg.pool_name})",
-                        },
+                        container_path=container_path,
+                        rel_path=first.full_path,
+                        data_offset=start_f,
+                        data_size=lstat.st_size,
+                        codec="bareos",
+                        mtime=mtime_dt,
+                        verified_at=verified_ts,
+                        state="active",
                     )
-                    registered_vols.add(seg.volume_name)
+                    locations_upserted += 1
+                    dirty_shas.add(sha256)
 
-                container_path = format_bareos_container_path(
-                    job_id=seg.job_id,
-                    client_name=seg.client_name,
-                    start_file=start_f,
-                    end_file=end_f,
-                    part_index=part_idx,
-                    total_parts=total_parts,
-                    job_type=seg.job_type,
-                    pool_name=seg.pool_name,
-                )
-                self.store.upsert_location(
-                    sha256=sha256,
-                    volume_id=seg.volume_name,
-                    container_path=container_path,
-                    rel_path=first.full_path,
-                    data_offset=start_f,
-                    data_size=lstat.st_size,
-                    codec="bareos",
-                    mtime=mtime_dt,
-                    verified_at=verified_ts,
-                    state="active",
-                )
-                locations_upserted += 1
-                dirty_shas.add(sha256)
+            if not has_more:
+                break
 
         if dirty_shas:
             self.store.enqueue_jobs_batch(
@@ -623,7 +720,7 @@ class BareosCatalogSyncer:
             )
 
         return BareosSyncResult(
-            rows_scanned=len(rows),
+            rows_scanned=rows_scanned,
             matched_by_sha256=matched_sha,
             matched_by_lstat_path=matched_fallback,
             offline_objects_created=offline_created,

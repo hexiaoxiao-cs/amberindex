@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from amberindex.desensitize.base import DEFAULT_PRESIDIO_ENTITIES
+
 EndpointLocality = Literal["local", "remote"]
 DesensitizerEngine = Literal["auto", "presidio", "presidio_http", "regex"]
 
@@ -31,23 +33,6 @@ class EndpointDescriptor:
     requires_tier2: bool = False
     is_notification: bool = False
 
-DEFAULT_PRESIDIO_ENTITIES: tuple[str, ...] = (
-    "PERSON",
-    "LOCATION",
-    "EMAIL_ADDRESS",
-    "PHONE_NUMBER",
-    "CREDIT_CARD",
-    "IBAN_CODE",
-    "US_SSN",
-    "US_PASSPORT",
-    "US_DRIVER_LICENSE",
-    "US_BANK_NUMBER",
-    "US_ITIN",
-    "MEDICAL_LICENSE",
-    "CRYPTO",
-    "IP_ADDRESS",
-    "NRP",
-)
 
 DEFAULT_CONFIG_SEARCH_PATHS: tuple[Path, ...] = (
     Path("amberindex.yaml"),
@@ -448,6 +433,7 @@ class MtlsConfig(BaseModel):
     # Optional: allow mTLS termination behind a trusted local reverse proxy (Caddy/Nginx/Envoy)
     trust_proxy_headers: bool = False
     trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    proxy_cert_header: str = "x-ssl-client-cert"
     heartbeat_timeout_seconds: int = Field(default=180, ge=10)
     task_lock_seconds: int = Field(default=1800, ge=30)
 

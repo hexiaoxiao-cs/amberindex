@@ -54,6 +54,7 @@ def bareos_status(
     """Show synced Bareos volumes and read-only uncopied DiskPool summary."""
     with get_runtime(config) as rt:
         bareos_vols = [v for v in rt.store.list_volumes() if v.get("driver") == "bareos"]
+        file_counts = rt.store.get_volume_file_counts()
         tbl = Table(title="Synced Bareos Volumes (Read-Only)")
         tbl.add_column("Volume")
         tbl.add_column("Tier")
@@ -64,7 +65,7 @@ def bareos_status(
         for vol in bareos_vols:
             vid = str(vol["volume_id"])
             meta = dict(vol.get("meta") or {})
-            active_count = len(rt.store.list_locations_for_volume(vid, active_only=True))
+            active_count = file_counts.get(vid, 0)
             tbl.add_row(
                 vid,
                 str(vol["tier"]),

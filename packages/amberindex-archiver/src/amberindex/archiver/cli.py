@@ -91,6 +91,7 @@ def stage(
             tika_locality=cfg.tika.locality,
             remote_tier0_policy=cfg.privacy.remote_tier0_policy,
             readonly_roots=collect_readonly_storage_roots(cfg),
+            artifacts_root=cfg.paths.artifacts_root,
         )
         console.print(
             f"[green]Staged {result.batch_id}[/green] -> pair={result.pair_id}, "
@@ -607,7 +608,10 @@ def node_ping(
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Test mutual TLS handshake & inspect verified identity on the Core Control Plane."""
-    with get_runtime(config) as rt, MtlsNodeClient.from_config(rt.config) as client:
+    from amberindex.config import load_config
+
+    cfg = load_config(config)
+    with MtlsNodeClient.from_config(cfg) as client:
         info = client.whoami()
         console.print(
             f"[green]mTLS handshake verified[/green] ({info.get('tls_version')})\n"

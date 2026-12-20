@@ -74,8 +74,8 @@ class ProxyPlugin:
             if normalized.mode not in ("RGB", "RGBA"):
                 normalized = normalized.convert("RGB")
 
-            # Cascade in-place from 1024px -> 320px (avoids cloning a 48 MP bitmap twice!)
-            work_img = normalized.copy()
+            # Cascade in-place from 1024px -> 320px (`exif_transpose` returns a new image object)
+            work_img = normalized
             for artifact_type, max_dim, quality in (
                 ("vlm_proxy_1024", 1024, 82),
                 ("thumb_webp", 320, 75),
@@ -150,7 +150,7 @@ class ProxyPlugin:
                 str(ctx.source_path),
                 "-vf",
                 f"fps={sample_fps:.4f},scale=340:-2,tile=3x3:padding=2:margin=2",
-                "-vsync",
+                "-fps_mode",
                 "vfr",
                 "-frames:v",
                 "1",

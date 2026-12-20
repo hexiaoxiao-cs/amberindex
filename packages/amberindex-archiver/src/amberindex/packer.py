@@ -23,6 +23,7 @@ from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
 from amberindex.scanner import (
     DEFAULT_CHUNK_BYTES,
     DEFAULT_STAGE1_PLUGINS,
+    _unlink_purged_artifacts,
     detect_mime_type,
     select_stage1_plugins_for_object,
 )
@@ -330,6 +331,7 @@ def stage_path(
     exclude_dir_names: Sequence[str] = (),
     include_top_dirs: Sequence[str] | None = None,
     readonly_roots: Sequence[tuple[str, Path]] = (),
+    artifacts_root: Path | None = None,
 ) -> StagingResult:
     """Stage a file or directory tree into a new staging batch with optional `.tar` packing.
 
@@ -417,8 +419,11 @@ def stage_path(
                     continue
                 if cur_dir == src and allowed_top is not None and d not in allowed_top:
                     continue
-                child = (cur_dir / d).resolve()
-                if child == stg_root or stg_root == child or child.is_symlink():
+                raw_child = cur_dir / d
+                if raw_child.is_symlink():
+                    continue
+                child = raw_child.resolve()
+                if child == stg_root:
                     continue
                 kept.append(d)
             dirnames[:] = kept
@@ -467,7 +472,14 @@ def stage_path(
             size_bytes=size_bytes,
             mime_type=mime_type,
             privacy_tier=privacy_tier,
+            purge_existing_tier0=not allow_sensitive_on_local,
         )
+        if res.purged_artifact_paths and artifacts_root is not None:
+            _unlink_purged_artifacts(
+                artifacts_root,
+                res.purged_artifact_paths,
+                readonly_roots=readonly_roots,
+            )
         if res.is_new:
             for plugin_name in select_stage1_plugins_for_object(
                 policy=policy,

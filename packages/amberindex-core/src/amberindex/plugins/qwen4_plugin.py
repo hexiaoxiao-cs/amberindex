@@ -166,15 +166,10 @@ def _build_metadata_prompt(
     return "Analyze this archived item:\n" + json.dumps(info, ensure_ascii=False, indent=2)
 
 
-class Qwen4UnderstandPlugin:
-    """Stage 2 local Qwen 4 VLM/LLM structured understanding plugin (Tier 2 ONLY)."""
+class _PooledAiHttpMixin:
+    """Shared thread-safe pooled `httpx.Client` lifecycle for Qwen 4 VLM & Embedding plugins."""
 
-    name: str = "qwen4_understand"
-    version: int = 1
-    stage: Literal[1, 2] = 2
-    min_privacy_tier: int = int(PrivacyTier.TIER2_AI_ALLOWED)
-    depends_on: tuple[str, ...] = ()
-    mime_prefixes: tuple[str, ...] = ("",)
+    _for_embeddings: bool = False
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
@@ -185,8 +180,13 @@ class Qwen4UnderstandPlugin:
     def _get_client(self, cfg: Qwen4Config) -> httpx.Client:
         if self._http_client is not None:
             return self._http_client
+        ca_path = (
+            (cfg.embedding_ca_cert_file or cfg.ca_cert_file)
+            if self._for_embeddings
+            else cfg.ca_cert_file
+        )
         key = (
-            str(cfg.ca_cert_file) if cfg.ca_cert_file is not None else None,
+            str(ca_path) if ca_path is not None else None,
             float(cfg.timeout_seconds),
             bool(cfg.trust_env),
         )
@@ -195,7 +195,7 @@ class Qwen4UnderstandPlugin:
                 return self._owned_client
             if self._owned_client is not None:
                 self._owned_client.close()
-            self._owned_client = build_ai_http_client(cfg, for_embeddings=False)
+            self._owned_client = build_ai_http_client(cfg, for_embeddings=self._for_embeddings)
             self._owned_client_key = key
             return self._owned_client
 
@@ -205,6 +205,18 @@ class Qwen4UnderstandPlugin:
                 self._owned_client.close()
                 self._owned_client = None
                 self._owned_client_key = None
+
+
+class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
+    """Stage 2 local Qwen 4 VLM/LLM structured understanding plugin (Tier 2 ONLY)."""
+
+    name: str = "qwen4_understand"
+    version: int = 1
+    stage: Literal[1, 2] = 2
+    min_privacy_tier: int = int(PrivacyTier.TIER2_AI_ALLOWED)
+    depends_on: tuple[str, ...] = ()
+    mime_prefixes: tuple[str, ...] = ("",)
+    _for_embeddings: bool = False
 
     def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
         return config.ai.locality
@@ -348,7 +360,7 @@ def build_semantic_card(ctx: ExtractionContext) -> str:
     return "\n".join(parts)
 
 
-class Qwen4EmbedderPlugin:
+class Qwen4EmbedderPlugin(_PooledAiHttpMixin):
     """Stage 2 local embedding generator writing vectors into `object_embeddings` (Tier 2 ONLY)."""
 
     name: str = "embedder"
@@ -357,37 +369,7 @@ class Qwen4EmbedderPlugin:
     min_privacy_tier: int = int(PrivacyTier.TIER2_AI_ALLOWED)
     depends_on: tuple[str, ...] = ("qwen4_understand",)
     mime_prefixes: tuple[str, ...] = ("",)
-
-    def __init__(self, *, http_client: httpx.Client | None = None) -> None:
-        self._http_client = http_client
-        self._owned_client: httpx.Client | None = None
-        self._owned_client_key: tuple[str | None, float, bool] | None = None
-        self._client_lock = threading.Lock()
-
-    def _get_client(self, cfg: Qwen4Config) -> httpx.Client:
-        if self._http_client is not None:
-            return self._http_client
-        ca_path = cfg.embedding_ca_cert_file or cfg.ca_cert_file
-        key = (
-            str(ca_path) if ca_path is not None else None,
-            float(cfg.timeout_seconds),
-            bool(cfg.trust_env),
-        )
-        with self._client_lock:
-            if self._owned_client is not None and self._owned_client_key == key:
-                return self._owned_client
-            if self._owned_client is not None:
-                self._owned_client.close()
-            self._owned_client = build_ai_http_client(cfg, for_embeddings=True)
-            self._owned_client_key = key
-            return self._owned_client
-
-    def close(self) -> None:
-        with self._client_lock:
-            if self._owned_client is not None:
-                self._owned_client.close()
-                self._owned_client = None
-                self._owned_client_key = None
+    _for_embeddings: bool = True
 
     def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
         return config.ai.locality

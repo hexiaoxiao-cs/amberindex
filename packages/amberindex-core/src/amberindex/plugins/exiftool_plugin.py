@@ -66,9 +66,11 @@ class ExifToolPlugin:
         *,
         metadata_runner: Callable[[Path], dict[str, Any]] | None = None,
         executable: str = "exiftool",
+        timeout_seconds: float = 30.0,
     ) -> None:
         self._metadata_runner = metadata_runner
         self._executable = executable
+        self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._et_helper: Any = None
         self._lock = threading.Lock()
 
@@ -95,18 +97,39 @@ class ExifToolPlugin:
         resolved = path.resolve()
         if self._metadata_runner is not None:
             return dict(self._metadata_runner(resolved))
-        # Serialize access to the persistent `-stay_open` Perl pipe across worker threads
+        # Serialize access to the persistent `-stay_open` Perl pipe with a per-file timeout
+        # watchdog so one stalled NFS file or corrupt video never deadlocks Stage 1 workers.
         with self._lock:
             helper = self._get_helper_unlocked()
+            timed_out = threading.Event()
+
+            def _kill_hung_helper() -> None:
+                timed_out.set()
+                with contextlib.suppress(Exception):
+                    helper.terminate()
+
+            timer = threading.Timer(self._timeout_seconds, _kill_hung_helper)
+            timer.daemon = True
+            timer.start()
             try:
                 # Pass resolved absolute path so filenames starting with '-' cannot act as flags
                 results = helper.get_metadata([str(resolved)])
-            except Exception:
-                # Restart broken persistent ExifTool subprocess cleanly on next attempt
+            except Exception as exc:
                 with contextlib.suppress(Exception):
                     helper.terminate()
                 self._et_helper = None
+                if timed_out.is_set():
+                    raise TimeoutError(
+                        f"ExifTool timed out after {self._timeout_seconds:.1f}s on {resolved}"
+                    ) from exc
                 raise
+            finally:
+                timer.cancel()
+            if timed_out.is_set():
+                self._et_helper = None
+                raise TimeoutError(
+                    f"ExifTool timed out after {self._timeout_seconds:.1f}s on {resolved}"
+                )
             return dict(results[0]) if results else {}
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:

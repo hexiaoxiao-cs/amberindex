@@ -9,7 +9,8 @@ User=amberindex
 Group=amberindex
 WorkingDirectory=/opt/amberindex
 Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
-ExecStart=/opt/amberindex/.venv/bin/amberctl web --host 0.0.0.0 --port 8080
+# Bind host/port come from /etc/amberindex/amberindex.yaml (`web.host`, `web.port`; default 127.0.0.1:8080)
+ExecStart=/opt/amberindex/.venv/bin/amberctl web
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

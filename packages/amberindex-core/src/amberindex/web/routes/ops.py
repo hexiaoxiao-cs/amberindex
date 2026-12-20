@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from amberindex.compliance import ComplianceEvaluator
+from amberindex.desensitize import build_desensitizer
 from amberindex.fs_utils import query_bareos_uncopied_jobs
 from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.web.deps import (
@@ -27,9 +28,11 @@ router = APIRouter(tags=["operations"])
 
 _COMPLIANCE_CACHE_TTL_SECONDS = 15.0
 _COMPLIANCE_CACHE_LOCK = threading.Lock()
+_COMPLIANCE_EVAL_LOCK = threading.Lock()
 _COMPLIANCE_CACHE: dict[
-    tuple[int, int], tuple[float, weakref.ref[Any], weakref.ref[Any], dict[str, Any]]
+    tuple[int, int, bool, bool], tuple[float, weakref.ref[Any], weakref.ref[Any], dict[str, Any]]
 ] = {}
+_REINDEX_LOCK = threading.Lock()
 
 
 def invalidate_compliance_cache() -> None:
@@ -144,6 +147,9 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
         except Exception as exc:
             bareos_info = {"engine": cfg.tape.track1_engine, "error": type(exc).__name__}
 
+    all_volumes = svc.store.list_volumes()
+    cold_volumes_count = sum(1 for v in all_volumes if v.get("tier") == "cold")
+
     return {
         "app_title": cfg.web.title,
         "staging": staging_info,
@@ -151,8 +157,8 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
             "total_objects": int(cat_stats["total_objects"]),
             "total_unique_bytes": int(cat_stats["total_unique_bytes"]),
             "privacy_tiers": dict(cat_stats["privacy_tiers"]),
-            "volumes_count": len(svc.store.list_volumes()),
-            "cold_volumes_count": len(svc.store.list_volumes(tier="cold")),
+            "volumes_count": len(all_volumes),
+            "cold_volumes_count": cold_volumes_count,
             "pending_batches_count": len(svc.store.list_staging_batches(unevicted_only=True)),
         },
         "jobs": jobs_summary,
@@ -167,9 +173,13 @@ def api_compliance(
     refresh: bool = Query(default=False),
 ) -> dict[str, Any]:
     """Evaluate 3-2-1-1-0 Protection Profiles across NAS, Blu-ray, Offsite NAS, LTO & Bareos."""
-    key = (id(svc.store), id(svc.policy))
-    now = time.monotonic()
-    if not refresh:
+    core = svc.as_core_services()
+    must_desensitize = core.must_desensitize_web()
+    allow_tier0 = core.can_expose_tier0_on_web()
+    key = (id(svc.store), id(svc.policy), must_desensitize, allow_tier0)
+
+    def _get_cached() -> dict[str, Any] | None:
+        now = time.monotonic()
         with _COMPLIANCE_CACHE_LOCK:
             cached = _COMPLIANCE_CACHE.get(key)
             if (
@@ -179,20 +189,39 @@ def api_compliance(
                 and cached[2]() is svc.policy
             ):
                 return cached[3]
+        return None
 
-    payload = (
-        ComplianceEvaluator(svc.store, svc.policy)
-        .evaluate(include_all_objects=False, sample_limit=100)
-        .to_dict(include_objects=True)
-    )
-    with _COMPLIANCE_CACHE_LOCK:
-        _COMPLIANCE_CACHE[key] = (
-            now,
-            weakref.ref(svc.store),
-            weakref.ref(svc.policy),
-            payload,
+    if not refresh:
+        hit = _get_cached()
+        if hit is not None:
+            return hit
+
+    # Singleflight evaluation prevents concurrent dashboard stampedes on 1M+ file catalogs
+    with _COMPLIANCE_EVAL_LOCK:
+        if not refresh:
+            hit = _get_cached()
+            if hit is not None:
+                return hit
+
+        payload = (
+            ComplianceEvaluator(svc.store, svc.policy)
+            .evaluate(include_all_objects=False, sample_limit=100)
+            .to_dict(include_objects=True, expose_tier0_paths=allow_tier0)
         )
-    return payload
+        if must_desensitize:
+            payload = build_desensitizer(
+                privacy_config=svc.config.privacy
+            ).desensitize_payload(payload)
+
+        finished_at = time.monotonic()
+        with _COMPLIANCE_CACHE_LOCK:
+            _COMPLIANCE_CACHE[key] = (
+                finished_at,
+                weakref.ref(svc.store),
+                weakref.ref(svc.policy),
+                payload,
+            )
+        return payload
 
 
 @router.get("/api/volumes", dependencies=[Depends(require_auth)])
@@ -235,11 +264,19 @@ def api_batches(svc: ServicesDep) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for batch in svc.store.list_staging_batches(unevicted_only=False):
         bid = str(batch["batch_id"])
-        if engine is not None:
-            can_evict, reason = engine.evaluate_batch_eviction(bid)
+        if batch.get("evicted_at") is not None:
+            can_evict, reason, under_rep = False, "already_evicted", 0
         else:
-            can_evict, reason = False, "archiver_not_installed"
-        under_rep = svc.store.count_under_replicated_files_in_batch(bid)
+            if engine is not None:
+                can_evict, reason = engine.evaluate_batch_eviction(bid)
+            else:
+                can_evict, reason = False, "archiver_not_installed"
+            if reason == "dual_copy_verified":
+                under_rep = 0
+            elif reason.startswith("under_replicated_files:"):
+                under_rep = int(reason.split(":", 1)[1])
+            else:
+                under_rep = svc.store.count_under_replicated_files_in_batch(bid)
         items.append(
             {
                 "batch_id": bid,
@@ -304,7 +341,15 @@ def api_action_scan(
 
 @router.post("/api/actions/reindex", dependencies=[Depends(require_csrf_action)])
 def api_action_reindex(svc: ServicesDep) -> dict[str, Any]:
-    count = svc.as_core_services().reindex(full=True)
+    if not _REINDEX_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="A Meilisearch full reindex is already in progress.",
+        )
+    try:
+        count = svc.as_core_services().reindex(full=True)
+    finally:
+        _REINDEX_LOCK.release()
     return {"index_name": svc.config.meilisearch.index_name, "reindexed": count}
 
 

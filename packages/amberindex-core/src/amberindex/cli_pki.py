@@ -59,10 +59,13 @@ def register_pki_cli(root_app: typer.Typer) -> typer.Typer:
             list[str] | None, typer.Option("--san-ip", help="IP SAN (repeatable)")
         ] = None,
         days: Annotated[int, typer.Option("--days")] = 365,
+        out_prefix: Annotated[
+            str, typer.Option("--out-prefix", help="Output filename prefix (e.g. server, postgres)")
+        ] = "server",
         pki_dir: Annotated[Path | None, typer.Option("--pki-dir")] = None,
         config: Annotated[Path | None, typer.Option("--config")] = None,
     ) -> None:
-        """Issue a TLS server certificate for the Core mTLS Control Plane (`:8443`)."""
+        """Issue a TLS server certificate for the Core mTLS Control Plane (`:8443`) or Postgres."""
         target_dir = pki_dir or load_config(config).mtls.pki_dir
         issued = issue_server_cert(
             target_dir,
@@ -70,6 +73,7 @@ def register_pki_cli(root_app: typer.Typer) -> typer.Typer:
             san_dns=tuple(san_dns) if san_dns else ("localhost", name),
             san_ips=tuple(san_ip) if san_ip else ("127.0.0.1", "::1"),
             days=days,
+            out_prefix=out_prefix,
         )
         console.print(
             f"[green]Issued server cert[/green] CN={issued.common_name}\n"

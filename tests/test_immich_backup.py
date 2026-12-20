@@ -312,8 +312,12 @@ def test_immich_cli_and_web_endpoints(tmp_path: Path) -> None:
     assert r_api.status_code == 200
     body = r_api.json()
     assert body["included_files"] == 4
-    assert body["excluded_cache_files"] == 2
+    assert body["excluded_cache_files"] == 0
     assert body["latest_db_backup"]["is_fresh"] is True
+
+    r_api_full = client.get("/api/immich/status?scan_disk=true")
+    assert r_api_full.status_code == 200
+    assert r_api_full.json()["excluded_cache_files"] == 2
 
     assert client.post("/api/actions/immich/scan").status_code == 403
     r_act = client.post("/api/actions/immich/scan", headers={"X-AmberIndex-Action": "1"})

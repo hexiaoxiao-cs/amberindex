@@ -5,27 +5,47 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from amberindex.web.deps import (
     ServicesDep,
     require_auth,
     require_csrf_action,
 )
+from amberindex.web.routes.ops import invalidate_compliance_cache
 
 router = APIRouter(tags=["sources"])
 
 _SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
+def _inspect_source_safe(src: Any, *, scan_disk: bool) -> Any:
+    try:
+        return src.inspect(scan_disk=scan_disk)
+    except TypeError:
+        return src.inspect()
+
+
 @router.get("/api/sources", dependencies=[Depends(require_auth)])
-def api_list_sources(svc: ServicesDep) -> dict[str, Any]:
+def api_list_sources(
+    svc: ServicesDep,
+    scan_disk: bool = Query(default=False),
+) -> dict[str, Any]:
     reg = svc.as_core_services().build_source_registry()
-    return {"sources": [src.inspect().to_dict() for src in reg.list_sources()]}
+    return {
+        "sources": [
+            _inspect_source_safe(src, scan_disk=scan_disk).to_dict()
+            for src in reg.list_sources()
+        ]
+    }
 
 
 @router.get("/api/sources/{source_name}/status", dependencies=[Depends(require_auth)])
-def api_source_status(source_name: str, svc: ServicesDep) -> dict[str, Any]:
+def api_source_status(
+    source_name: str,
+    svc: ServicesDep,
+    scan_disk: bool = Query(default=False),
+) -> dict[str, Any]:
     if not _SOURCE_NAME_RE.match(source_name):
         raise HTTPException(status_code=400, detail="Invalid backup source name")
     reg = svc.as_core_services().build_source_registry()
@@ -35,7 +55,7 @@ def api_source_status(source_name: str, svc: ServicesDep) -> dict[str, Any]:
         raise HTTPException(
             status_code=404, detail=f"Unknown backup source: {source_name!r}"
         ) from exc
-    return src.inspect().to_dict()
+    return _inspect_source_safe(src, scan_disk=scan_disk).to_dict()
 
 
 @router.post("/api/actions/sources/{source_name}/scan", dependencies=[Depends(require_csrf_action)])
@@ -49,13 +69,15 @@ def api_action_source_scan(source_name: str, svc: ServicesDep) -> dict[str, Any]
         raise HTTPException(
             status_code=404, detail=f"Unknown backup source: {source_name!r}"
         ) from exc
-    insp = src.inspect()
+    # Fast DB/stat check (zero full-NAS walk before scanning!)
+    insp = _inspect_source_safe(src, scan_disk=False)
     if not insp.exists:
         raise HTTPException(
             status_code=400,
             detail=f"Source {source_name!r} root does not exist: {insp.root_path}",
         )
     stats = src.scan()
+    invalidate_compliance_cache()
     return {
         "source": src.name,
         "volume_id": stats.volume_id,
@@ -68,7 +90,10 @@ def api_action_source_scan(source_name: str, svc: ServicesDep) -> dict[str, Any]
 
 
 @router.get("/api/immich/status", dependencies=[Depends(require_auth)])
-def api_immich_status(svc: ServicesDep) -> dict[str, Any]:
+def api_immich_status(
+    svc: ServicesDep,
+    scan_disk: bool = Query(default=False),
+) -> dict[str, Any]:
     """Backwards-compatible Immich status endpoint powered by `SourceRegistry`."""
     reg = svc.as_core_services().build_source_registry()
     try:
@@ -78,7 +103,7 @@ def api_immich_status(svc: ServicesDep) -> dict[str, Any]:
             status_code=501,
             detail="Immich connector is not installed (install package `amberindex-connectors`).",
         ) from exc
-    insp = src.inspect()
+    insp = _inspect_source_safe(src, scan_disk=scan_disk)
     extra = insp.extra
     return {
         "enabled": bool(extra.get("enabled", False)),

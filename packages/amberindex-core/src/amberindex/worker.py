@@ -53,9 +53,13 @@ class Worker:
     def _get_volume_cached(self, volume_id: str) -> dict[str, Any] | None:
         now = time.monotonic()
         with self._vol_cache_lock:
-            if now - self._vol_cache_ts > 30.0 or volume_id not in self._vol_cache:
-                self._vol_cache = {str(v["volume_id"]): v for v in self.store.list_volumes()}
-                self._vol_cache_ts = now
+            if self._vol_cache_ts > 0.0 and now - self._vol_cache_ts <= 30.0:
+                return self._vol_cache.get(volume_id)
+        # Fetch outside lock to avoid blocking concurrent worker threads during DB query
+        fresh = {str(v["volume_id"]): v for v in self.store.list_volumes()}
+        with self._vol_cache_lock:
+            self._vol_cache = fresh
+            self._vol_cache_ts = time.monotonic()
             return self._vol_cache.get(volume_id)
 
     def close(self) -> None:
@@ -83,8 +87,16 @@ class Worker:
                 root = Path(str(vol["meta"]["root"]))
             if root is None:
                 continue
-            candidate = root / str(loc["rel_path"])
-            if candidate.is_file():
+            resolved_root = root.resolve()
+            raw_candidate = resolved_root / str(loc["rel_path"])
+            if raw_candidate.is_symlink():
+                continue
+            candidate = raw_candidate.resolve()
+            if (
+                candidate.is_relative_to(resolved_root)
+                and candidate != resolved_root
+                and candidate.is_file()
+            ):
                 return str(loc["rel_path"]), candidate
 
         return first_rel, None
@@ -250,39 +262,50 @@ class Worker:
                 self._advance_dag(sha256, stage, plugin_name, privacy_tier=tier)
                 return True
 
-            # Persist artifacts
-            for artifact in result.artifacts:
-                self.store.upsert_artifact(
-                    sha256=sha256,
-                    artifact_type=artifact.artifact_type,
-                    rel_path=artifact.rel_path,
-                    size_bytes=artifact.size_bytes,
-                    meta=artifact.meta,
+            # Atomic single-transaction persistence with `SELECT privacy_tier ... FOR SHARE`:
+            # serializes against concurrent Tier 0 downgrades so stale Stage 1/2 output can
+            # NEVER persist after an object becomes Tier 0 mid-flight.
+            allow_tier0 = self._plugin_allowed_for_tier(plugin, PrivacyTier.TIER0_BLACKLIST)
+            artifact_dicts = [
+                {
+                    "artifact_type": a.artifact_type,
+                    "rel_path": a.rel_path,
+                    "size_bytes": a.size_bytes,
+                    "meta": a.meta,
+                }
+                for a in result.artifacts
+            ]
+            emb_model_id = (
+                (result.embedding_model_id or self.config.qwen4.embedding_model)
+                if result.embedding is not None
+                else None
+            )
+            persisted, fresh_tier = self.store.commit_job_result(
+                job_id=job_id,
+                sha256=sha256,
+                plugin_name=plugin.name,
+                plugin_version=plugin.version,
+                min_allowed_tier=plugin.min_privacy_tier,
+                allow_tier0=allow_tier0,
+                artifacts=artifact_dicts,
+                payload=result.payload if result.payload else None,
+                model_id=result.model_id,
+                prompt_hash=result.prompt_hash,
+                token_usage=result.token_usage,
+                embedding=result.embedding,
+                embedding_model_id=emb_model_id,
+            )
+            if not persisted and result.artifacts:
+                # Object was downgraded to Tier 0 mid-flight: unlink any newly created proxy files
+                from amberindex.scanner import _unlink_purged_artifacts
+
+                _unlink_purged_artifacts(
+                    self.config.paths.artifacts_root,
+                    [a.rel_path for a in result.artifacts],
                 )
 
-            # Persist versioned enrichment payload
-            if result.payload:
-                self.store.upsert_enrichment(
-                    sha256=sha256,
-                    plugin_name=plugin.name,
-                    plugin_version=plugin.version,
-                    payload=result.payload,
-                    model_id=result.model_id,
-                    prompt_hash=result.prompt_hash,
-                    token_usage=result.token_usage,
-                )
-
-            # Persist semantic embedding vector
-            if result.embedding is not None:
-                model_id = result.embedding_model_id or self.config.qwen4.embedding_model
-                self.store.upsert_embedding(
-                    sha256=sha256,
-                    model_id=model_id,
-                    embedding=result.embedding,
-                )
-
-            self.store.complete_job(job_id, status="done")
-            self._advance_dag(sha256, stage, plugin_name, privacy_tier=tier)
+            if fresh_tier is not None:
+                self._advance_dag(sha256, stage, plugin_name, privacy_tier=fresh_tier)
             return True
 
         except Exception as exc:
@@ -319,6 +342,9 @@ class Worker:
                             return
                         claimed_slots[0] += 1
                 if not self.run_once(stage):
+                    if max_jobs is not None:
+                        with counter_lock:
+                            claimed_slots[0] = max(0, claimed_slots[0] - 1)
                     return
                 with counter_lock:
                     processed[0] += 1

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 from amberindex.catalog.memory_nodes import InMemoryNodesMixin
 from amberindex.catalog.protocol import UpsertObjectResult, _utcnow
-from amberindex.policy import PrivacyTier
+from amberindex.policy import PrivacyTier, normalize_rel_path
 
 
 class InMemoryCatalogStore(InMemoryNodesMixin):
@@ -31,6 +32,7 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
         self._loc_seq = 0
         self._job_seq = 0
         self._node_task_seq = 0
+        self._lock = threading.RLock()
 
     def register_volume(
         self,
@@ -478,35 +480,44 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
         priority: int = 0,
         max_attempts: int = 3,
     ) -> int | None:
-        key = (sha256, plugin_name)
-        if key in self._job_keys:
-            existing = self.jobs[self._job_keys[key]]
-            if stage == 3 and existing["stage"] == 3 and existing["status"] != "running":
-                existing["status"] = "pending"
-                existing["attempts"] = 0
-                existing["locked_until"] = None
-                existing["last_error"] = None
-                existing["updated_at"] = _utcnow()
-                return int(existing["id"])
-            return None
-        self._job_seq += 1
-        now = _utcnow()
-        self.jobs[self._job_seq] = {
-            "id": self._job_seq,
-            "sha256": sha256,
-            "stage": stage,
-            "plugin_name": plugin_name,
-            "priority": priority,
-            "status": "pending",
-            "attempts": 0,
-            "max_attempts": max_attempts,
-            "locked_until": None,
-            "last_error": None,
-            "created_at": now,
-            "updated_at": now,
-        }
-        self._job_keys[key] = self._job_seq
-        return self._job_seq
+        with self._lock:
+            now = _utcnow()
+            key = (sha256, plugin_name)
+            if key in self._job_keys:
+                existing = self.jobs[self._job_keys[key]]
+                if stage == 3 and existing["stage"] == 3:
+                    is_active_running = existing["status"] == "running" and (
+                        existing["locked_until"] is None or existing["locked_until"] >= now
+                    )
+                    if is_active_running:
+                        existing["dirty"] = True
+                    else:
+                        existing["status"] = "pending"
+                        existing["dirty"] = False
+                        existing["attempts"] = 0
+                        existing["locked_until"] = None
+                        existing["last_error"] = None
+                    existing["updated_at"] = now
+                    return int(existing["id"])
+                return None
+            self._job_seq += 1
+            self.jobs[self._job_seq] = {
+                "id": self._job_seq,
+                "sha256": sha256,
+                "stage": stage,
+                "plugin_name": plugin_name,
+                "priority": priority,
+                "status": "pending",
+                "dirty": False,
+                "attempts": 0,
+                "max_attempts": max_attempts,
+                "locked_until": None,
+                "last_error": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._job_keys[key] = self._job_seq
+            return self._job_seq
 
     def claim_next_job(
         self,
@@ -515,48 +526,84 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
         plugin_names: Sequence[str] | None = None,
         lock_timeout_seconds: int = 300,
     ) -> dict[str, Any] | None:
-        now = _utcnow()
-        allowed = set(plugin_names) if plugin_names else None
-        candidates = [
-            j
-            for j in self.jobs.values()
-            if j["stage"] == stage
-            and (
-                j["status"] == "pending"
-                or (
-                    j["status"] == "running"
+        with self._lock:
+            now = _utcnow()
+            allowed = set(plugin_names) if plugin_names else None
+            # Reap expired max-attempt running jobs so crash locks never deadlock
+            for j in self.jobs.values():
+                if (
+                    j["stage"] == stage
+                    and j["status"] == "running"
                     and j["locked_until"] is not None
                     and j["locked_until"] < now
-                    and j["attempts"] < j["max_attempts"]
+                    and j["attempts"] >= j["max_attempts"]
+                    and (allowed is None or j["plugin_name"] in allowed)
+                ):
+                    if j.get("dirty"):
+                        j["status"] = "pending"
+                        j["dirty"] = False
+                        j["attempts"] = 0
+                    else:
+                        j["status"] = "failed"
+                        j["last_error"] = (
+                            j["last_error"] or "Worker lease expired after max_attempts"
+                        )
+                    j["locked_until"] = None
+                    j["updated_at"] = now
+
+            candidates = [
+                j
+                for j in self.jobs.values()
+                if j["stage"] == stage
+                and (
+                    j["status"] == "pending"
+                    or (
+                        j["status"] == "running"
+                        and j["locked_until"] is not None
+                        and j["locked_until"] < now
+                        and j["attempts"] < j["max_attempts"]
+                    )
                 )
-            )
-            and (allowed is None or j["plugin_name"] in allowed)
-        ]
-        if not candidates:
-            return None
-        chosen = sorted(candidates, key=lambda j: (-j["priority"], j["id"]))[0]
-        chosen["status"] = "running"
-        chosen["attempts"] += 1
-        chosen["locked_until"] = now + timedelta(seconds=lock_timeout_seconds)
-        chosen["updated_at"] = now
-        return dict(chosen)
+                and (allowed is None or j["plugin_name"] in allowed)
+            ]
+            if not candidates:
+                return None
+            chosen = sorted(candidates, key=lambda j: (-j["priority"], j["id"]))[0]
+            chosen["status"] = "running"
+            chosen["dirty"] = False
+            chosen["attempts"] += 1
+            chosen["locked_until"] = now + timedelta(seconds=lock_timeout_seconds)
+            chosen["updated_at"] = now
+            return dict(chosen)
 
     def complete_job(self, job_id: int, *, status: str = "done") -> None:
         if status not in {"done", "skipped"}:
             raise ValueError(f"Invalid completion status: {status}")
-        job = self.jobs[job_id]
-        job["status"] = status
-        job["locked_until"] = None
-        job["last_error"] = None
-        job["updated_at"] = _utcnow()
+        with self._lock:
+            job = self.jobs[job_id]
+            if job.get("dirty"):
+                job["status"] = "pending"
+                job["dirty"] = False
+                job["attempts"] = 0
+            else:
+                job["status"] = status
+            job["locked_until"] = None
+            job["last_error"] = None
+            job["updated_at"] = _utcnow()
 
     def fail_job(self, job_id: int, error_message: str) -> str:
-        job = self.jobs[job_id]
-        job["status"] = "pending" if job["attempts"] < job["max_attempts"] else "failed"
-        job["locked_until"] = None
-        job["last_error"] = error_message[:4000]
-        job["updated_at"] = _utcnow()
-        return str(job["status"])
+        with self._lock:
+            job = self.jobs[job_id]
+            if job.get("dirty"):
+                job["status"] = "pending"
+                job["dirty"] = False
+                job["attempts"] = 0
+            else:
+                job["status"] = "pending" if job["attempts"] < job["max_attempts"] else "failed"
+            job["locked_until"] = None
+            job["last_error"] = error_message[:4000]
+            job["updated_at"] = _utcnow()
+            return str(job["status"])
 
     def list_jobs(
         self, *, sha256: str | None = None, stage: int | None = None
@@ -838,6 +885,10 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
         return grouped
 
     def get_stat_cache_with_objects(self, volume_id: str) -> dict[str, dict[str, Any]]:
+        art_shas = {sha for sha, _ in self.artifacts}
+        enr_shas = {sha for sha, _, _ in self.enrichments}
+        emb_shas = {sha for sha, _ in self.embeddings}
+        derived_shas = art_shas | enr_shas | emb_shas
         out: dict[str, dict[str, Any]] = {}
         for (vid, rel), sc in self.stat_cache.items():
             if vid != volume_id:
@@ -852,6 +903,7 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
                 "sha256": sha,
                 "mime_type": obj["mime_type"] if obj is not None else None,
                 "privacy_tier": obj["privacy_tier"] if obj is not None else None,
+                "has_derived_data": sha in derived_shas,
             }
         return out
 
@@ -893,12 +945,71 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
         self, entries: Sequence[tuple[str, int, str]]
     ) -> int:
         count = 0
-        for sha, stage, plugin in dict.fromkeys(
-            (str(s), int(stg), str(p)) for s, stg, p in entries
+        for sha, stage, plugin in sorted(
+            set((str(s), int(stg), str(p)) for s, stg, p in entries)
         ):
             if self.enqueue_job(sha256=sha, stage=stage, plugin_name=plugin) is not None:
                 count += 1
         return count
+
+    def commit_job_result(
+        self,
+        *,
+        job_id: int,
+        sha256: str,
+        plugin_name: str,
+        plugin_version: int,
+        min_allowed_tier: int,
+        allow_tier0: bool = False,
+        artifacts: Sequence[dict[str, Any]] = (),
+        payload: dict[str, Any] | None = None,
+        model_id: str | None = None,
+        prompt_hash: str | None = None,
+        token_usage: dict[str, Any] | None = None,
+        embedding: Sequence[float] | None = None,
+        embedding_model_id: str | None = None,
+    ) -> tuple[bool, PrivacyTier | None]:
+        with self._lock:
+            obj = self.objects.get(sha256)
+            if obj is None:
+                self.complete_job(job_id, status="skipped")
+                return False, None
+            current_tier = PrivacyTier(int(obj["privacy_tier"]))
+            allowed = (
+                allow_tier0
+                if current_tier == PrivacyTier.TIER0_BLACKLIST
+                else int(current_tier) >= int(min_allowed_tier)
+            )
+            if not allowed:
+                self.complete_job(job_id, status="skipped")
+                return False, current_tier
+
+            for art in artifacts:
+                self.upsert_artifact(
+                    sha256=sha256,
+                    artifact_type=str(art["artifact_type"]),
+                    rel_path=str(art["rel_path"]),
+                    size_bytes=int(art["size_bytes"]),
+                    meta=dict(art.get("meta") or {}),
+                )
+            if payload or model_id:
+                self.upsert_enrichment(
+                    sha256=sha256,
+                    plugin_name=plugin_name,
+                    plugin_version=int(plugin_version),
+                    payload=dict(payload or {}),
+                    model_id=model_id,
+                    prompt_hash=prompt_hash,
+                    token_usage=token_usage,
+                )
+            if embedding is not None and embedding_model_id:
+                self.upsert_embedding(
+                    sha256=sha256,
+                    model_id=embedding_model_id,
+                    embedding=embedding,
+                )
+            self.complete_job(job_id, status="done")
+            return True, current_tier
 
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -924,4 +1035,87 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
                 }
             )
         out.sort(key=lambda r: (r["sha256"], r["volume_id"]))
+        return out
+
+    def iter_active_object_locations_for_compliance(self) -> Iterator[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for loc in self.locations.values():
+            if loc["state"] != "active":
+                continue
+            sha = str(loc["sha256"])
+            obj = self.objects.get(sha)
+            if obj is None:
+                continue
+            rows.append(
+                {
+                    "sha256": sha,
+                    "size_bytes": int(obj["size_bytes"]),
+                    "privacy_tier": int(obj["privacy_tier"]),
+                    "rel_path": str(loc["rel_path"]),
+                    "volume_id": str(loc["volume_id"]),
+                    "verified_at": loc.get("verified_at"),
+                }
+            )
+        rows.sort(key=lambda r: (r["sha256"], r["volume_id"]))
+        yield from rows
+
+    def has_active_staging_locations_for_batch(self, batch_id: str) -> bool:
+        return any(
+            loc["batch_id"] == batch_id
+            and loc["volume_id"] == "STAGING"
+            and loc["state"] == "active"
+            for loc in self.locations.values()
+        )
+
+    def get_volume_summary_stats(self, volume_id: str) -> tuple[int, int]:
+        file_count = 0
+        total_bytes = 0
+        for loc in self.locations.values():
+            if loc["volume_id"] != volume_id or loc["state"] != "active":
+                continue
+            obj = self.objects.get(str(loc["sha256"]))
+            file_count += 1
+            if obj is not None:
+                total_bytes += int(obj["size_bytes"])
+        return (file_count, total_bytes)
+
+    def find_objects_by_rel_path_and_size(
+        self, pairs: Sequence[tuple[str, int]]
+    ) -> dict[tuple[str, int], str]:
+        wanted = {(normalize_rel_path(str(p)), int(sz)) for p, sz in pairs if p}
+        if not wanted:
+            return {}
+        out: dict[tuple[str, int], str] = {}
+        for loc in self.locations.values():
+            if loc["state"] != "active":
+                continue
+            vol = self.volumes.get(str(loc["volume_id"]))
+            if vol is None or vol.get("driver") in {"bareos", "bacula"}:
+                continue
+            obj = self.objects.get(str(loc["sha256"]))
+            if obj is None:
+                continue
+            key = (normalize_rel_path(str(loc["rel_path"])), int(obj["size_bytes"]))
+            if key in wanted:
+                out[key] = str(loc["sha256"])
+        return out
+
+    def list_active_locations_matching_patterns(
+        self,
+        volume_id: str,
+        *,
+        prefixes: Sequence[str] = (),
+        suffixes: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        low_suffixes = tuple(s.lower() for s in suffixes)
+        out: list[dict[str, Any]] = []
+        for loc in self.locations.values():
+            if loc["volume_id"] != volume_id or loc["state"] != "active":
+                continue
+            rel = str(loc["rel_path"])
+            rel_low = rel.lower()
+            if any(rel.startswith(p) for p in prefixes) or any(
+                rel_low.endswith(s) for s in low_suffixes
+            ):
+                out.append(dict(loc))
         return out

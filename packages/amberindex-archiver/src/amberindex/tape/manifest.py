@@ -11,6 +11,7 @@ reconstructing PostgreSQL catalog state directly from a mounted tape or standalo
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -134,9 +135,15 @@ def export_tape_manifest(
     catalog_dir = mount / "_catalog"
     catalog_dir.mkdir(parents=True, exist_ok=True)
 
+    vol_record = store.get_volume(volume_id)
+    vol_driver = str(vol_record["driver"]) if vol_record and vol_record.get("driver") else "ltfs"
+    vol_pair_id = str(vol_record["pair_id"]) if vol_record and vol_record.get("pair_id") else None
+    vol_meta = dict(vol_record.get("meta") or {}) if vol_record else {}
+
     slice_data = store.export_volume_catalog_slice(volume_id)
     manifest_filename = f"{volume_id}.manifest.jsonl.zst"
     manifest_path = catalog_dir / manifest_filename
+    manifest_tmp = catalog_dir / f".{manifest_filename}.{os.getpid()}.tmp"
     manifest_rel = f"_catalog/{manifest_filename}"
 
     counts = {
@@ -147,31 +154,44 @@ def export_tape_manifest(
     }
 
     compressor = zstd.ZstdCompressor(level=3)
-    with manifest_path.open("wb") as raw_fh, compressor.stream_writer(raw_fh) as zfh:
-        header = {
-            "record_type": "header",
-            "schema_version": 1,
-            "volume_id": volume_id,
-            "exported_at": datetime.now(UTC).isoformat(),
-            "counts": counts,
-        }
-        zfh.write((json.dumps(header, default=_json_default) + "\n").encode("utf-8"))
+    try:
+        with manifest_tmp.open("wb") as raw_fh:
+            with compressor.stream_writer(raw_fh, closefd=False) as zfh:
+                header = {
+                    "record_type": "header",
+                    "schema_version": 2,
+                    "volume_id": volume_id,
+                    "driver": vol_driver,
+                    "pair_id": vol_pair_id,
+                    "volume_meta": vol_meta,
+                    "exported_at": datetime.now(UTC).isoformat(),
+                    "counts": counts,
+                }
+                zfh.write((json.dumps(header, default=_json_default) + "\n").encode("utf-8"))
 
-        for record_type, key in (
-            ("object", "objects"),
-            ("location", "locations"),
-            ("enrichment", "enrichments"),
-            ("object_relation", "object_relations"),
-        ):
-            for row in slice_data[key]:
-                line = json.dumps(
-                    {"record_type": record_type, "data": row},
-                    default=_json_default,
-                    sort_keys=True,
-                )
-                zfh.write((line + "\n").encode("utf-8"))
+                for record_type, key in (
+                    ("object", "objects"),
+                    ("location", "locations"),
+                    ("enrichment", "enrichments"),
+                    ("object_relation", "object_relations"),
+                ):
+                    for row in slice_data[key]:
+                        line = json.dumps(
+                            {"record_type": record_type, "data": row},
+                            default=_json_default,
+                            sort_keys=True,
+                        )
+                        zfh.write((line + "\n").encode("utf-8"))
+            raw_fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(raw_fh.fileno())
+        os.replace(manifest_tmp, manifest_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            manifest_tmp.unlink(missing_ok=True)
+        raise
 
-    # Build `_catalog/SHA256SUMS` covering the manifest and all batch files on tape.
+    # Build `_catalog/SHA256SUMS` covering the manifest and all batch/media files atomically.
     manifest_sha = compute_sha256(manifest_path)
     sha256sums_path = catalog_dir / "SHA256SUMS"
     checksum_entries: list[tuple[str, str]] = [(manifest_sha, manifest_rel)]
@@ -197,9 +217,19 @@ def export_tape_manifest(
                     rel = normalize_rel_path(fpath.relative_to(mount))
                     checksum_entries.append((compute_sha256(fpath), rel))
 
-    with sha256sums_path.open("w", encoding="utf-8") as fh:
-        for digest, rel in checksum_entries:
-            fh.write(f"{digest}  {rel}\n")
+    sums_tmp = catalog_dir / f".SHA256SUMS.{os.getpid()}.tmp"
+    try:
+        with sums_tmp.open("w", encoding="utf-8") as fh:
+            for digest, rel in checksum_entries:
+                fh.write(f"{digest}  {rel}\n")
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        os.replace(sums_tmp, sha256sums_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            sums_tmp.unlink(missing_ok=True)
+        raise
 
     return ManifestExportResult(
         volume_id=volume_id,
@@ -238,49 +268,60 @@ def read_tape_manifest(
     return [json.loads(line) for line in lines]
 
 
-def verify_tape_manifest(ltfs_mountpoint: str | Path, volume_id: str) -> bool:
-    """Verify `_catalog/SHA256SUMS` and parseability of `<volume_id>.manifest.jsonl.zst`."""
+def _verify_tape_manifest_paths(
+    ltfs_mountpoint: str | Path, volume_id: str
+) -> set[str] | None:
+    """Verify `_catalog/SHA256SUMS` and return the verified relative paths, or `None` on failure."""
     try:
         _validate_safe_volume_id(volume_id)
     except ManifestVerificationError:
-        return False
+        return None
     mount = Path(ltfs_mountpoint).resolve()
     catalog_dir = mount / "_catalog"
     sums_path = catalog_dir / "SHA256SUMS"
     manifest_rel = f"_catalog/{volume_id}.manifest.jsonl.zst"
 
     if not sums_path.is_file():
-        return False
+        return None
 
     saw_manifest = False
+    verified_paths: set[str] = set()
     for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
             continue
         parts = line.split("  ", 1)
         if len(parts) != 2:
-            return False
+            return None
         expected_sha, rel_path = parts
         try:
             safe_rel = _validate_safe_rel_path(rel_path, field="SHA256SUMS path")
         except ManifestVerificationError:
-            return False
+            return None
         raw_target = mount / safe_rel
         if raw_target.is_symlink():
-            return False
+            return None
         target = raw_target.resolve()
         if not target.is_relative_to(mount) or not target.is_file():
-            return False
+            return None
         if compute_sha256(target) != expected_sha:
-            return False
+            return None
+        verified_paths.add(safe_rel)
         if safe_rel == manifest_rel:
             saw_manifest = True
 
     if not saw_manifest:
-        return False
+        return None
 
     records = read_tape_manifest(mount / manifest_rel)
-    return bool(records and records[0].get("record_type") == "header")
+    if not (records and records[0].get("record_type") == "header"):
+        return None
+    return verified_paths
+
+
+def verify_tape_manifest(ltfs_mountpoint: str | Path, volume_id: str) -> bool:
+    """Verify `_catalog/SHA256SUMS` and parseability of `<volume_id>.manifest.jsonl.zst`."""
+    return _verify_tape_manifest_paths(ltfs_mountpoint, volume_id) is not None
 
 
 def _resolve_manifest_and_mount(
@@ -360,21 +401,31 @@ def import_tape_manifest(
     _validate_safe_volume_id(resolved_vol_id)
 
     checksums_verified = False
+    verified_rel_paths: set[str] = set()
     if verify_checksums:
         if mount_root is None or not (mount_root / "_catalog" / "SHA256SUMS").is_file():
             raise ManifestVerificationError(
                 "Cannot verify tape checksums: `_catalog/SHA256SUMS` not found alongside "
                 f"{resolved_manifest}. Pass verify_checksums=False to import standalone manifest."
             )
-        if not verify_tape_manifest(mount_root, resolved_vol_id):
+        checked = _verify_tape_manifest_paths(mount_root, resolved_vol_id)
+        if checked is None:
             raise ManifestVerificationError(
                 f"SHA256SUMS verification failed for volume {resolved_vol_id!r} at {mount_root}"
             )
+        verified_rel_paths = checked
         checksums_verified = True
 
-    # Ensure cold tape volume exists in `volumes`
-    if store.get_volume(resolved_vol_id) is None:
-        inferred_pair = pair_id
+    # Ensure cold volume exists in `volumes`, preserving original driver/metadata from header.
+    known_vols = {str(v["volume_id"]) for v in store.list_volumes()}
+    header_driver = str(header.get("driver") or "ltfs")
+    header_meta = dict(header.get("volume_meta") or {})
+    if resolved_vol_id not in known_vols:
+        inferred_pair = (
+            pair_id
+            if pair_id is not None
+            else (str(header["pair_id"]) if header.get("pair_id") else None)
+        )
         if inferred_pair is None:
             match = _ARC_PAIR_RE.match(resolved_vol_id)
             if match:
@@ -382,11 +433,12 @@ def import_tape_manifest(
         store.register_volume(
             volume_id=resolved_vol_id,
             pair_id=inferred_pair,
-            driver="ltfs",
+            driver=header_driver,
             tier="cold",
-            status="offline",
-            meta={"recovered_from_manifest": resolved_manifest.name},
+            status="sealed" if header_driver == "optical" else "offline",
+            meta={**header_meta, "recovered_from_manifest": resolved_manifest.name},
         )
+        known_vols.add(resolved_vol_id)
 
     object_rows: list[dict[str, Any]] = []
     location_rows: list[dict[str, Any]] = []
@@ -418,6 +470,7 @@ def import_tape_manifest(
         )
         imported_shas.add(sha)
 
+    import_ts = datetime.now(UTC)
     locations_imported = 0
     for row in location_rows:
         vol_id = _validate_safe_volume_id(str(row.get("volume_id") or resolved_vol_id))
@@ -425,8 +478,20 @@ def import_tape_manifest(
             str(row.get("container_path") or ""), allow_empty=True, field="container_path"
         )
         safe_rel = _validate_safe_rel_path(str(row["rel_path"]), field="rel_path")
-        if store.get_volume(vol_id) is None:
-            store.register_volume(volume_id=vol_id, driver="ltfs", tier="cold", status="offline")
+        if vol_id not in known_vols:
+            store.register_volume(
+                volume_id=vol_id,
+                driver=header_driver if vol_id == resolved_vol_id else "ltfs",
+                tier="cold",
+                status="offline",
+            )
+            known_vols.add(vol_id)
+        verified_at = _parse_optional_datetime(row.get("verified_at"))
+        # If `_catalog/SHA256SUMS` just cryptographically verified this file/container on physical
+        # media (e.g., WORM Blu-ray disc whose pre-burn manifest stored verified_at=None), stamp it!
+        target_rel = safe_container or safe_rel
+        if verified_at is None and checksums_verified and target_rel in verified_rel_paths:
+            verified_at = import_ts
         store.upsert_location(
             sha256=str(row["sha256"]),
             volume_id=vol_id,
@@ -437,7 +502,7 @@ def import_tape_manifest(
             codec=str(row.get("codec") or "none"),
             mtime=_parse_optional_datetime(row.get("mtime")),
             batch_id=str(row["batch_id"]) if row.get("batch_id") is not None else None,
-            verified_at=_parse_optional_datetime(row.get("verified_at")),
+            verified_at=verified_at,
             state=str(row.get("state") or "active"),
         )
         locations_imported += 1

@@ -119,13 +119,15 @@ def reconcile_remote_sha256_manifest(
     entries = parse_sha256sums_lines(manifest_text)
     now = datetime.now(UTC)
 
+    objs_by_sha = store.get_objects_bulk([sha for sha, _ in entries]) if entries else {}
+
     seen_rel_paths: set[str] = set()
     matched = 0
     unmatched = 0
     dirty_shas: set[str] = set()
 
     for sha, rel_path in entries:
-        obj = store.get_object(sha)
+        obj = objs_by_sha.get(sha)
         if obj is None:
             unmatched += 1
             continue
@@ -145,8 +147,9 @@ def reconcile_remote_sha256_manifest(
         dirty_shas.add(sha)
 
     # Mark previously tracked remote locations that vanished on the remote NAS as evicted
+    # Guard with `matched > 0` so an unrelated/empty manifest never wipes valid remote records.
     evicted = 0
-    if entries:
+    if matched > 0:
         for loc in store.list_locations_for_volume(remote_cfg.volume_id, active_only=True):
             rel = str(loc["rel_path"])
             if rel not in seen_rel_paths:
@@ -159,8 +162,10 @@ def reconcile_remote_sha256_manifest(
                 evicted += 1
                 dirty_shas.add(str(loc["sha256"]))
 
-    for sha in sorted(dirty_shas):
-        store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+    if dirty_shas:
+        store.enqueue_jobs_batch(
+            [(sha, 3, "projector") for sha in sorted(dirty_shas)]
+        )
 
     return RemoteVerifyResult(
         volume_id=remote_cfg.volume_id,

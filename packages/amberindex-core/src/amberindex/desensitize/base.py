@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -109,6 +110,23 @@ def split_chunks(text: str, max_chars: int = PRESIDIO_MAX_CHUNK_CHARS) -> list[s
 
 def overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
     return any(start < s_end and end > s_start for s_start, s_end in spans)
+
+
+def select_languages_for_chunk(chunk: str, languages: Sequence[str]) -> list[str]:
+    """Choose active Presidio/spaCy languages for a text chunk based on CJK/Latin scripts."""
+    selected: list[str] = []
+    has_cjk = bool(CJK_RE.search(chunk))
+    has_latin = bool(LATIN_RE.search(chunk))
+    if has_cjk and "zh" in languages:
+        selected.append("zh")
+    for lang in languages:
+        if lang == "zh":
+            continue
+        if has_latin or not selected:
+            selected.append(lang)
+    if not selected and languages:
+        selected.append(languages[0])
+    return selected
 
 
 def apply_span_redactions(

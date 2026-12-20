@@ -34,8 +34,8 @@ class ImmichSource:
         self.manager = ImmichBackupManager(store, config, policy, notifier)
         self.config = config
 
-    def inspect(self) -> SourceInspection:
-        insp = self.manager.inspect()
+    def inspect(self, *, scan_disk: bool = True) -> SourceInspection:
+        insp = self.manager.inspect(scan_disk=scan_disk)
         db_b = insp.latest_db_backup
         extra: dict[str, Any] = {
             "enabled": self.config.immich.enabled,

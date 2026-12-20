@@ -90,6 +90,9 @@ def _safe_contained_path(root: Path, raw_rel: str, *, label: str) -> Path:
     return candidate
 
 
+_NON_POSIX_RESTORE_DRIVERS = frozenset({"bareos", "bacula", "remote_nas"})
+
+
 def elevator_sort_key(item: RestorePlanItem) -> tuple[str, int, str]:
     """Single-pass elevator sort key: `(container_path ASC, data_offset ASC, rel_path ASC)`."""
     offset = -1 if item.data_offset is None else item.data_offset
@@ -133,16 +136,32 @@ class ElevatorRestorer:
                 )
             return matching[0]
 
+        def _vol_for(loc: dict[str, Any]) -> dict[str, Any] | None:
+            vid = str(loc["volume_id"])
+            return vol_map.get(vid) if vol_map is not None else self.store.get_volume(vid)
+
+        extractable = [
+            loc
+            for loc in active_locs
+            if str((_vol_for(loc) or {}).get("driver") or "") not in _NON_POSIX_RESTORE_DRIVERS
+        ]
+        if not extractable:
+            vols = ", ".join(sorted({str(loc["volume_id"]) for loc in active_locs}))
+            raise RestoreError(
+                f"sha256={sha256} only exists on non-POSIX volumes ({vols}); "
+                f"use `amberctl locate {sha256}` for Bareos/rclone restore instructions."
+            )
+
         # Prefer online hot/staging volumes if available, otherwise verified cold volumes.
         def _priority(loc: dict[str, Any]) -> tuple[int, int, str]:
             vid = str(loc["volume_id"])
-            vol = vol_map.get(vid) if vol_map is not None else self.store.get_volume(vid)
+            vol = _vol_for(loc)
             tier = str(vol["tier"]) if vol else "cold"
             tier_rank = {"hot": 0, "staging": 1, "cold": 2}.get(tier, 3)
             unverified_rank = 0 if loc.get("verified_at") is not None else 1
             return (tier_rank, unverified_rank, vid)
 
-        return sorted(active_locs, key=_priority)[0]
+        return sorted(extractable, key=_priority)[0]
 
     def plan_restore(
         self,

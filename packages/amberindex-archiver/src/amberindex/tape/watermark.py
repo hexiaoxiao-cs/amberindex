@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -190,6 +191,8 @@ class EvictionEngine:
             return False, "batch_not_found"
         if batch["evicted_at"] is not None:
             return False, "already_evicted"
+        if not batch.get("stage1_done"):
+            return False, "stage1_not_done"
         if batch["copy_a_volume"] is None or batch["copy_a_verified"] is None:
             return False, "missing_verified_copy_a"
         if batch["copy_b_volume"] is None or batch["copy_b_verified"] is None:
@@ -198,10 +201,7 @@ class EvictionEngine:
             return False, "copy_a_and_b_same_volume"
 
         # Refuse evicting an empty/orphaned batch that has no tracked staging locations
-        staging_locs = self.store.list_locations_for_batch(
-            batch_id, volume_id="STAGING", active_only=True
-        )
-        if not staging_locs:
+        if not self.store.has_active_staging_locations_for_batch(batch_id):
             return False, "no_active_staging_locations"
 
         # Non-negotiable per-file SQL check: 0 files may have < 2 verified active cold copies!
@@ -226,40 +226,67 @@ class EvictionEngine:
         )
         batches_root = (raw_staging / "batches").resolve()
 
-        for batch in self.store.list_staging_batches(unevicted_only=True):
-            batch_id = str(batch["batch_id"])
+        lock_path = self.config.paths.circuit_breaker_flag_file.parent / "evict.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a+")
+        try:
             try:
-                validate_safe_batch_id(batch_id)
-            except ValueError:
-                blocked[batch_id] = "invalid_batch_id"
-                continue
-            can_evict, reason = self.evaluate_batch_eviction(batch_id)
-            if not can_evict:
-                blocked[batch_id] = reason
-                continue
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return EvictionResult()
 
-            raw_batch_dir = raw_staging / "batches" / batch_id
-            if raw_batch_dir.is_symlink():
-                blocked[batch_id] = "refused_symlink_batch_dir"
-                continue
-            batch_dir = raw_batch_dir.resolve()
-            if not batch_dir.is_relative_to(batches_root) or batch_dir == batches_root:
-                blocked[batch_id] = "unsafe_batch_dir_outside_staging"
-                continue
-            try:
-                assert_not_readonly_storage(
-                    batch_dir, config=self.config, operation="evict staging batch"
+            evicted_shas: set[str] = set()
+            for batch in self.store.list_staging_batches(unevicted_only=True):
+                batch_id = str(batch["batch_id"])
+                try:
+                    validate_safe_batch_id(batch_id)
+                except ValueError:
+                    blocked[batch_id] = "invalid_batch_id"
+                    continue
+                can_evict, reason = self.evaluate_batch_eviction(batch_id)
+                if not can_evict:
+                    blocked[batch_id] = reason
+                    continue
+
+                raw_batch_dir = raw_staging / "batches" / batch_id
+                if raw_batch_dir.is_symlink():
+                    blocked[batch_id] = "refused_symlink_batch_dir"
+                    continue
+                batch_dir = raw_batch_dir.resolve()
+                if not batch_dir.is_relative_to(batches_root) or batch_dir == batches_root:
+                    blocked[batch_id] = "unsafe_batch_dir_outside_staging"
+                    continue
+                try:
+                    assert_not_readonly_storage(
+                        batch_dir, config=self.config, operation="evict staging batch"
+                    )
+                except ReadOnlyStorageViolation:
+                    blocked[batch_id] = "refused_readonly_storage_overlap"
+                    continue
+
+                batch_locs = self.store.list_locations_for_batch(
+                    batch_id, volume_id="STAGING", active_only=True
                 )
-            except ReadOnlyStorageViolation:
-                blocked[batch_id] = "refused_readonly_storage_overlap"
-                continue
-            if batch_dir.exists():
-                shutil.rmtree(batch_dir)
+                for loc in batch_locs:
+                    evicted_shas.add(str(loc["sha256"]))
 
-            self.store.mark_staging_batch_evicted_locations(batch_id)
-            self.store.mark_batch_evicted(batch_id)
-            evicted.append(batch_id)
-            freed_bytes += int(batch["total_bytes"])
+                if batch_dir.exists():
+                    shutil.rmtree(batch_dir)
+
+                self.store.mark_staging_batch_evicted_locations(batch_id)
+                self.store.mark_batch_evicted(batch_id)
+                evicted.append(batch_id)
+                freed_bytes += int(batch["total_bytes"])
+
+            if evicted_shas:
+                self.store.enqueue_jobs_batch(
+                    [(sha, 3, "projector") for sha in sorted(evicted_shas)]
+                )
+        finally:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
 
         if evicted:
             # Release circuit breaker if staging usage dropped below threshold

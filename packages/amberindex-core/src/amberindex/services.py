@@ -8,10 +8,13 @@ Eliminates duplicated wiring across `cli.py` and `web/` by centralizing:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
@@ -24,16 +27,37 @@ from amberindex.scanner import Scanner
 from amberindex.sources import SourceRegistry, build_default_source_registry
 from amberindex.storage_guard import collect_readonly_storage_roots
 
+_EMBED_CLIENT_LOCK = threading.Lock()
+_EMBED_CLIENT_CACHE: dict[tuple[str | None, float, bool], httpx.Client] = {}
 
-def embed_query_via_ai(cfg: AmberindexConfig, query: str) -> list[float] | None:
-    """Call configured OpenAI-compatible embeddings endpoint with automatic remote redaction."""
+
+def _get_pooled_embed_client(cfg: AmberindexConfig) -> httpx.Client:
+    from amberindex.plugins.qwen4_plugin import build_ai_http_client
+
+    ca_path = cfg.ai.embedding_ca_cert_file or cfg.ai.ca_cert_file
+    timeout = min(15.0, float(cfg.ai.timeout_seconds))
+    key = (str(ca_path) if ca_path is not None else None, timeout, bool(cfg.ai.trust_env))
+    with _EMBED_CLIENT_LOCK:
+        client = _EMBED_CLIENT_CACHE.get(key)
+        if client is None:
+            client = build_ai_http_client(cfg.ai, for_embeddings=True, timeout=timeout)
+            _EMBED_CLIENT_CACHE[key] = client
+        return client
+
+
+def embed_query_via_ai(
+    cfg: AmberindexConfig, query: str, *, _already_desensitized: bool = False
+) -> list[float] | None:
+    """Call configured OpenAI-compatible embeddings endpoint using a pooled HTTP client."""
     if not cfg.ai.embedding_enabled:
         return None
     try:
-        from amberindex.plugins.qwen4_plugin import build_ai_http_client
-
         q_text = query
-        if cfg.ai.locality == "remote" and cfg.privacy.desensitize_remote_requests:
+        if (
+            not _already_desensitized
+            and cfg.ai.locality == "remote"
+            and cfg.privacy.desensitize_remote_requests
+        ):
             q_text = build_desensitizer(privacy_config=cfg.privacy).desensitize_text(q_text)
         embed_base = (cfg.ai.embedding_base_url or cfg.ai.base_url).rstrip("/")
         embed_key = cfg.ai.embedding_api_key or cfg.ai.api_key
@@ -42,18 +66,16 @@ def embed_query_via_ai(cfg: AmberindexConfig, query: str) -> list[float] | None:
             "Authorization": f"Bearer {embed_key}",
             "Content-Type": "application/json",
         }
-        with build_ai_http_client(
-            cfg.ai, for_embeddings=True, timeout=min(15.0, cfg.ai.timeout_seconds)
-        ) as client:
-            resp = client.post(
-                url,
-                json={"model": cfg.ai.embedding_model, "input": q_text},
-                headers=headers,
-            )
-            if resp.status_code in {404, 501}:
-                return None
-            resp.raise_for_status()
-            return [float(x) for x in resp.json()["data"][0]["embedding"]]
+        client = _get_pooled_embed_client(cfg)
+        resp = client.post(
+            url,
+            json={"model": cfg.ai.embedding_model, "input": q_text},
+            headers=headers,
+        )
+        if resp.status_code in {404, 501}:
+            return None
+        resp.raise_for_status()
+        return [float(x) for x in resp.json()["data"][0]["embedding"]]
     except Exception:
         return None
 
@@ -127,11 +149,13 @@ class AmberindexServices:
 
     def embed_query(self, query: str) -> list[float] | None:
         q_text = query
+        desensitized = False
         if self.config.ai.locality == "remote" and self.config.privacy.desensitize_remote_requests:
             q_text = build_desensitizer(privacy_config=self.config.privacy).desensitize_text(q_text)
+            desensitized = True
         if self.embed_query_fn is not None:
             return self.embed_query_fn(q_text)
-        return embed_query_via_ai(self.config, q_text)
+        return embed_query_via_ai(self.config, q_text, _already_desensitized=desensitized)
 
     def search_raw(
         self,

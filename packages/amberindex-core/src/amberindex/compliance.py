@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any
 
 from amberindex.catalog import CatalogStore
@@ -161,7 +162,12 @@ class ComplianceReport:
             and (profile_name is None or o.profile_name == profile_name)
         ]
 
-    def to_dict(self, *, include_objects: bool = False) -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        include_objects: bool = False,
+        expose_tier0_paths: bool = True,
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "total_objects": self.total_objects,
             "compliant_objects": self.compliant_objects,
@@ -175,8 +181,13 @@ class ComplianceReport:
             out["non_compliant_sample"] = [
                 {
                     "sha256": o.sha256,
-                    "path": o.primary_path,
+                    "path": (
+                        o.primary_path
+                        if (o.privacy_tier > 0 or expose_tier0_paths)
+                        else "[REDACTED_TIER0]"
+                    ),
                     "size_bytes": o.size_bytes,
+                    "privacy_tier": o.privacy_tier,
                     "profile": o.profile_name,
                     "missing_media_classes": list(o.missing_media_classes),
                     "missing_geo_zones": list(o.missing_geo_zones),
@@ -209,38 +220,16 @@ class ComplianceEvaluator:
     def evaluate(
         self, *, include_all_objects: bool = True, sample_limit: int = 100
     ) -> ComplianceReport:
-        """Evaluate 3-2-1-1-0 compliance across all active catalog objects.
+        """Evaluate 3-2-1-1-0 compliance across all active catalog objects via O(1) streaming.
 
-        Set `include_all_objects=False` for dashboard summary views so large catalogs do not
-        allocate per-object status tuples beyond `sample_limit` non-compliant examples.
+        Streams rows ordered by `sha256` from a server-side PostgreSQL cursor and groups on the
+        fly using `itertools.groupby`, avoiding multi-GB `fetchall()` memory spikes at 1M+ files.
+        Set `include_all_objects=False` for dashboard summaries to keep only `sample_limit`
+        non-compliant examples in memory.
         """
-        rows = self.store.list_active_object_locations_for_compliance()
-        if not rows:
-            empty_profiles = tuple(
-                ProfileComplianceSummary(
-                    name=p.name,
-                    description=p.description,
-                    total_objects=0,
-                    total_bytes=0,
-                    compliant_objects=0,
-                    non_compliant_objects=0,
-                )
-                for p in self.policy.config.protection_profiles
-            )
-            return ComplianceReport(
-                total_objects=0,
-                compliant_objects=0,
-                non_compliant_objects=0,
-                profiles=empty_profiles,
-                objects=(),
-            )
-
-        # Group active locations by object sha256
-        by_sha: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for row in rows:
-            by_sha[str(row["sha256"])].append(row)
-
-        vol_topo_cache: dict[str, VolumeTopology] = {}
+        vol_topo_cache: dict[str, VolumeTopology] = {
+            str(v["volume_id"]): infer_volume_topology(v) for v in self.store.list_volumes()
+        }
         media_counts: dict[str, int] = defaultdict(int)
         geo_counts: dict[str, int] = defaultdict(int)
 
@@ -255,8 +244,13 @@ class ComplianceEvaluator:
         total_objects = 0
         total_ok = 0
 
-        for sha in sorted(by_sha.keys()):
-            obj_rows = by_sha[sha]
+        for sha, group_iter in groupby(
+            self.store.iter_active_object_locations_for_compliance(),
+            key=lambda r: str(r["sha256"]),
+        ):
+            obj_rows = list(group_iter)
+            if not obj_rows:
+                continue
             total_objects += 1
             size_bytes = int(obj_rows[0]["size_bytes"])
             privacy_tier = int(obj_rows[0]["privacy_tier"])
@@ -278,8 +272,8 @@ class ComplianceEvaluator:
                     topo = infer_volume_topology(
                         {
                             "volume_id": vid,
-                            "driver": r["driver"],
-                            "tier": r["tier"],
+                            "driver": r.get("driver") or "posix",
+                            "tier": r.get("tier") or "hot",
                             "meta": r.get("vol_meta") or {},
                         }
                     )
@@ -353,6 +347,26 @@ class ComplianceEvaluator:
                 prof_missing_media[prof.name][m] += 1
             for g in missing_geo:
                 prof_missing_geo[prof.name][g] += 1
+
+        if total_objects == 0:
+            empty_profiles = tuple(
+                ProfileComplianceSummary(
+                    name=p.name,
+                    description=p.description,
+                    total_objects=0,
+                    total_bytes=0,
+                    compliant_objects=0,
+                    non_compliant_objects=0,
+                )
+                for p in self.policy.config.protection_profiles
+            )
+            return ComplianceReport(
+                total_objects=0,
+                compliant_objects=0,
+                non_compliant_objects=0,
+                profiles=empty_profiles,
+                objects=(),
+            )
 
         ordered_names = [p.name for p in self.policy.config.protection_profiles]
         for name in prof_totals:

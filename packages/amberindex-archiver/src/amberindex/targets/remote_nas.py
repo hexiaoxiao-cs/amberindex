@@ -136,6 +136,7 @@ class RemoteNasTarget:
         blocked_tier0 = 0
         skipped_offline = 0
 
+        eligible = []
         for obj in missing:
             # Strict privacy gate: NEVER push Tier 0 files offsite unless allowed AND encrypted!
             if obj.privacy_tier == int(PrivacyTier.TIER0_BLACKLIST) and not (
@@ -143,10 +144,19 @@ class RemoteNasTarget:
             ):
                 blocked_tier0 += 1
                 continue
+            eligible.append(obj)
 
+        locs_by_sha = (
+            self.store.list_locations_for_sha256s([o.sha256 for o in eligible], active_only=True)
+            if eligible
+            else {}
+        )
+        resolved_src = src_root.resolve()
+
+        for obj in eligible:
             locs = [
                 loc
-                for loc in self.store.list_locations_for_sha256(obj.sha256, active_only=True)
+                for loc in locs_by_sha.get(obj.sha256, [])
                 if str(loc["volume_id"]) == source_volume_id and not loc.get("container_path")
             ]
             if not locs:
@@ -154,8 +164,12 @@ class RemoteNasTarget:
                 continue
 
             rel = normalize_rel_path(str(locs[0]["rel_path"]))
-            abs_file = (src_root.resolve() / rel).resolve()
-            if not abs_file.is_relative_to(src_root.resolve()) or not abs_file.is_file():
+            raw_file = resolved_src / rel
+            if raw_file.is_symlink():
+                skipped_offline += 1
+                continue
+            abs_file = raw_file.resolve()
+            if not abs_file.is_relative_to(resolved_src) or not abs_file.is_file():
                 skipped_offline += 1
                 continue
             selected_rel_paths.append(rel)
@@ -181,9 +195,9 @@ class RemoteNasTarget:
             cmd = [
                 *self._rclone_base_cmd(),
                 "copy",
-                str(src_root.resolve()),
+                str(resolved_src),
                 rc.rclone_remote,
-                "--files-from",
+                "--files-from-raw",
                 str(files_from),
                 "--checksum",
             ]

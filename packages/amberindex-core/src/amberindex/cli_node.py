@@ -151,5 +151,18 @@ def register_node_cli(root_app: typer.Typer) -> typer.Typer:
             updated = rt.store.set_archiver_node_status(node_id, "draining")
             console.print(f"[yellow]Draining Archiver node {updated['node_id']}[/yellow]")
 
+    @node_app.command("unpin")
+    def node_unpin(
+        node_id: Annotated[str, typer.Argument(help="Archiver node_id to unpin for cert rotation")],
+        config: Annotated[Path | None, typer.Option("--config")] = None,
+    ) -> None:
+        """Clear a node's pinned cert fingerprint so a renewed CA-signed cert can bind cleanly."""
+        with get_runtime(config) as rt:
+            updated = rt.store.unpin_archiver_node_cert(node_id)
+            console.print(
+                f"[green]Unpinned certificate fingerprint for {updated['node_id']}[/green] "
+                "(next valid CA-signed heartbeat will pin the new certificate)."
+            )
+
     root_app.add_typer(node_app, name="node")
     return node_app

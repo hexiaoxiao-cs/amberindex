@@ -179,6 +179,7 @@ class RemovableDiskTarget:
             )
 
         copy_col = "copy_a_verified" if slot == "A" else "copy_b_verified"
+        other_vol_col = "copy_b_volume" if slot == "A" else "copy_a_volume"
         pending_batches = [
             b
             for b in self.store.list_staging_batches(pair_id=self.pair_id, unevicted_only=True)
@@ -191,6 +192,13 @@ class RemovableDiskTarget:
                 copy_slot=slot,
                 driver_name=self.driver_name,
             )
+
+        for batch in pending_batches:
+            if batch.get(other_vol_col) == self.volume_id:
+                raise RuntimeError(
+                    f"Refusing to write copy slot {slot} of batch {batch['batch_id']!r} "
+                    f"to {self.volume_id!r}: that volume already holds the other copy."
+                )
 
         pending_bytes = sum(int(b["total_bytes"]) for b in pending_batches)
         usage = self.capacity_usage()

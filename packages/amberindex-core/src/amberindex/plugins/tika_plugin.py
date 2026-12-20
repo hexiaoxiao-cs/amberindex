@@ -97,11 +97,18 @@ class TikaPlugin:
         if ctx.source_path is None or not ctx.source_path.is_file():
             return ExtractionResult(skipped=True, skip_reason="No online source file available")
 
-        is_plain_text = ctx.mime_type.lower().startswith("text/")
-        if decision.must_desensitize and not decision.allow_binary_or_images and not is_plain_text:
+        mime_lower = ctx.mime_type.lower().split(";", 1)[0].strip()
+        is_plain_text = mime_lower.startswith("text/") or mime_lower in {
+            "application/json",
+            "application/xml",
+        }
+        if decision.must_desensitize and not is_plain_text:
             return ExtractionResult(
                 skipped=True,
-                skip_reason="Refusing to send raw binary Tier 0 file to remote Tika endpoint",
+                skip_reason=(
+                    "Refusing to upload unredacted binary document to remote Tika endpoint "
+                    "while `privacy.desensitize_remote_requests=true`."
+                ),
             )
 
         url = ctx.config.tika.url.rstrip("/") + "/rmeta/text"

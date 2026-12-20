@@ -48,8 +48,9 @@ def parse_bareos_container_path(container_path: str) -> dict[str, Any] | None:
 
 def format_bareos_restore_command(*, job_id: int, full_path: str) -> str:
     """Generate a safe, copyable `bconsole` restore command hint (read-only suggestion)."""
-    escaped = full_path.replace("\\", "\\\\").replace('"', '\\"')
-    return f'bconsole <<< \'restore jobid={job_id} file="{escaped}" yes\''
+    sanitized = full_path.replace("\r", "").replace("\n", "")
+    escaped = sanitized.replace("\\", "\\\\").replace('"', '\\"').replace("'", "'\\''")
+    return f"bconsole <<< 'restore jobid={int(job_id)} file=\"{escaped}\" yes'"
 
 
 __all__ = [

@@ -53,7 +53,7 @@ class PosixDirectorySource:
         self.exclude_dir_names = tuple(exclude_dir_names)
         self.label = label
 
-    def inspect(self) -> SourceInspection:
+    def inspect(self, *, scan_disk: bool = True) -> SourceInspection:
         root = self.root_dir.resolve()
         total_tracked, dual, single, hot_only = compute_volume_cold_coverage(
             self.store, self.volume_id
@@ -74,17 +74,45 @@ class PosixDirectorySource:
                 warnings=(f"Source root directory does not exist: {root}",),
             )
 
+        if not scan_disk:
+            inc_files, inc_bytes = self.store.get_volume_summary_stats(self.volume_id)
+            return SourceInspection(
+                name=self.name,
+                kind=self.kind,
+                volume_id=self.volume_id,
+                root_path=root,
+                exists=True,
+                included_files=inc_files,
+                included_bytes=inc_bytes,
+                total_tracked_files=total_tracked,
+                dual_copy_verified=dual,
+                single_copy_verified=single,
+                hot_only_unarchived=hot_only,
+                extra={"label": self.label} if self.label else {},
+            )
+
         excluded = {"_catalog", *self.exclude_dir_names}
         inc_files = 0
         inc_bytes = 0
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in excluded)
-            for fname in filenames:
-                fpath = Path(dirpath) / fname
-                if fpath.is_symlink() or not fpath.is_file():
-                    continue
-                inc_files += 1
-                inc_bytes += int(fpath.stat().st_size)
+        stack: list[Path] = [root]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in excluded:
+                                    stack.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                inc_files += 1
+                                inc_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
 
         return SourceInspection(
             name=self.name,
@@ -124,6 +152,7 @@ class PosixDirectorySource:
             tika_locality=self.config.tika.locality,
             remote_tier0_policy=priv.remote_tier0_policy,
             readonly_roots=collect_readonly_storage_roots(self.config),
+            hash_workers=self.config.worker.scanner_hash_workers,
         )
         return scanner.scan_volume(
             volume_id=self.volume_id,

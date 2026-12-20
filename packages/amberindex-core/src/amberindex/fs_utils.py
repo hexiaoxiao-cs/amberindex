@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,16 +76,32 @@ class BaculaUncopiedSummary:
     oldest_job_age_days: float = 0.0
 
 
+_TRACK1_CACHE_LOCK = threading.Lock()
+_TRACK1_CACHE: dict[tuple[str, str | None], tuple[float, BaculaUncopiedSummary]] = {}
+_TRACK1_CACHE_TTL_SECONDS = 30.0
+
+
 def query_bareos_uncopied_jobs(
     catalog_dsn: str,
     *,
     disk_pool: str | None = None,
+    connect_timeout: int = 3,
+    use_cache: bool = True,
 ) -> BaculaUncopiedSummary:
-    """Query Bareos/Bacula PostgreSQL Catalog strictly read-only for uncopied DiskPool jobs."""
+    """Query Bareos/Bacula PostgreSQL Catalog strictly read-only with timeout & short TTL cache."""
+    cache_key = (catalog_dsn, disk_pool)
+    if use_cache:
+        now = time.monotonic()
+        with _TRACK1_CACHE_LOCK:
+            cached = _TRACK1_CACHE.get(cache_key)
+            if cached is not None and now - cached[0] < _TRACK1_CACHE_TTL_SECONDS:
+                return cached[1]
+
     with psycopg.connect(
         catalog_dsn,
         row_factory=dict_row,
-        options="-c default_transaction_read_only=on",
+        connect_timeout=max(1, int(connect_timeout)),
+        options="-c default_transaction_read_only=on -c statement_timeout=5000",
     ) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
@@ -105,13 +123,19 @@ def query_bareos_uncopied_jobs(
                 {"disk_pool": disk_pool},
             )
             row = cur.fetchone()
-            if not row:
-                return BaculaUncopiedSummary()
-            return BaculaUncopiedSummary(
-                job_count=int(row["job_count"] or 0),
-                total_bytes=int(row["total_bytes"] or 0),
-                oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
+            summary = (
+                BaculaUncopiedSummary(
+                    job_count=int(row["job_count"] or 0),
+                    total_bytes=int(row["total_bytes"] or 0),
+                    oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
+                )
+                if row
+                else BaculaUncopiedSummary()
             )
+    if use_cache:
+        with _TRACK1_CACHE_LOCK:
+            _TRACK1_CACHE[cache_key] = (time.monotonic(), summary)
+    return summary
 
 
 query_bacula_uncopied_jobs = query_bareos_uncopied_jobs

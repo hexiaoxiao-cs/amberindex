@@ -86,6 +86,15 @@ class InMemoryNodesMixin:
         row["updated_at"] = _utcnow()
         return dict(row)
 
+    def unpin_archiver_node_cert(self, node_id: str) -> dict[str, Any]:
+        row = self.archiver_nodes.get(node_id)
+        if row is None:
+            raise KeyError(f"Archiver node not found: {node_id!r}")
+        row["cert_fingerprint"] = None
+        row["cert_subject"] = None
+        row["updated_at"] = _utcnow()
+        return dict(row)
+
     def enqueue_node_task(
         self,
         *,
@@ -151,6 +160,21 @@ class InMemoryNodesMixin:
         if not cap_set:
             return None
         now = _utcnow()
+        # Reap expired max-attempt running tasks
+        for t in self.node_tasks.values():
+            if (
+                t["required_capability"] in cap_set
+                and t["status"] == "running"
+                and t["locked_until"] is not None
+                and t["locked_until"] < now
+                and t["attempts"] >= t["max_attempts"]
+            ):
+                t["status"] = "failed"
+                t["claimed_by_node_id"] = None
+                t["locked_until"] = None
+                t["error"] = t["error"] or "Archiver node lease expired after max_attempts"
+                t["updated_at"] = now
+
         candidates = [
             t
             for t in self.node_tasks.values()
@@ -176,6 +200,21 @@ class InMemoryNodesMixin:
         chosen["updated_at"] = now
         return dict(chosen)
 
+    def extend_node_task_lease(
+        self,
+        task_id: int,
+        *,
+        node_id: str,
+        lock_timeout_seconds: int = 1800,
+    ) -> bool:
+        row = self.node_tasks.get(task_id)
+        if row is None or row["status"] != "running" or row["claimed_by_node_id"] != node_id:
+            return False
+        now = _utcnow()
+        row["locked_until"] = now + timedelta(seconds=lock_timeout_seconds)
+        row["updated_at"] = now
+        return True
+
     def complete_node_task(
         self,
         task_id: int,
@@ -186,6 +225,10 @@ class InMemoryNodesMixin:
         row = self.node_tasks.get(task_id)
         if row is None:
             raise KeyError(f"Node task not found: {task_id}")
+        if row["status"] != "running":
+            raise RuntimeError(
+                f"Task {task_id} is in status {row['status']!r}, expected 'running'."
+            )
         if row["claimed_by_node_id"] != node_id:
             raise PermissionError(
                 f"Task {task_id} is owned by {row['claimed_by_node_id']!r}, not {node_id!r}."
@@ -207,11 +250,18 @@ class InMemoryNodesMixin:
         row = self.node_tasks.get(task_id)
         if row is None:
             raise KeyError(f"Node task not found: {task_id}")
+        if row["status"] != "running":
+            raise RuntimeError(
+                f"Task {task_id} is in status {row['status']!r}, expected 'running'."
+            )
         if row["claimed_by_node_id"] != node_id:
             raise PermissionError(
                 f"Task {task_id} is owned by {row['claimed_by_node_id']!r}, not {node_id!r}."
             )
-        row["status"] = "pending" if row["attempts"] < row["max_attempts"] else "failed"
+        requeue = row["attempts"] < row["max_attempts"]
+        row["status"] = "pending" if requeue else "failed"
+        if requeue:
+            row["claimed_by_node_id"] = None
         row["error"] = error_message[:4000]
         row["locked_until"] = None
         row["updated_at"] = _utcnow()

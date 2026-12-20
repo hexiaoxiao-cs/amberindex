@@ -42,3 +42,7 @@ CREATE INDEX IF NOT EXISTS idx_node_tasks_runnable
 CREATE INDEX IF NOT EXISTS idx_node_tasks_target
     ON node_tasks (target_node_id)
     WHERE target_node_id IS NOT NULL;
+
+INSERT INTO schema_migrations (version)
+VALUES ('002_archiver_nodes.sql')
+ON CONFLICT (version) DO NOTHING;

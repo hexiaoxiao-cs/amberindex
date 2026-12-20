@@ -164,12 +164,11 @@ class OpticalDiscTarget:
                 continue
             rel = normalize_rel_path(str(loc["rel_path"]))
             resolved_root = root.resolve()
-            candidate = (resolved_root / rel).resolve()
-            if (
-                candidate.is_relative_to(resolved_root)
-                and not candidate.is_symlink()
-                and candidate.is_file()
-            ):
+            raw_candidate = resolved_root / rel
+            if raw_candidate.is_symlink():
+                continue
+            candidate = raw_candidate.resolve()
+            if candidate.is_relative_to(resolved_root) and candidate.is_file():
                 return vid, candidate, rel
         return None
 
@@ -212,47 +211,54 @@ class OpticalDiscTarget:
                 o for o in report.objects if self.media_class not in o.present_media_classes
             ]
 
-        # Largest-first within budget (First-Fit Decreasing) packs discs tightly
+        # Largest-first within budget (First-Fit Decreasing) packs discs tightly; fetch active
+        # locations in bounded chunks so large catalogs never send 100k+ items in one ANY(%s) array.
         ordered = sorted(candidates, key=lambda o: (-o.size_bytes, o.primary_path))
         vol_map = {str(v["volume_id"]): v for v in self.store.list_volumes()}
-        candidate_shas = [o.sha256 for o in ordered if o.size_bytes <= usable_budget]
-        locs_by_sha = (
-            self.store.list_locations_for_sha256s(candidate_shas, active_only=True)
-            if candidate_shas
-            else {}
-        )
         planned: list[OpticalPlannedFile] = []
         used = 0
         skipped_too_large = 0
         skipped_offline = 0
 
+        fitting_objs = []
         for obj in ordered:
             if obj.size_bytes > usable_budget:
                 skipped_too_large += 1
-                continue
-            if used + obj.size_bytes > usable_budget:
-                continue
-            found = self._resolve_online_source(
-                obj.sha256,
-                locs=locs_by_sha.get(obj.sha256, []),
-                vol_map=vol_map,
+            else:
+                fitting_objs.append(obj)
+
+        chunk_size = 500
+        for idx in range(0, len(fitting_objs), chunk_size):
+            if used >= usable_budget:
+                break
+            chunk = fitting_objs[idx : idx + chunk_size]
+            locs_by_sha = self.store.list_locations_for_sha256s(
+                [o.sha256 for o in chunk], active_only=True
             )
-            if found is None:
-                skipped_offline += 1
-                continue
-            src_vid, src_abs, rel_path = found
-            disc_rel = normalize_rel_path(Path("files") / src_vid.lower() / rel_path)
-            planned.append(
-                OpticalPlannedFile(
-                    sha256=obj.sha256,
-                    source_volume_id=src_vid,
-                    source_abs_path=src_abs,
-                    disc_rel_path=disc_rel,
-                    size_bytes=obj.size_bytes,
-                    profile_name=obj.profile_name,
+            for obj in chunk:
+                if used + obj.size_bytes > usable_budget:
+                    continue
+                found = self._resolve_online_source(
+                    obj.sha256,
+                    locs=locs_by_sha.get(obj.sha256, []),
+                    vol_map=vol_map,
                 )
-            )
-            used += obj.size_bytes
+                if found is None:
+                    skipped_offline += 1
+                    continue
+                src_vid, src_abs, rel_path = found
+                disc_rel = normalize_rel_path(Path("files") / src_vid.lower() / rel_path)
+                planned.append(
+                    OpticalPlannedFile(
+                        sha256=obj.sha256,
+                        source_volume_id=src_vid,
+                        source_abs_path=src_abs,
+                        disc_rel_path=disc_rel,
+                        size_bytes=obj.size_bytes,
+                        profile_name=obj.profile_name,
+                    )
+                )
+                used += obj.size_bytes
 
         return OpticalDiscPlan(
             volume_id=volume_id,
@@ -320,6 +326,7 @@ class OpticalDiscTarget:
         )
 
         copied_entries: list[dict[str, Any]] = []
+        copied_hashes: dict[str, str] = {}
         total_bytes = 0
         for item in plan.files:
             dst = (stage_root / item.disc_rel_path).resolve()
@@ -335,6 +342,7 @@ class OpticalDiscTarget:
                     f"expected={item.sha256}, got={actual_sha}"
                 )
             total_bytes += copied_bytes
+            copied_hashes[item.disc_rel_path] = actual_sha
             # Record unverified location (`verified_at=None`) until burned disc readback passes!
             self.store.upsert_location(
                 sha256=item.sha256,
@@ -404,7 +412,10 @@ class OpticalDiscTarget:
             encoding="utf-8",
         )
         manifest_res = export_tape_manifest(
-            self.store, volume_id=plan.volume_id, ltfs_mountpoint=stage_root
+            self.store,
+            volume_id=plan.volume_id,
+            ltfs_mountpoint=stage_root,
+            verified_batch_hashes=copied_hashes,
         )
 
         # Optionally master standard UDF 2.50 ISO via `xorriso`
@@ -477,7 +488,12 @@ class OpticalDiscTarget:
         for entry in planned_entries:
             rel_path = normalize_rel_path(str(entry["rel_path"]))
             expected_sha = str(entry["sha256"])
-            disk_file = (root / rel_path).resolve()
+            raw_disk_file = root / rel_path
+            if raw_disk_file.is_symlink():
+                raise RuntimeError(
+                    f"Refusing symlink on optical disc {volume_id!r}: {rel_path}"
+                )
+            disk_file = raw_disk_file.resolve()
             if not disk_file.is_relative_to(root) or not disk_file.is_file():
                 raise RuntimeError(
                     f"Missing file on burned optical disc {volume_id!r}: {rel_path}"

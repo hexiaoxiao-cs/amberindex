@@ -13,6 +13,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -30,7 +31,7 @@ from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
 from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
-from amberindex.scanner import Scanner, ScanStats, compute_sha256
+from amberindex.scanner import Scanner, ScanStats, _unlink_purged_artifacts, compute_sha256
 from amberindex.storage_guard import assert_not_readonly_storage, collect_readonly_storage_roots
 
 if TYPE_CHECKING:
@@ -66,6 +67,47 @@ def _normalize_immich_original_path(raw_path: str) -> str:
 def _is_db_backup_file(path: Path) -> bool:
     lower = path.name.lower()
     return any(lower.endswith(sfx) for sfx in _DB_BACKUP_SUFFIXES)
+
+
+def _scan_dir_scandir(
+    root_sub: Path,
+    *,
+    exclude_dirs: set[str],
+    collect_db_backups: bool = False,
+) -> tuple[int, int, list[tuple[datetime, Path, int]]]:
+    """Fast iterative `os.scandir` tree summary resilient to concurrent file deletion."""
+    file_count = 0
+    total_bytes = 0
+    db_backups: list[tuple[datetime, Path, int]] = []
+    stack: list[Path] = [root_sub]
+
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in exclude_dirs:
+                        stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    file_count += 1
+                    total_bytes += int(st.st_size)
+                    if collect_db_backups:
+                        fpath = Path(entry.path)
+                        if _is_db_backup_file(fpath):
+                            mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+                            db_backups.append((mtime_dt, fpath, int(st.st_size)))
+            except OSError:
+                continue
+
+    return file_count, total_bytes, db_backups
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,8 +200,13 @@ class ImmichBackupManager:
             hot_only_unarchived=hot_only,
         )
 
-    def inspect(self) -> ImmichInspection:
-        """Inspect Immich library directories, cache savings, DB backup freshness, and coverage."""
+    def inspect(self, *, scan_disk: bool = True) -> ImmichInspection:
+        """Inspect Immich library directories, cache savings, DB backup freshness, and coverage.
+
+        When `scan_disk=False` (Web UI fast status path), reads tracked file counts and sizes from
+        PostgreSQL (`get_volume_summary_stats`) and only scans the small `backups/` directory for
+        DB dump freshness — never walking hundreds of thousands of photos on an HTTP request.
+        """
         icfg = self.config.immich
         root = icfg.upload_location.resolve()
         coverage = self._compute_coverage()
@@ -187,37 +234,39 @@ class ImmichBackupManager:
         exc_bytes = 0
         db_backups: list[tuple[datetime, Path, int]] = []
         now = self._now()
+        exclude_set = set(icfg.exclude_dirs)
 
-        for dname in icfg.include_dirs:
-            sub = root / dname
-            if not sub.is_dir() or sub.is_symlink():
-                continue
-            present_inc.append(dname)
-            for dirpath, dirnames, filenames in os.walk(sub):
-                dirnames[:] = sorted(d for d in dirnames if d not in set(icfg.exclude_dirs))
-                for fname in sorted(filenames):
-                    fpath = Path(dirpath) / fname
-                    if fpath.is_symlink() or not fpath.is_file():
-                        continue
-                    st = fpath.stat()
-                    inc_files += 1
-                    inc_bytes += int(st.st_size)
-                    if dname == "backups" and _is_db_backup_file(fpath):
-                        mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
-                        db_backups.append((mtime_dt, fpath, int(st.st_size)))
+        if not scan_disk:
+            for dname in icfg.include_dirs:
+                sub = root / dname
+                if sub.is_dir() and not sub.is_symlink():
+                    present_inc.append(dname)
+            inc_files, inc_bytes = self.store.get_volume_summary_stats(icfg.volume_id)
+            backups_sub = root / "backups"
+            if backups_sub.is_dir() and not backups_sub.is_symlink():
+                _, _, db_backups = _scan_dir_scandir(
+                    backups_sub, exclude_dirs=exclude_set, collect_db_backups=True
+                )
+        else:
+            for dname in icfg.include_dirs:
+                sub = root / dname
+                if not sub.is_dir() or sub.is_symlink():
+                    continue
+                present_inc.append(dname)
+                f_cnt, f_bytes, found_dumps = _scan_dir_scandir(
+                    sub, exclude_dirs=exclude_set, collect_db_backups=(dname == "backups")
+                )
+                inc_files += f_cnt
+                inc_bytes += f_bytes
+                db_backups.extend(found_dumps)
 
-        for dname in icfg.exclude_dirs:
-            sub = root / dname
-            if not sub.is_dir() or sub.is_symlink():
-                continue
-            for dirpath, dirnames, filenames in os.walk(sub):
-                dirnames[:] = sorted(dirnames)
-                for fname in sorted(filenames):
-                    fpath = Path(dirpath) / fname
-                    if fpath.is_symlink() or not fpath.is_file():
-                        continue
-                    exc_files += 1
-                    exc_bytes += int(fpath.stat().st_size)
+            for dname in icfg.exclude_dirs:
+                sub = root / dname
+                if not sub.is_dir() or sub.is_symlink():
+                    continue
+                f_cnt, f_bytes, _ = _scan_dir_scandir(sub, exclude_dirs=set())
+                exc_files += f_cnt
+                exc_bytes += f_bytes
 
         latest_db: ImmichDbBackupInfo | None = None
         if db_backups:
@@ -244,7 +293,7 @@ class ImmichBackupManager:
                 "not configured; enable Immich built-in DB backups or set `immich.database_dsn`."
             )
 
-        if inc_files == 0:
+        if scan_disk and inc_files == 0:
             warnings.append(
                 f"No files found in Immich include_dirs {icfg.include_dirs} under {root}."
             )
@@ -267,15 +316,17 @@ class ImmichBackupManager:
         """Read-only incremental scan of critical Immich dirs (skipping regenerable caches)."""
         icfg = self.config.immich
         priv = self.config.privacy
+        ro_roots = collect_readonly_storage_roots(self.config)
         scanner = Scanner(
             self.store,
             self.policy,
             artifacts_root=self.config.paths.artifacts_root,
             chunk_size=self.config.worker.scanner_chunk_bytes,
+            hash_workers=self.config.worker.scanner_hash_workers,
             allow_sensitive_on_local=priv.allow_sensitive_on_local,
             tika_locality=self.config.tika.locality,
             remote_tier0_policy=priv.remote_tier0_policy,
-            readonly_roots=collect_readonly_storage_roots(self.config),
+            readonly_roots=ro_roots,
         )
         stats = scanner.scan_volume(
             volume_id=icfg.volume_id,
@@ -287,25 +338,30 @@ class ImmichBackupManager:
         )
 
         # Defense-in-depth: force any Immich DB dump to Tier 0 even if custom policy omits it
-        db_candidate_shas = sorted(
-            {
-                str(loc["sha256"])
-                for loc in self.store.list_locations_for_volume(icfg.volume_id, active_only=True)
-                if str(loc["rel_path"]).startswith("backups/")
-                or _is_db_backup_file(Path(str(loc["rel_path"])))
-            }
+        matched_db_locs = self.store.list_active_locations_matching_patterns(
+            icfg.volume_id,
+            prefixes=("backups/",),
+            suffixes=_DB_BACKUP_SUFFIXES,
         )
+        db_candidate_shas = sorted({str(loc["sha256"]) for loc in matched_db_locs})
         if db_candidate_shas:
             objs_by_sha = self.store.get_objects_bulk(db_candidate_shas)
             downgraded: list[tuple[str, int, str]] = []
             for sha, obj in objs_by_sha.items():
                 if int(obj["privacy_tier"]) > int(PrivacyTier.TIER0_BLACKLIST):
-                    self.store.upsert_object(
+                    upsert_res = self.store.upsert_object(
                         sha256=sha,
                         size_bytes=int(obj["size_bytes"]),
                         mime_type=str(obj["mime_type"]),
                         privacy_tier=PrivacyTier.TIER0_BLACKLIST,
+                        purge_existing_tier0=not priv.allow_sensitive_on_local,
                     )
+                    if upsert_res.purged_artifact_paths:
+                        _unlink_purged_artifacts(
+                            self.config.paths.artifacts_root,
+                            upsert_res.purged_artifact_paths,
+                            readonly_roots=ro_roots,
+                        )
                     downgraded.append((sha, 3, "projector"))
             if downgraded:
                 self.store.enqueue_jobs_batch(downgraded)
@@ -369,6 +425,8 @@ class ImmichBackupManager:
             )
         if not out_path.is_file():
             raise RuntimeError(f"pg_dump completed without creating expected file: {out_path}")
+        with contextlib.suppress(OSError):
+            os.chmod(out_path, 0o600)
         return out_path
 
     def _api_get(self, path: str, *, client: httpx.Client | None = None) -> Any:
@@ -617,6 +675,7 @@ class ImmichBackupManager:
             include_top_dirs=icfg.include_dirs,
             exclude_dir_names=icfg.exclude_dirs,
             readonly_roots=collect_readonly_storage_roots(cfg),
+            artifacts_root=cfg.paths.artifacts_root,
         )
 
         # Optional on-demand pg_dump written directly into the new staging batch (strictly Tier 0!)

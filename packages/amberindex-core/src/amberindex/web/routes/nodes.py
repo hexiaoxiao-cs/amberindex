@@ -81,14 +81,16 @@ class OperatorNodeStatusRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def require_mtls_node(request: Request) -> MtlsIdentity:
-    """Authenticate an Archiver node via verified mTLS peer cert + CRL + fingerprint pin."""
+def _authenticate_mtls_request(
+    request: Request, *, allowed_roles: tuple[str, ...]
+) -> MtlsIdentity:
+    """Authenticate an mTLS peer cert + CRL + DB revocation + fingerprint pin."""
     svc = get_services(request)
     try:
         identity = extract_request_mtls_identity(
             request,
             svc.config.mtls,
-            allowed_roles=("archiver", "operator"),
+            allowed_roles=allowed_roles,
         )
     except MtlsAuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -112,7 +114,18 @@ def require_mtls_node(request: Request) -> MtlsIdentity:
     return identity
 
 
+def require_mtls_node(request: Request) -> MtlsIdentity:
+    """Allow authenticated `archiver` or `operator` certs for read-only identity checks."""
+    return _authenticate_mtls_request(request, allowed_roles=("archiver", "operator"))
+
+
+def require_mtls_archiver(request: Request) -> MtlsIdentity:
+    """Strictly require an `archiver`-role client certificate for node mutation RPCs."""
+    return _authenticate_mtls_request(request, allowed_roles=("archiver",))
+
+
 MtlsNodeDep = Annotated[MtlsIdentity, Depends(require_mtls_node)]
+MtlsArchiverDep = Annotated[MtlsIdentity, Depends(require_mtls_archiver)]
 
 
 def _serialize_node(row: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
@@ -248,6 +261,26 @@ def api_set_node_status(
     }
 
 
+@router.post("/api/actions/nodes/{node_id}/unpin", dependencies=[Depends(require_csrf_action)])
+def api_unpin_node_cert(
+    node_id: str,
+    svc: ServicesDep,
+) -> dict[str, Any]:
+    """Clear a node's pinned cert fingerprint to allow planned CA-signed certificate rotation."""
+    try:
+        safe_id = validate_node_id(node_id)
+        updated = svc.store.unpin_archiver_node_cert(safe_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "node": _serialize_node(
+            updated, timeout_seconds=svc.config.mtls.heartbeat_timeout_seconds
+        )
+    }
+
+
 # ---------------------------------------------------------------------------
 # Zero-Trust mTLS Node Control Plane RPC Routes (:8443 ONLY)
 # ---------------------------------------------------------------------------
@@ -272,7 +305,7 @@ def rpc_whoami(identity: MtlsNodeDep, svc: ServicesDep) -> dict[str, Any]:
 @rpc_router.post("/api/node-rpc/heartbeat")
 def rpc_heartbeat(
     req: NodeHeartbeatRequest,
-    identity: MtlsNodeDep,
+    identity: MtlsArchiverDep,
     svc: ServicesDep,
 ) -> dict[str, Any]:
     # Strict cryptographic identity binding: a node can ONLY heartbeat as its own cert CN!
@@ -304,7 +337,7 @@ def rpc_heartbeat(
 @rpc_router.post("/api/node-rpc/tasks/claim")
 def rpc_claim_task(
     req: NodeClaimTaskRequest,
-    identity: MtlsNodeDep,
+    identity: MtlsArchiverDep,
     svc: ServicesDep,
 ) -> dict[str, Any]:
     node = svc.store.get_archiver_node(identity.node_id)
@@ -316,11 +349,12 @@ def rpc_claim_task(
     if node.get("status") != "online":
         return {"task": None, "node_status": str(node.get("status"))}
 
-    caps = (
-        req.capabilities
-        if req.capabilities is not None
-        else list(node.get("capabilities") or [])
-    )
+    registered_caps = list(node.get("capabilities") or [])
+    if req.capabilities is not None:
+        reg_set = set(registered_caps)
+        caps = [c for c in req.capabilities if c in reg_set]
+    else:
+        caps = registered_caps
     task = svc.store.claim_next_node_task(
         node_id=identity.node_id,
         capabilities=caps,
@@ -329,11 +363,30 @@ def rpc_claim_task(
     return {"task": _serialize_task(task) if task is not None else None}
 
 
+@rpc_router.post("/api/node-rpc/tasks/{task_id}/extend")
+def rpc_extend_task_lease(
+    task_id: int,
+    identity: MtlsArchiverDep,
+    svc: ServicesDep,
+) -> dict[str, Any]:
+    extended = svc.store.extend_node_task_lease(
+        task_id,
+        node_id=identity.node_id,
+        lock_timeout_seconds=svc.config.mtls.task_lock_seconds,
+    )
+    if not extended:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task {task_id} is not actively running under node {identity.node_id!r}.",
+        )
+    return {"ok": True, "task_id": task_id}
+
+
 @rpc_router.post("/api/node-rpc/tasks/{task_id}/complete")
 def rpc_complete_task(
     task_id: int,
     req: NodeCompleteTaskRequest,
-    identity: MtlsNodeDep,
+    identity: MtlsArchiverDep,
     svc: ServicesDep,
 ) -> dict[str, Any]:
     try:
@@ -344,6 +397,8 @@ def rpc_complete_task(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "task": _serialize_task(row)}
 
 
@@ -351,7 +406,7 @@ def rpc_complete_task(
 def rpc_fail_task(
     task_id: int,
     req: NodeFailTaskRequest,
-    identity: MtlsNodeDep,
+    identity: MtlsArchiverDep,
     svc: ServicesDep,
 ) -> dict[str, Any]:
     try:
@@ -362,4 +417,6 @@ def rpc_fail_task(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "task": _serialize_task(row)}

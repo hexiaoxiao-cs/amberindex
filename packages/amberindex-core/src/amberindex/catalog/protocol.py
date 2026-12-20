@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -301,7 +301,43 @@ class CatalogStore(Protocol):
         self, entries: Sequence[tuple[str, int, str]]
     ) -> int: ...
 
+    def commit_job_result(
+        self,
+        *,
+        job_id: int,
+        sha256: str,
+        plugin_name: str,
+        plugin_version: int,
+        min_allowed_tier: int,
+        allow_tier0: bool = False,
+        artifacts: Sequence[dict[str, Any]] = (),
+        payload: dict[str, Any] | None = None,
+        model_id: str | None = None,
+        prompt_hash: str | None = None,
+        token_usage: dict[str, Any] | None = None,
+        embedding: Sequence[float] | None = None,
+        embedding_model_id: str | None = None,
+    ) -> tuple[bool, PrivacyTier | None]: ...
+
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]: ...
+
+    def iter_active_object_locations_for_compliance(self) -> Iterator[dict[str, Any]]: ...
+
+    def has_active_staging_locations_for_batch(self, batch_id: str) -> bool: ...
+
+    def get_volume_summary_stats(self, volume_id: str) -> tuple[int, int]: ...
+
+    def find_objects_by_rel_path_and_size(
+        self, pairs: Sequence[tuple[str, int]]
+    ) -> dict[tuple[str, int], str]: ...
+
+    def list_active_locations_matching_patterns(
+        self,
+        volume_id: str,
+        *,
+        prefixes: Sequence[str] = (),
+        suffixes: Sequence[str] = (),
+    ) -> list[dict[str, Any]]: ...
 
     # --- Multi-Node Archiver Registry & Pull-Based Task Queue ---
     def upsert_archiver_node(
@@ -323,6 +359,8 @@ class CatalogStore(Protocol):
     def list_archiver_nodes(self) -> list[dict[str, Any]]: ...
 
     def set_archiver_node_status(self, node_id: str, status: str) -> dict[str, Any]: ...
+
+    def unpin_archiver_node_cert(self, node_id: str) -> dict[str, Any]: ...
 
     def enqueue_node_task(
         self,
@@ -351,6 +389,14 @@ class CatalogStore(Protocol):
         capabilities: Sequence[str],
         lock_timeout_seconds: int = 1800,
     ) -> dict[str, Any] | None: ...
+
+    def extend_node_task_lease(
+        self,
+        task_id: int,
+        *,
+        node_id: str,
+        lock_timeout_seconds: int = 1800,
+    ) -> bool: ...
 
     def complete_node_task(
         self,

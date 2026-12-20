@@ -80,7 +80,11 @@ def build_server_ssl_context(mtls_cfg: MtlsConfig) -> ssl.SSLContext:
     ctx.load_cert_chain(certfile=str(mtls_cfg.server_cert), keyfile=str(mtls_cfg.server_key))
     ctx.load_verify_locations(cafile=str(mtls_cfg.ca_cert))
 
-    if mtls_cfg.crl_file is not None and mtls_cfg.crl_file.is_file():
+    if mtls_cfg.crl_file is not None:
+        if not mtls_cfg.crl_file.is_file():
+            raise FileNotFoundError(
+                f"Configured mTLS CRL file not found (fail-closed): {mtls_cfg.crl_file}"
+            )
         ctx.load_verify_locations(cafile=str(mtls_cfg.crl_file))
         ctx.verify_flags |= ssl.VERIFY_CRL_CHECK_LEAF
 
@@ -246,7 +250,12 @@ def verify_peer_certificate(
                 status_code=401,
             ) from exc
 
-    if crl_path is not None and crl_path.is_file():
+    if crl_path is not None:
+        if not crl_path.is_file():
+            raise MtlsAuthError(
+                f"Configured mTLS CRL unavailable (fail-closed): {crl_path}",
+                status_code=503,
+            )
         revoked = _load_cached_revoked_serials(crl_path, ca_cert_path=ca_cert_path)
         if cert.serial_number in revoked:
             raise MtlsAuthError(
@@ -304,11 +313,8 @@ def extract_request_mtls_identity(
                 f"Untrusted proxy source {peer_ip!r} attempted forwarded mTLS header.",
                 status_code=403,
             )
-        raw_pem_hdr = (
-            request.headers.get("x-ssl-client-cert")
-            or request.headers.get("x-forwarded-tls-client-cert")
-            or ""
-        ).strip()
+        # Read ONLY the single explicitly configured trusted proxy header (no fallback header)
+        raw_pem_hdr = (request.headers.get(mtls_cfg.proxy_cert_header) or "").strip()
         if raw_pem_hdr:
             pem_text = unquote(raw_pem_hdr)
             if "BEGIN CERTIFICATE" not in pem_text:
