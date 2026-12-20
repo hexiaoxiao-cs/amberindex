@@ -332,13 +332,15 @@ def apply_object_privacy_tier(
     *,
     sha256: str,
     candidate_tier: int | PrivacyTier,
+    purge_existing_tier0: bool = False,
 ) -> PrivacyUpdateResult:
     """Apply `min(existing_tier, candidate_tier)` to an object in PostgreSQL.
 
-    If the object's effective tier becomes Tier 0 (Hard Blacklist), immediately purges
-    all rows in `artifacts`, `enrichments`, and `object_embeddings`, and marks pending/running
-    Stage 1 & Stage 2 jobs as `skipped`. Returns purged artifact paths so the caller can
-    delete proxy files on disk and trigger a Tier 0 Meilisearch scrub.
+    When an object transitions down from Tier 1/2 to Tier 0 (or when `purge_existing_tier0=True`
+    under strict local lockdown), immediately purges all rows in `artifacts`, `enrichments`, and
+    `object_embeddings`, and marks pending/running Stage 1 & Stage 2 jobs as `skipped`.
+    Re-scanning an already-Tier-0 object when `purge_existing_tier0=False` preserves local
+    enrichments/artifacts created under `privacy.allow_sensitive_on_local=True`.
     """
     target_tier = PrivacyTier(candidate_tier)
     with conn.cursor() as cur:
@@ -360,9 +362,15 @@ def apply_object_privacy_tier(
             )
 
         purged_paths: list[str] = []
-        downgraded_to_tier0 = effective_tier == PrivacyTier.TIER0_BLACKLIST
+        did_downgrade = (
+            effective_tier == PrivacyTier.TIER0_BLACKLIST
+            and previous_tier != PrivacyTier.TIER0_BLACKLIST
+        )
+        should_purge = did_downgrade or (
+            purge_existing_tier0 and effective_tier == PrivacyTier.TIER0_BLACKLIST
+        )
 
-        if downgraded_to_tier0:
+        if should_purge:
             cur.execute(
                 "DELETE FROM artifacts WHERE sha256 = %s RETURNING rel_path",
                 (sha256,),
@@ -387,6 +395,6 @@ def apply_object_privacy_tier(
         sha256=sha256,
         previous_tier=previous_tier,
         effective_tier=effective_tier,
-        downgraded_to_tier0=downgraded_to_tier0 and previous_tier != PrivacyTier.TIER0_BLACKLIST,
+        downgraded_to_tier0=did_downgrade,
         purged_artifact_paths=tuple(purged_paths),
     )

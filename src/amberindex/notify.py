@@ -73,11 +73,17 @@ class NtfyNotifier:
                 out_title = self._desensitizer.desensitize_text(out_title)
 
         url = f"{self.config.url.rstrip('/')}/{self.config.topic.lstrip('/')}"
-        headers: dict[str, str] = {"Priority": priority}
+        # Strip CR/LF from HTTP header values to prevent header injection / httpx protocol errors
+        safe_priority = priority.replace("\r", " ").replace("\n", " ").strip()
+        headers: dict[str, str] = {"Priority": safe_priority}
         if out_title:
-            headers["Title"] = out_title
+            headers["Title"] = out_title.replace("\r", " ").replace("\n", " ").strip()[:256]
         if tags:
-            headers["Tags"] = ",".join(tags)
+            clean_tags = [
+                t.replace("\r", "").replace("\n", "").strip() for t in tags if t.strip()
+            ]
+            if clean_tags:
+                headers["Tags"] = ",".join(clean_tags)
         if self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
 

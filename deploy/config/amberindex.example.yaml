@@ -113,9 +113,30 @@ privacy:
     timeout_seconds: 15.0
   custom_redact_patterns: []
 
+immich:
+  # Read-only Immich backup & album/people metadata sync (NEVER modifies Immich's live library)
+  enabled: false
+  upload_location: /mnt/immich
+  volume_id: IMMICH
+  # Critical dirs archived to cold storage (excludes regenerable thumbs/ & encoded-video/)
+  include_dirs: ["library", "upload", "profile", "backups"]
+  exclude_dirs: ["thumbs", "encoded-video"]
+  include_db_backups: true
+  max_db_backup_age_hours: 48
+  # Optional direct PostgreSQL DSN for on-demand `pg_dump` before staging
+  database_dsn: null
+  # Optional read-only Immich API for album/people/favorite metadata sync
+  api_url: null
+  api_key: null
+  locality: local
+  default_tape_pair: ARC-001
+
 web:
   # Bind 0.0.0.0 inside a trusted LAN/VLAN LXC, or keep 127.0.0.1 behind a reverse proxy.
   host: 0.0.0.0
   port: 8080
   title: AmberIndex
   locality: local
+  # Optional bearer token (strongly recommended when exposing outside trusted LAN)
+  auth_token: null
+  csrf_protect_actions: true

@@ -78,6 +78,10 @@ amberctl tape import-manifest /mnt/ltfs                 # Self-healing DR: rebui
 amberctl tape check-bareos /etc/bareos/bareos-sd.d --dir-conf /etc/bareos/bareos-dir.d
 amberctl abort                                          # Cancel active 30s auto-flush countdown
 amberctl policy check <path>                            # Dry-run 3-tier Default-Deny privacy policy
+amberctl immich status                                  # Inspect Immich originals, DB dump freshness & 2x LTO coverage
+amberctl immich scan                                    # Read-only scan of Immich (skips regenerable thumbs/encoded-video)
+amberctl immich sync-meta                               # Sync Immich albums, people & favorites into catalog & search
+amberctl immich backup --pair ARC-001                   # Stage critical Immich library + DB dumps into Dual-Copy LTO batch
 amberctl web --host 0.0.0.0 --port 8080                 # Launch lightweight FastAPI Web UI
 amberctl reindex --full                                 # Rebuild Meilisearch completely from PostgreSQL SoT
 amberctl link-av1 <source_sha256> <derived_sha256>      # Record Phase 2 AV1/Immich lineage

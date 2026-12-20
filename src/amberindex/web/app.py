@@ -9,18 +9,20 @@ Strict architectural invariants enforced on every HTTP endpoint:
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
@@ -30,6 +32,7 @@ from amberindex.desensitize import (
     build_desensitizer,
     get_desensitizer_status,
 )
+from amberindex.immich import ImmichBackupManager
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.policy import PrivacyPolicy, PrivacyTier, load_policy
 from amberindex.projector import MeilisearchAdapter, MeilisearchProjector, SearchIndexClient
@@ -51,7 +54,8 @@ class PolicyCheckRequest(BaseModel):
 
 
 class DesensitizePreviewRequest(BaseModel):
-    text: str
+    # Bound input size to prevent spaCy/Presidio memory exhaustion DoS
+    text: str = Field(..., max_length=50_000)
 
 
 class ScanActionRequest(BaseModel):
@@ -87,7 +91,8 @@ def _probe_http(url: str, *, timeout: float = 1.5) -> dict[str, Any]:
             resp = client.get(url)
             return {"ok": resp.status_code < 400, "status_code": resp.status_code}
     except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        # Return exception class only (never leak credentials/internal URLs in error strings)
+        return {"ok": False, "error": type(exc).__name__}
 
 
 def _embed_query_local(cfg: AmberindexConfig, query: str) -> list[float] | None:
@@ -186,6 +191,42 @@ def create_app(
                 raise HTTPException(status_code=503, detail="Services not initialized")
         return holder["svc"]
 
+    def _require_auth(request: Request) -> None:
+        svc = _svc()
+        expected = svc.config.web.auth_token
+        if not expected:
+            return
+        auth_hdr = request.headers.get("authorization", "")
+        token = ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        if not token:
+            token = request.headers.get("x-amberindex-token", "").strip()
+        if not token or not hmac.compare_digest(token, expected):
+            raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing token")
+
+    def _require_csrf_action(request: Request) -> None:
+        _require_auth(request)
+        svc = _svc()
+        if not svc.config.web.csrf_protect_actions:
+            return
+        # 1. Verify Origin matches Host when Origin header is present (blocks cross-site POST)
+        origin = request.headers.get("origin")
+        host = request.headers.get("host")
+        if origin and host:
+            origin_netloc = urlparse(origin).netloc
+            if origin_netloc and origin_netloc.lower() != host.lower():
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cross-origin action request rejected (Origin mismatch).",
+                )
+        # 2. Require custom non-simple header so browser forms/no-cors requests cannot CSRF
+        if request.headers.get("x-amberindex-action") != "1":
+            raise HTTPException(
+                status_code=403,
+                detail="Missing required CSRF protection header `X-AmberIndex-Action: 1`.",
+            )
+
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def index_page() -> HTMLResponse:
         index_file = STATIC_DIR / "index.html"
@@ -193,7 +234,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Web UI assets not found")
         return HTMLResponse(index_file.read_text(encoding="utf-8"))
 
-    @app.get("/api/health")
+    @app.get("/api/health", dependencies=[Depends(_require_auth)])
     def api_health() -> dict[str, Any]:
         svc = _svc()
         if svc.health_probe_fn is not None:
@@ -206,7 +247,7 @@ def create_app(
                 pg_ok = svc._db.health_check()
             except Exception as exc:
                 pg_ok = False
-                pg_err = f"{type(exc).__name__}: {exc}"
+                pg_err = type(exc).__name__
 
         meili = _probe_http(svc.config.meilisearch.url.rstrip("/") + "/health")
         tika = _probe_http(svc.config.tika.url.rstrip("/") + "/tika")
@@ -222,7 +263,7 @@ def create_app(
             "ntfy": ntfy,
         }
 
-    @app.get("/api/status")
+    @app.get("/api/status", dependencies=[Depends(_require_auth)])
     def api_status() -> dict[str, Any]:
         svc = _svc()
         cfg = svc.config
@@ -261,18 +302,10 @@ def create_app(
                 },
             }
 
-        objects = svc.store.list_objects()
-        tier_counts = {"tier0": 0, "tier1": 0, "tier2": 0}
-        total_bytes = 0
-        for obj in objects:
-            total_bytes += int(obj["size_bytes"])
-            t = int(obj["privacy_tier"])
-            if t == 0:
-                tier_counts["tier0"] += 1
-            elif t == 1:
-                tier_counts["tier1"] += 1
-            else:
-                tier_counts["tier2"] += 1
+        cat_stats = svc.store.get_catalog_stats()
+        tier_counts = dict(cat_stats["privacy_tiers"])
+        total_bytes = int(cat_stats["total_unique_bytes"])
+        total_objects = int(cat_stats["total_objects"])
 
         raw_jobs = svc.store.count_jobs_by_stage_and_status()
         jobs_summary: dict[str, dict[str, int]] = {}
@@ -304,13 +337,13 @@ def create_app(
                     "oldest_job_age_days": round(b.oldest_job_age_days, 2),
                 }
             except Exception as exc:
-                bareos_info = {"engine": cfg.tape.track1_engine, "error": str(exc)}
+                bareos_info = {"engine": cfg.tape.track1_engine, "error": type(exc).__name__}
 
         return {
             "app_title": cfg.web.title,
             "staging": staging_info,
             "catalog": {
-                "total_objects": len(objects),
+                "total_objects": total_objects,
                 "total_unique_bytes": total_bytes,
                 "privacy_tiers": tier_counts,
                 "volumes_count": len(svc.store.list_volumes()),
@@ -346,7 +379,7 @@ def create_app(
             return svc.embed_query_fn(q_text)
         return _embed_query_local(svc.config, q_text)
 
-    @app.get("/api/search")
+    @app.get("/api/search", dependencies=[Depends(_require_auth)])
     def api_search(
         q: str = Query(default="", max_length=500),
         tier: str | None = Query(default=None),
@@ -461,7 +494,7 @@ def create_app(
             "hits": enriched_hits,
         }
 
-    @app.get("/api/objects/{sha256}")
+    @app.get("/api/objects/{sha256}", dependencies=[Depends(_require_auth)])
     def api_object_detail(sha256: str) -> dict[str, Any]:
         svc = _svc()
         obj = svc.store.get_object(sha256)
@@ -571,7 +604,7 @@ def create_app(
             ).desensitize_payload(payload_out)
         return payload_out
 
-    @app.get("/api/artifacts/{sha256}/{artifact_type}")
+    @app.get("/api/artifacts/{sha256}/{artifact_type}", dependencies=[Depends(_require_auth)])
     def api_artifact_file(sha256: str, artifact_type: str) -> FileResponse:
         svc = _svc()
         obj = svc.store.get_object(sha256)
@@ -607,13 +640,15 @@ def create_app(
         elif target.suffix.lower() in {".jpg", ".jpeg"}:
             media_type = "image/jpeg"
 
+        is_tier0 = PrivacyTier(int(obj["privacy_tier"])) == PrivacyTier.TIER0_BLACKLIST
+        cache_ctrl = "no-store" if is_tier0 else "private, max-age=3600"
         return FileResponse(
             target,
             media_type=media_type,
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+            headers={"Cache-Control": cache_ctrl},
         )
 
-    @app.get("/api/volumes")
+    @app.get("/api/volumes", dependencies=[Depends(_require_auth)])
     def api_volumes() -> dict[str, Any]:
         svc = _svc()
         items: list[dict[str, Any]] = []
@@ -640,7 +675,7 @@ def create_app(
             )
         return {"volumes": items}
 
-    @app.get("/api/batches")
+    @app.get("/api/batches", dependencies=[Depends(_require_auth)])
     def api_batches() -> dict[str, Any]:
         svc = _svc()
         engine = EvictionEngine(
@@ -670,7 +705,7 @@ def create_app(
             )
         return {"batches": items}
 
-    @app.get("/api/privacy/endpoints")
+    @app.get("/api/privacy/endpoints", dependencies=[Depends(_require_auth)])
     def api_privacy_endpoints() -> dict[str, Any]:
         svc = _svc()
         cfg = svc.config
@@ -763,7 +798,7 @@ def create_app(
             "endpoints": endpoints,
         }
 
-    @app.post("/api/privacy/desensitize")
+    @app.post("/api/privacy/desensitize", dependencies=[Depends(_require_auth)])
     def api_privacy_desensitize(req: DesensitizePreviewRequest) -> dict[str, Any]:
         svc = _svc()
         report = DesensitizationReport()
@@ -781,7 +816,7 @@ def create_app(
             "total_redactions": report.total_redactions,
         }
 
-    @app.post("/api/policy/check")
+    @app.post("/api/policy/check", dependencies=[Depends(_require_auth)])
     def api_policy_check(req: PolicyCheckRequest) -> dict[str, Any]:
         svc = _svc()
         cfg = svc.config
@@ -835,7 +870,65 @@ def create_app(
             },
         }
 
-    @app.post("/api/actions/scan")
+    @app.get("/api/immich/status", dependencies=[Depends(_require_auth)])
+    def api_immich_status() -> dict[str, Any]:
+        svc = _svc()
+        icfg = svc.config.immich
+        mgr = ImmichBackupManager(svc.store, svc.config, svc.policy, svc.notifier)
+        insp = mgr.inspect()
+        db_info = (
+            {
+                "rel_path": insp.latest_db_backup.rel_path,
+                "size_bytes": insp.latest_db_backup.size_bytes,
+                "mtime": _iso(insp.latest_db_backup.mtime),
+                "age_hours": insp.latest_db_backup.age_hours,
+                "is_fresh": insp.latest_db_backup.is_fresh,
+            }
+            if insp.latest_db_backup is not None
+            else None
+        )
+        return {
+            "enabled": icfg.enabled,
+            "volume_id": icfg.volume_id,
+            "upload_location": str(insp.upload_location),
+            "exists": insp.exists,
+            "included_files": insp.included_files,
+            "included_bytes": insp.included_bytes,
+            "excluded_cache_files": insp.excluded_cache_files,
+            "excluded_cache_bytes": insp.excluded_cache_bytes,
+            "present_include_dirs": list(insp.present_include_dirs),
+            "latest_db_backup": db_info,
+            "db_backup_count": insp.db_backup_count,
+            "coverage": {
+                "total_tracked_files": insp.coverage.total_tracked_files,
+                "dual_copy_verified": insp.coverage.dual_copy_verified,
+                "single_copy_verified": insp.coverage.single_copy_verified,
+                "hot_only_unarchived": insp.coverage.hot_only_unarchived,
+                "dual_copy_percent": insp.coverage.dual_copy_percent,
+            },
+            "warnings": list(insp.warnings),
+        }
+
+    @app.post("/api/actions/immich/scan", dependencies=[Depends(_require_csrf_action)])
+    def api_action_immich_scan() -> dict[str, Any]:
+        svc = _svc()
+        if not svc.config.immich.upload_location.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Immich upload_location not found: {svc.config.immich.upload_location}",
+            )
+        mgr = ImmichBackupManager(svc.store, svc.config, svc.policy, svc.notifier)
+        stats = mgr.scan()
+        return {
+            "volume_id": stats.volume_id,
+            "scanned_files": stats.scanned_files,
+            "new_objects": stats.new_objects,
+            "cache_hits": stats.cache_hits,
+            "tier0_files": stats.tier0_files,
+            "enqueued_stage1_jobs": stats.enqueued_stage1_jobs,
+        }
+
+    @app.post("/api/actions/scan", dependencies=[Depends(_require_csrf_action)])
     def api_action_scan(req: ScanActionRequest) -> dict[str, Any]:
         svc = _svc()
         vol_id = req.volume.upper()
@@ -882,7 +975,7 @@ def create_app(
             "enqueued_stage1_jobs": stats.enqueued_stage1_jobs,
         }
 
-    @app.post("/api/actions/reindex")
+    @app.post("/api/actions/reindex", dependencies=[Depends(_require_csrf_action)])
     def api_action_reindex() -> dict[str, Any]:
         svc = _svc()
         cfg = svc.config
@@ -901,7 +994,7 @@ def create_app(
         count = projector.reindex_all(full=True)
         return {"index_name": cfg.meilisearch.index_name, "reindexed": count}
 
-    @app.post("/api/actions/abort")
+    @app.post("/api/actions/abort", dependencies=[Depends(_require_csrf_action)])
     def api_action_abort() -> dict[str, Any]:
         svc = _svc()
         flag = svc.config.paths.abort_flag_file
@@ -909,7 +1002,7 @@ def create_app(
         flag.write_text("abort\n", encoding="utf-8")
         return {"ok": True, "abort_flag_file": str(flag)}
 
-    @app.post("/api/actions/evict")
+    @app.post("/api/actions/evict", dependencies=[Depends(_require_csrf_action)])
     def api_action_evict() -> dict[str, Any]:
         svc = _svc()
         res = EvictionEngine(

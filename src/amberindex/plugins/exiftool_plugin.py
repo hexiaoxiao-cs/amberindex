@@ -79,10 +79,12 @@ class ExifToolPlugin:
             self._et_helper = None
 
     def _read_metadata(self, path: Path) -> dict[str, Any]:
+        resolved = path.resolve()
         if self._metadata_runner is not None:
-            return dict(self._metadata_runner(path))
+            return dict(self._metadata_runner(resolved))
         helper = self._get_helper()
-        results = helper.get_metadata([str(path)])
+        # Pass resolved absolute path so filenames starting with '-' cannot act as CLI flags
+        results = helper.get_metadata([str(resolved)])
         return dict(results[0]) if results else {}
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:

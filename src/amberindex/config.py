@@ -66,7 +66,13 @@ def _is_private_or_local_host(hostname: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_private or ip.is_loopback or ip.is_link_local
+    # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:8.8.8.8 -> 8.8.8.8)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    # Reject 0.0.0.0 / :: (unspecified) and link-local 169.254.0.0/16 (cloud metadata SSRF)
+    if ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        return False
+    return ip.is_loopback or ip.is_private
 
 
 class PathsConfig(BaseModel):
@@ -287,11 +293,46 @@ class PrivacyRuntimeConfig(BaseModel):
     custom_redact_patterns: list[str] = Field(default_factory=list)
 
 
+class ImmichConfig(BaseModel):
+    """Read-only Immich library & database backup integration settings."""
+
+    enabled: bool = False
+    upload_location: Path = Path("/mnt/immich")
+    volume_id: str = "IMMICH"
+    # Critical directories that cannot be regenerated and MUST be backed up to cold storage.
+    include_dirs: list[str] = Field(
+        default_factory=lambda: ["library", "upload", "profile", "backups"]
+    )
+    # Regenerable caches excluded from archival staging by default.
+    exclude_dirs: list[str] = Field(default_factory=lambda: ["thumbs", "encoded-video"])
+    include_db_backups: bool = True
+    max_db_backup_age_hours: int = Field(default=48, ge=1)
+    # Optional direct PostgreSQL DSN to take an on-demand `pg_dump` snapshot before staging.
+    database_dsn: str | None = None
+    # Optional read-only Immich HTTP API for syncing album names, people, favorites & descriptions.
+    api_url: str | None = None
+    api_key: str | None = None
+    locality: EndpointLocality = "local"
+    default_tape_pair: str = "ARC-001"
+    timeout_seconds: float = Field(default=30.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_api_locality(self) -> ImmichConfig:
+        if self.api_url:
+            _validate_endpoint_locality("immich.api_url", self.api_url, self.locality)
+        return self
+
+
 class WebConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8080, ge=1, le=65535)
     title: str = "AmberIndex"
     locality: EndpointLocality = "local"
+    # Optional shared secret token (`Authorization: Bearer <token>` or `X-AmberIndex-Token`).
+    # Strongly recommended whenever `web.locality == 'remote'` or exposed via reverse proxy.
+    auth_token: str | None = None
+    # Require same-origin + `X-AmberIndex-Action: 1` header on mutating `/api/actions/*` POSTs.
+    csrf_protect_actions: bool = True
 
 
 class AmberindexConfig(BaseModel):
@@ -305,6 +346,7 @@ class AmberindexConfig(BaseModel):
     watermark: WatermarkConfig = Field(default_factory=WatermarkConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
     privacy: PrivacyRuntimeConfig = Field(default_factory=PrivacyRuntimeConfig)
+    immich: ImmichConfig = Field(default_factory=ImmichConfig)
     web: WebConfig = Field(default_factory=WebConfig)
 
     @field_validator("paths", mode="before")

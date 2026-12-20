@@ -15,6 +15,7 @@ from psycopg.rows import dict_row
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
+from amberindex.packer import validate_safe_batch_id
 from amberindex.tape.driver import DiskUsage, get_filesystem_usage
 
 WatermarkLevel = Literal["green", "warn", "high", "circuit_breaker"]
@@ -237,6 +238,13 @@ class EvictionEngine:
         if batch["copy_a_volume"] == batch["copy_b_volume"]:
             return False, "copy_a_and_b_same_volume"
 
+        # Refuse evicting an empty/orphaned batch that has no tracked staging locations
+        staging_locs = self.store.list_locations_for_batch(
+            batch_id, volume_id="STAGING", active_only=True
+        )
+        if not staging_locs:
+            return False, "no_active_staging_locations"
+
         # Non-negotiable per-file SQL check: 0 files may have < 2 verified active cold copies!
         under_replicated = self.store.count_under_replicated_files_in_batch(batch_id)
         if under_replicated > 0:
@@ -249,15 +257,28 @@ class EvictionEngine:
         evicted: list[str] = []
         blocked: dict[str, str] = {}
         freed_bytes = 0
+        batches_root = (self.config.paths.staging_root / "batches").resolve()
 
         for batch in self.store.list_staging_batches(unevicted_only=True):
             batch_id = str(batch["batch_id"])
+            try:
+                validate_safe_batch_id(batch_id)
+            except ValueError:
+                blocked[batch_id] = "invalid_batch_id"
+                continue
             can_evict, reason = self.evaluate_batch_eviction(batch_id)
             if not can_evict:
                 blocked[batch_id] = reason
                 continue
 
-            batch_dir = self.config.paths.staging_root / "batches" / batch_id
+            raw_batch_dir = self.config.paths.staging_root / "batches" / batch_id
+            if raw_batch_dir.is_symlink():
+                blocked[batch_id] = "refused_symlink_batch_dir"
+                continue
+            batch_dir = raw_batch_dir.resolve()
+            if not batch_dir.is_relative_to(batches_root) or batch_dir == batches_root:
+                blocked[batch_id] = "unsafe_batch_dir_outside_staging"
+                continue
             if batch_dir.exists():
                 shutil.rmtree(batch_dir)
 

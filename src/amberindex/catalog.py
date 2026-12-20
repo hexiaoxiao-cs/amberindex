@@ -77,11 +77,14 @@ class CatalogStore(Protocol):
         size_bytes: int,
         mime_type: str,
         privacy_tier: int | PrivacyTier,
+        purge_existing_tier0: bool = False,
     ) -> UpsertObjectResult: ...
 
     def get_object(self, sha256: str) -> dict[str, Any] | None: ...
 
     def list_objects(self) -> list[dict[str, Any]]: ...
+
+    def get_catalog_stats(self) -> dict[str, Any]: ...
 
     # --- Stat Cache ---
     def get_stat_cache(self, volume_id: str, rel_path: str) -> dict[str, Any] | None: ...
@@ -338,6 +341,7 @@ class PostgresCatalogStore:
         size_bytes: int,
         mime_type: str,
         privacy_tier: int | PrivacyTier,
+        purge_existing_tier0: bool = False,
     ) -> UpsertObjectResult:
         tier = PrivacyTier(privacy_tier)
         with self.db.transaction() as conn:
@@ -363,7 +367,10 @@ class PostgresCatalogStore:
                 )
 
             priv: PrivacyUpdateResult = apply_object_privacy_tier(
-                conn, sha256=sha256, candidate_tier=tier
+                conn,
+                sha256=sha256,
+                candidate_tier=tier,
+                purge_existing_tier0=purge_existing_tier0,
             )
             return UpsertObjectResult(
                 sha256=sha256,
@@ -383,6 +390,39 @@ class PostgresCatalogStore:
         with self.db.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT * FROM objects ORDER BY first_seen_at ASC, sha256 ASC")
             return list(cur.fetchall())
+
+    def get_catalog_stats(self) -> dict[str, Any]:
+        """Aggregate object counts and deduplicated bytes in SQL without loading all rows."""
+        tier_counts = {"tier0": 0, "tier1": 0, "tier2": 0}
+        total_objects = 0
+        total_bytes = 0
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    privacy_tier,
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(size_bytes), 0) AS total_bytes
+                FROM objects
+                GROUP BY privacy_tier
+                """
+            )
+            for row in cur.fetchall():
+                cnt = int(row["cnt"] or 0)
+                total_objects += cnt
+                total_bytes += int(row["total_bytes"] or 0)
+                t = int(row["privacy_tier"])
+                if t == 0:
+                    tier_counts["tier0"] = cnt
+                elif t == 1:
+                    tier_counts["tier1"] = cnt
+                else:
+                    tier_counts["tier2"] += cnt
+        return {
+            "total_objects": total_objects,
+            "total_unique_bytes": total_bytes,
+            "privacy_tiers": tier_counts,
+        }
 
     def get_stat_cache(self, volume_id: str, rel_path: str) -> dict[str, Any] | None:
         with self.db.connection() as conn, conn.cursor() as cur:
@@ -1073,6 +1113,7 @@ class InMemoryCatalogStore:
         size_bytes: int,
         mime_type: str,
         privacy_tier: int | PrivacyTier,
+        purge_existing_tier0: bool = False,
     ) -> UpsertObjectResult:
         tier = PrivacyTier(privacy_tier)
         existing = self.objects.get(sha256)
@@ -1096,8 +1137,16 @@ class InMemoryCatalogStore:
         effective_tier = PrivacyTier(min(int(previous_tier), int(tier)))
         existing["privacy_tier"] = int(effective_tier)
 
+        did_downgrade = (
+            effective_tier == PrivacyTier.TIER0_BLACKLIST
+            and previous_tier != PrivacyTier.TIER0_BLACKLIST
+        )
+        should_purge = did_downgrade or (
+            purge_existing_tier0 and effective_tier == PrivacyTier.TIER0_BLACKLIST
+        )
+
         purged_paths: list[str] = []
-        if effective_tier == PrivacyTier.TIER0_BLACKLIST:
+        if should_purge:
             for key in [k for k in self.artifacts if k[0] == sha256]:
                 purged_paths.append(str(self.artifacts.pop(key)["rel_path"]))
             for key in [k for k in self.enrichments if k[0] == sha256]:
@@ -1119,10 +1168,7 @@ class InMemoryCatalogStore:
             is_new=False,
             previous_tier=previous_tier,
             effective_tier=effective_tier,
-            downgraded_to_tier0=(
-                effective_tier == PrivacyTier.TIER0_BLACKLIST
-                and previous_tier != PrivacyTier.TIER0_BLACKLIST
-            ),
+            downgraded_to_tier0=did_downgrade,
             purged_artifact_paths=tuple(purged_paths),
         )
 
@@ -1135,6 +1181,24 @@ class InMemoryCatalogStore:
             (dict(o) for o in self.objects.values()),
             key=lambda o: (o["first_seen_at"], o["sha256"]),
         )
+
+    def get_catalog_stats(self) -> dict[str, Any]:
+        tier_counts = {"tier0": 0, "tier1": 0, "tier2": 0}
+        total_bytes = 0
+        for obj in self.objects.values():
+            total_bytes += int(obj["size_bytes"])
+            t = int(obj["privacy_tier"])
+            if t == 0:
+                tier_counts["tier0"] += 1
+            elif t == 1:
+                tier_counts["tier1"] += 1
+            else:
+                tier_counts["tier2"] += 1
+        return {
+            "total_objects": len(self.objects),
+            "total_unique_bytes": total_bytes,
+            "privacy_tiers": tier_counts,
+        }
 
     def get_stat_cache(self, volume_id: str, rel_path: str) -> dict[str, Any] | None:
         row = self.stat_cache.get((volume_id, rel_path))

@@ -23,6 +23,8 @@ from pathlib import Path
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
+from amberindex.packer import validate_safe_batch_id
+from amberindex.policy import normalize_rel_path
 from amberindex.scanner import compute_sha256
 from amberindex.tape.driver import TapeDriver
 from amberindex.tape.manifest import export_tape_manifest
@@ -40,6 +42,17 @@ class TapeAgentResult:
     evicted_batches: tuple[str, ...] = field(default_factory=tuple)
     aborted: bool = False
     error: str | None = None
+
+
+def _drop_page_cache(path: Path) -> None:
+    """Flush file buffers and advise OS kernel to evict page cache before tape readback."""
+    try:
+        with path.open("rb") as fh:
+            os.fsync(fh.fileno())
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
 
 
 def parse_ltfs_copy_slot(volume_id: str) -> tuple[str, str]:
@@ -150,47 +163,79 @@ class TapeAgent:
         mountpoint: Path,
     ) -> int:
         """Sequentially copy staged batch files to LTFS, readback-verify SHA-256, & update DB."""
-        staging_batch_dir = self.config.paths.staging_root / "batches" / batch_id
-        if not staging_batch_dir.is_dir():
+        validate_safe_batch_id(batch_id)
+        staging_batches_root = (self.config.paths.staging_root / "batches").resolve()
+        staging_batch_dir = (staging_batches_root / batch_id).resolve()
+        if (
+            not staging_batch_dir.is_relative_to(staging_batches_root)
+            or staging_batch_dir == staging_batches_root
+            or not staging_batch_dir.is_dir()
+        ):
             raise FileNotFoundError(f"Staging batch directory missing: {staging_batch_dir}")
+
+        staging_locs = self.store.list_locations_for_batch(
+            batch_id, volume_id="STAGING", active_only=True
+        )
+        if not staging_locs:
+            raise RuntimeError(
+                f"Refusing to flush batch {batch_id!r}: no active STAGING locations in catalog."
+            )
 
         tape_batch_dir = mountpoint / "batches" / batch_id
         tape_batch_dir.mkdir(parents=True, exist_ok=True)
 
         # Collect physical files in staging batch (both `.tar` bundles and loose files)
-        files_to_copy: list[tuple[Path, Path]] = []
+        files_to_copy: list[tuple[Path, Path, str]] = []
         for dirpath, dirnames, filenames in os.walk(staging_batch_dir):
             dirnames[:] = sorted(dirnames)
             for fname in sorted(filenames):
                 src = Path(dirpath) / fname
-                if src.is_file():
+                if not src.is_symlink() and src.is_file():
                     rel_under_batch = src.relative_to(staging_batch_dir)
-                    files_to_copy.append((src, tape_batch_dir / rel_under_batch))
+                    tape_rel = normalize_rel_path(Path("batches") / batch_id / rel_under_batch)
+                    files_to_copy.append((src, tape_batch_dir / rel_under_batch, tape_rel))
 
         # 1. Sequential stream write to LTFS tape
         written_bytes = 0
-        expected_hashes: list[tuple[Path, str]] = []
-        for src, dst in files_to_copy:
+        expected_hashes: list[tuple[Path, str, str]] = []
+        for src, dst, tape_rel in files_to_copy:
             dst.parent.mkdir(parents=True, exist_ok=True)
             expected_sha = compute_sha256(src)
             shutil.copyfile(src, dst)
+            _drop_page_cache(dst)
             written_bytes += dst.stat().st_size
-            expected_hashes.append((dst, expected_sha))
+            expected_hashes.append((dst, expected_sha, tape_rel))
 
         # 2. Post-write readback SHA-256 verification directly from mounted tape
-        for dst, expected_sha in expected_hashes:
+        verified_sha_by_rel: dict[str, str] = {}
+        for dst, expected_sha, tape_rel in expected_hashes:
             actual_sha = compute_sha256(dst)
             if actual_sha != expected_sha:
                 raise RuntimeError(
                     f"Tape readback SHA-256 mismatch for {dst}: "
                     f"expected={expected_sha}, got={actual_sha}"
                 )
+            verified_sha_by_rel[tape_rel] = actual_sha
 
-        # 3. Record verified cold locations in PostgreSQL SoT (preserving tar data_offset!)
+        # 3. Verify EVERY catalog location in `staging_locs` matches a verified tape file
+        #    BEFORE recording `verified_at` (prevents false verification on partial/missing files!)
+        for loc in staging_locs:
+            phys_rel = normalize_rel_path(
+                str(loc["container_path"]) if loc["container_path"] else str(loc["rel_path"])
+            )
+            if phys_rel not in verified_sha_by_rel:
+                raise RuntimeError(
+                    f"Staging catalog integrity mismatch in {batch_id!r}: physical file "
+                    f"{phys_rel!r} was not written/verified on tape {volume_id!r}."
+                )
+            if not loc["container_path"] and verified_sha_by_rel[phys_rel] != str(loc["sha256"]):
+                raise RuntimeError(
+                    f"Loose file SHA-256 mismatch for {phys_rel!r} in {batch_id!r}: "
+                    f"catalog={loc['sha256']}, tape={verified_sha_by_rel[phys_rel]}"
+                )
+
+        # 4. Record verified cold locations in PostgreSQL SoT (preserving tar data_offset!)
         verified_ts = datetime.now(UTC)
-        staging_locs = self.store.list_locations_for_batch(
-            batch_id, volume_id="STAGING", active_only=True
-        )
         for loc in staging_locs:
             self.store.upsert_location(
                 sha256=str(loc["sha256"]),
@@ -480,13 +525,28 @@ class TapeAgent:
         volume_id: str,
         pair_id: str,
         capacity_bytes: int = 18_000_000_000_000,
+        force_overwrite: bool = False,
     ) -> dict[str, object]:
-        """Explicit manual tape formatting (`amberctl tape init`) — ONLY place `mkltfs` runs."""
+        """Explicit manual tape formatting (`amberctl tape init`) — ONLY place `mkltfs` runs.
+
+        Refuses to overwrite non-blank cartridges (existing LTFS or Bareos/Bacula tapes) or
+        already-populated DB volume records unless `force_overwrite=True` is explicitly set.
+        """
         parsed_pair, _ = parse_ltfs_copy_slot(volume_id)
         if parsed_pair != pair_id:
             raise ValueError(
                 f"Volume {volume_id!r} belongs to pair {parsed_pair!r}, not {pair_id!r}"
             )
+
+        existing_vol = self.store.get_volume(volume_id)
+        if existing_vol is not None and not force_overwrite:
+            active_on_vol = self.store.list_locations_for_volume(volume_id, active_only=True)
+            if existing_vol["status"] == "sealed" or active_on_vol:
+                raise RuntimeError(
+                    f"Refusing to re-initialize volume {volume_id!r}: already registered "
+                    f"(status={existing_vol['status']!r}, active_files={len(active_on_vol)}). "
+                    "Pass force_overwrite=True only if intentionally wiping."
+                )
 
         with self._acquire_drive_lock() as acquired:
             if not acquired:
@@ -496,6 +556,16 @@ class TapeAgent:
             if not self._wait_drive_ready():
                 raise RuntimeError(f"Tape drive {tape_cfg.sg_device} is not ready.")
 
+            # ALWAYS unmount Track 1 and probe the physical cartridge BEFORE `mkltfs`!
+            self.driver.track1_unmount(tape_cfg.effective_track1_storage)
+            probe = self.driver.probe_tape(tape_cfg.sg_device, tape_cfg.nst_device)
+            if probe.format != "blank" and not force_overwrite:
+                raise RuntimeError(
+                    f"Refusing to format non-blank tape (detected format={probe.format!r}, "
+                    f"label={probe.label!r}). Remove this cartridge or pass --force-overwrite "
+                    "ONLY if you intentionally want to destroy all data on it."
+                )
+
             enc = self.driver.enable_encryption(
                 tape_cfg.nst_device,
                 tape_cfg.stenc_key_file,
@@ -504,7 +574,6 @@ class TapeAgent:
             if not (enc.enabled and enc.ckod and enc.kad):
                 raise RuntimeError(f"stenc hardware encryption check failed: {enc}")
 
-            self.driver.track1_unmount(tape_cfg.effective_track1_storage)
             self.driver.format_ltfs(tape_cfg.sg_device, volume_id)
 
             vol = self.store.register_volume(

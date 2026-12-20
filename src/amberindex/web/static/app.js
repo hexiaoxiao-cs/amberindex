@@ -50,8 +50,12 @@
   }
 
   async function apiFetch(url, options = {}) {
+    const method = String(options.method || "GET").toUpperCase();
+    const extraHeaders = method !== "GET" && method !== "HEAD"
+      ? { "X-AmberIndex-Action": "1" }
+      : {};
     const resp = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: { "Content-Type": "application/json", ...extraHeaders, ...(options.headers || {}) },
       ...options,
     });
     if (!resp.ok) {
@@ -186,18 +190,18 @@
           const isTier0 = hit.privacy_tier === 0;
 
           let thumbHtml = "";
-          if (isTier0) {
+          if (hit.thumbnail_url) {
+            thumbHtml = `
+              <div class="result-thumb">
+                <img src="${escapeHtml(hit.thumbnail_url)}" alt="${escapeHtml(title)}" loading="lazy" />
+              </div>`;
+          } else if (isTier0) {
             thumbHtml = `
               <div class="result-thumb thumb-tier0">
                 <div class="thumb-placeholder">
                   <strong>Tier 0 Protected</strong>
                   <div class="small">Zero preview · Zero content indexed</div>
                 </div>
-              </div>`;
-          } else if (hit.thumbnail_url) {
-            thumbHtml = `
-              <div class="result-thumb">
-                <img src="${escapeHtml(hit.thumbnail_url)}" alt="${escapeHtml(title)}" loading="lazy" />
               </div>`;
           } else {
             thumbHtml = `
@@ -221,7 +225,7 @@
             ? '<span class="pill pill-amber">AV1 Online</span>'
             : "";
 
-          const summaryHtml = !isTier0 && hit.summary
+          const summaryHtml = hit.summary
             ? `<div class="result-summary">${escapeHtml(hit.summary)}</div>`
             : "";
 
@@ -289,14 +293,15 @@
           <button class="btn btn-ghost btn-sm" id="copy-sha-btn">Copy SHA-256</button>
         </div>`);
 
-      // Tier 0 strict notice OR media preview
-      if (obj.privacy_tier === 0) {
+      // Tier 0 notice OR media preview (local Web UI may render local Tier 0 proxies)
+      const hideTier0 = obj.privacy_tier === 0 && !obj.local_sensitive_visible;
+      if (hideTier0) {
         sections.push(`
           <div class="policy-verdict">
             <span class="pill pill-danger">Invariant 5 · Default-Deny Hard Blacklist</span>
             <p class="small muted" style="margin:8px 0 0;">
-              This file is classified as Tier 0. Proxies, ExifTool, Apache Tika text, local AI understanding,
-              embeddings, and Meilisearch content fields are permanently blocked and omitted.
+              This file is classified as Tier 0. Remote proxies, text, AI understanding,
+              embeddings, and content fields are blocked and omitted.
             </p>
           </div>`);
       } else {
@@ -374,8 +379,8 @@
           </div>`);
       }
 
-      // Enrichments (AI Understanding, ExifTool, Tika)
-      if (obj.privacy_tier > 0 && data.enrichments.length) {
+      // Enrichments (AI Understanding, ExifTool, Tika, Immich)
+      if (!hideTier0 && data.enrichments.length) {
         const enrHtml = data.enrichments
           .map((e) => {
             const header = `${e.plugin_name} v${e.plugin_version}${e.model_id ? ` · ${e.model_id}` : ""}`;
@@ -492,8 +497,41 @@
             <tbody>${jobRows}</tbody>
           </table>
         </div>`;
+
+      await loadImmichStatus();
     } catch (err) {
       showToast(`Dashboard error: ${err.message}`);
+    }
+  }
+
+  async function loadImmichStatus() {
+    const el = document.getElementById("immich-panel");
+    if (!el) return;
+    try {
+      const im = await apiFetch("/api/immich/status");
+      if (!im.exists) {
+        el.innerHTML = `<div class="muted small">Immich mount not present at <code class="mono">${escapeHtml(im.upload_location)}</code>. Mount your Immich UPLOAD_LOCATION read-only and enable <code>immich.enabled: true</code> in <code>amberindex.yaml</code>.</div>`;
+        return;
+      }
+      const db = im.latest_db_backup;
+      const dbPill = db
+        ? `<span class="pill ${db.is_fresh ? "pill-ok" : "pill-danger"}">DB Dump: ${db.is_fresh ? "FRESH" : "STALE"} (${db.age_hours}h)</span>`
+        : '<span class="pill pill-amber">DB Dump: Missing</span>';
+      const cov = im.coverage;
+      const warns = (im.warnings || [])
+        .map((w) => `<div class="small" style="color:var(--amber);margin-top:6px;">⚠ ${escapeHtml(w)}</div>`)
+        .join("");
+      el.innerHTML = `
+        <div class="badge-row" style="margin-bottom:10px;">
+          <span class="pill pill-sky">${im.included_files.toLocaleString()} Originals/Dumps (${escapeHtml(formatBytes(im.included_bytes))})</span>
+          <span class="pill pill-muted">Skipped Caches: ${escapeHtml(formatBytes(im.excluded_cache_bytes))}</span>
+          ${dbPill}
+          <span class="pill ${cov.dual_copy_percent >= 100 && cov.total_tracked_files > 0 ? "pill-ok" : "pill-amber"}">2x LTO Coverage: ${cov.dual_copy_verified}/${cov.total_tracked_files} (${cov.dual_copy_percent}%)</span>
+        </div>
+        <div class="muted small">Read-only source: <code class="mono">${escapeHtml(im.upload_location)}</code> · Dirs: ${escapeHtml((im.present_include_dirs || []).join(", ") || "-")}</div>
+        ${warns}`;
+    } catch (err) {
+      el.innerHTML = `<div class="muted small">Immich status unavailable: ${escapeHtml(err.message)}</div>`;
     }
   }
 
@@ -763,6 +801,23 @@
         showToast(`Abort failed: ${err.message}`);
       }
     });
+
+    const immichBtn = document.getElementById("act-immich-scan");
+    if (immichBtn) {
+      immichBtn.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/actions/immich/scan", { method: "POST" });
+          showToast(`Immich scan complete: ${res.scanned_files} files (${res.new_objects} new)`);
+          await Promise.all([loadDashboard(), populateVolumeFilter()]);
+        } catch (err) {
+          showToast(`Immich scan failed: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
   }
 
   // --- Init ---

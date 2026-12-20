@@ -20,7 +20,17 @@ TapeFormat = Literal["ltfs", "bareos", "bacula", "blank", "unknown"]
 _ARC_LABEL_RE = re.compile(r"\b(ARC-\d{3,}[AB])\b")
 _DEFAULT_TRACK1_LABEL_REGEX = r"\b((?:BAR|BAC|BAREOS)-\d{3,})\b"
 _JOBID_RE = re.compile(r"JobId\s*=\s*(\d+)", re.IGNORECASE)
-_KAD_RE = re.compile(r"Key Instance Counter|KAD|Key Associated Data[:\s]+(.+)", re.IGNORECASE)
+_KAD_RE = re.compile(
+    r"(?:Key Associated Data|KAD)\s*[:=]\s*([^\r\n]+)",
+    re.IGNORECASE,
+)
+_SAFE_BCONSOLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+
+
+def _validate_bconsole_token(value: str, *, field_name: str) -> str:
+    if not value or "\r" in value or "\n" in value or not _SAFE_BCONSOLE_TOKEN_RE.match(value):
+        raise TapeDriverError(f"Unsafe bconsole parameter {field_name}: {value!r}")
+    return value
 
 
 class TapeDriverError(RuntimeError):
@@ -162,6 +172,12 @@ class RealLtoDriver:
     ) -> EncryptionStatus:
         if not key_file.is_file():
             raise TapeDriverError(f"stenc key file not found: {key_file}")
+        mode = key_file.stat().st_mode & 0o777
+        if mode & 0o007:
+            raise TapeDriverError(
+                f"stenc key file {key_file} is world-readable (mode {oct(mode)}); "
+                "run `chmod 0400` before enabling LTO hardware encryption."
+            )
         self._run(
             [
                 "stenc",
@@ -185,13 +201,14 @@ class RealLtoDriver:
         enabled = "encryption: on" in out.lower() or "writing: on" in out.lower()
         ckod = "ckod" in out.lower() or "clear key on demount" in out.lower()
         kad_match = _KAD_RE.search(out)
-        kad = kad_match.group(1).strip() if kad_match and kad_match.lastindex else "verified-kad"
+        kad = kad_match.group(1).strip() if kad_match else ""
         return EncryptionStatus(enabled=enabled, algorithm=1, kad=kad, ckod=ckod)
 
     def track1_unmount(self, storage_name: str) -> None:
+        safe_storage = _validate_bconsole_token(storage_name, field_name="storage_name")
         self._run(
             ["bconsole"],
-            input_text=f"unmount storage={storage_name}\nquit\n",
+            input_text=f"unmount storage={safe_storage}\nquit\n",
             check=False,
             timeout=60,
         )
@@ -200,27 +217,36 @@ class RealLtoDriver:
         self, storage_name: str, copy_job: str = "CopyUncopiedToTape"
     ) -> str:
         """Mount storage in Bareos/Bacula, trigger Copy Job, and wait synchronously for finish."""
+        safe_storage = _validate_bconsole_token(storage_name, field_name="storage_name")
+        safe_job = _validate_bconsole_token(copy_job, field_name="copy_job")
         run_proc = self._run(
             ["bconsole"],
-            input_text=f"mount storage={storage_name}\nrun job={copy_job} yes\nquit\n",
+            input_text=f"mount storage={safe_storage}\nrun job={safe_job} yes\nquit\n",
             timeout=120,
         )
         combined = run_proc.stdout
         match = _JOBID_RE.search(run_proc.stdout)
-        if match:
-            job_id = match.group(1)
-            wait_proc = self._run(
-                ["bconsole"],
-                input_text=f"wait jobid={job_id}\nlist jobid={job_id}\nquit\n",
-                timeout=self._copy_job_timeout,
+        if not match:
+            lowered = combined.lower()
+            if "no jobs" in lowered or "0 jobs" in lowered or "nothing to" in lowered:
+                return combined
+            raise TapeDriverError(
+                f"Could not parse JobId from {self._track1_engine} bconsole output for "
+                f"{safe_job!r}; refusing to unmount/eject prematurely."
             )
-            combined += "\n" + wait_proc.stdout
-            status = _parse_bconsole_job_status(wait_proc.stdout)
-            if status in {"E", "f", "A"}:
-                raise TapeDriverError(
-                    f"{self._track1_engine} copy job {copy_job} (JobId={job_id}) "
-                    f"ended with failure status={status!r}"
-                )
+        job_id = match.group(1)
+        wait_proc = self._run(
+            ["bconsole"],
+            input_text=f"wait jobid={job_id}\nlist jobid={job_id}\nquit\n",
+            timeout=self._copy_job_timeout,
+        )
+        combined += "\n" + wait_proc.stdout
+        status = _parse_bconsole_job_status(wait_proc.stdout)
+        if status in {"E", "f", "A"}:
+            raise TapeDriverError(
+                f"{self._track1_engine} copy job {safe_job} (JobId={job_id}) "
+                f"ended with failure status={status!r}"
+            )
         return combined
 
     # Backward-compatible aliases

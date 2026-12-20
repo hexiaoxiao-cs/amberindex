@@ -330,25 +330,29 @@ def test_web_policy_checker_and_operations_endpoints(tmp_path: Path) -> None:
     assert p2["tier"] == 2
     assert p2["capabilities"]["stage2_ai"] is True
 
+    # Missing CSRF action header MUST be rejected with 403 Forbidden
+    assert client.post("/api/actions/scan", json={"volume": "NAS-HOT"}).status_code == 403
+    action_headers = {"X-AmberIndex-Action": "1"}
+
     # Scan action picks up new file on NAS-HOT
     new_note = cfg.paths.nas_hot_root / "notes" / "new.md"
     new_note.parent.mkdir(parents=True, exist_ok=True)
     new_note.write_text("Fresh scan note", encoding="utf-8")
-    r_scan = client.post("/api/actions/scan", json={"volume": "NAS-HOT"})
+    r_scan = client.post("/api/actions/scan", json={"volume": "NAS-HOT"}, headers=action_headers)
     assert r_scan.status_code == 200
     assert r_scan.json()["new_objects"] == 1
 
     # Reindex action rebuilds all 3 objects
-    r_re = client.post("/api/actions/reindex")
+    r_re = client.post("/api/actions/reindex", headers=action_headers)
     assert r_re.status_code == 200
     assert r_re.json()["reindexed"] == 3
 
     # Abort action touches abort flag
-    r_ab = client.post("/api/actions/abort")
+    r_ab = client.post("/api/actions/abort", headers=action_headers)
     assert r_ab.status_code == 200
     assert cfg.paths.abort_flag_file.exists()
 
     # Evict action returns cleanly
-    r_ev = client.post("/api/actions/evict")
+    r_ev = client.post("/api/actions/evict", headers=action_headers)
     assert r_ev.status_code == 200
     assert r_ev.json()["evicted_batches"] == []

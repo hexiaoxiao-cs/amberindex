@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from amberindex.catalog import CatalogStore
@@ -60,6 +61,25 @@ class RestoreReport:
         if self.elapsed_seconds <= 0:
             return 0.0
         return (self.total_bytes / (1024 * 1024)) / self.elapsed_seconds
+
+
+def _safe_contained_path(root: Path, raw_rel: str, *, label: str) -> Path:
+    """Resolve `root / raw_rel` strictly inside `root`, rejecting traversal and absolute paths."""
+    if not raw_rel or "\x00" in raw_rel:
+        raise RestoreError(f"Unsafe empty/NUL {label}: {raw_rel!r}")
+    posix = raw_rel.replace("\\", "/")
+    if posix.startswith("/"):
+        raise RestoreError(f"Refusing absolute {label}: {raw_rel!r}")
+    parts = PurePosixPath(posix).parts
+    if not parts or any(part in ("..", "") for part in parts):
+        raise RestoreError(f"Refusing path traversal in {label}: {raw_rel!r}")
+    resolved_root = root.resolve()
+    candidate = (resolved_root / Path(*parts)).resolve()
+    if not candidate.is_relative_to(resolved_root) or candidate == resolved_root:
+        raise RestoreError(
+            f"Refusing {label} escaping root ({resolved_root}): {raw_rel!r}"
+        )
+    return candidate
 
 
 def elevator_sort_key(item: RestorePlanItem) -> tuple[str, int, str]:
@@ -176,58 +196,74 @@ class ElevatorRestorer:
 
         try:
             for item in sorted_items:
-                out_path = (
-                    destination_root / item.rel_path
-                    if preserve_rel_path
-                    else destination_root / Path(item.rel_path).name
-                )
+                if preserve_rel_path:
+                    out_path = _safe_contained_path(
+                        destination_root, item.rel_path, label="restore output path"
+                    )
+                else:
+                    basename = PurePosixPath(item.rel_path.replace("\\", "/")).name
+                    out_path = _safe_contained_path(
+                        destination_root, basename, label="restore output filename"
+                    )
                 out_path.parent.mkdir(parents=True, exist_ok=True)
+                # Write to a sibling temp file and atomically replace ONLY after SHA-256 passes
+                # so a failed restore NEVER corrupts or deletes an existing file at `out_path`.
+                tmp_path = out_path.with_name(f".{out_path.name}.{item.sha256[:12]}.amber.tmp")
 
                 hasher = hashlib.sha256()
                 bytes_written = 0
 
-                if item.container_path:
-                    if item.data_offset is None:
-                        raise RestoreError(
-                            f"Container entry {item.rel_path!r} in {item.container_path!r} "
-                            "is missing data_offset."
+                try:
+                    if item.container_path:
+                        if item.data_offset is None or item.data_offset < 0:
+                            raise RestoreError(
+                                f"Container entry {item.rel_path!r} in {item.container_path!r} "
+                                "has missing or negative data_offset."
+                            )
+                        container_abs = _safe_contained_path(
+                            vol_root, item.container_path, label="container_path"
                         )
-                    container_abs = vol_root / item.container_path
-                    if open_container_path != container_abs:
-                        if open_container_fh is not None:
-                            open_container_fh.close()
-                        open_container_fh = container_abs.open("rb")
-                        open_container_path = container_abs
+                        if open_container_path != container_abs:
+                            if open_container_fh is not None:
+                                open_container_fh.close()
+                            open_container_fh = container_abs.open("rb")
+                            open_container_path = container_abs
 
-                    assert open_container_fh is not None
-                    open_container_fh.seek(item.data_offset)
-                    remaining = item.data_size
-                    with out_path.open("wb") as out_fh:
-                        while remaining > 0:
-                            chunk = open_container_fh.read(min(self.chunk_size, remaining))
-                            if not chunk:
-                                break
-                            out_fh.write(chunk)
-                            hasher.update(chunk)
-                            bytes_written += len(chunk)
-                            remaining -= len(chunk)
-                else:
-                    src_file = vol_root / item.rel_path
-                    with src_file.open("rb") as src_fh, out_path.open("wb") as out_fh:
-                        while chunk := src_fh.read(self.chunk_size):
-                            out_fh.write(chunk)
-                            hasher.update(chunk)
-                            bytes_written += len(chunk)
+                        assert open_container_fh is not None
+                        open_container_fh.seek(item.data_offset)
+                        remaining = item.data_size
+                        with tmp_path.open("wb") as out_fh:
+                            while remaining > 0:
+                                chunk = open_container_fh.read(min(self.chunk_size, remaining))
+                                if not chunk:
+                                    break
+                                out_fh.write(chunk)
+                                hasher.update(chunk)
+                                bytes_written += len(chunk)
+                                remaining -= len(chunk)
+                    else:
+                        src_file = _safe_contained_path(
+                            vol_root, item.rel_path, label="volume rel_path"
+                        )
+                        with src_file.open("rb") as src_fh, tmp_path.open("wb") as out_fh:
+                            while chunk := src_fh.read(self.chunk_size):
+                                out_fh.write(chunk)
+                                hasher.update(chunk)
+                                bytes_written += len(chunk)
 
-                actual_sha = hasher.hexdigest()
-                if actual_sha != item.sha256 or bytes_written != item.data_size:
+                    actual_sha = hasher.hexdigest()
+                    if actual_sha != item.sha256 or bytes_written != item.data_size:
+                        raise RestoreChecksumError(
+                            f"Restore verification failed for {item.rel_path!r}: "
+                            f"expected sha256={item.sha256} ({item.data_size} bytes), "
+                            f"got sha256={actual_sha} ({bytes_written} bytes)."
+                        )
+
+                    os.replace(tmp_path, out_path)
+                except Exception:
                     with contextlib.suppress(OSError):
-                        out_path.unlink(missing_ok=True)
-                    raise RestoreChecksumError(
-                        f"Restore verification failed for {item.rel_path!r}: "
-                        f"expected sha256={item.sha256} ({item.data_size} bytes), "
-                        f"got sha256={actual_sha} ({bytes_written} bytes)."
-                    )
+                        tmp_path.unlink(missing_ok=True)
+                    raise
 
                 total_bytes += bytes_written
                 results.append(

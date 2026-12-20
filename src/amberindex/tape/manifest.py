@@ -16,7 +16,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import zstandard as zstd
@@ -26,6 +26,35 @@ from amberindex.policy import PrivacyTier, normalize_rel_path
 from amberindex.scanner import compute_sha256
 
 _ARC_PAIR_RE = re.compile(r"^(ARC-\d{3,})[AB]$")
+_SAFE_VOL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_MANIFEST_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB decompression bomb cap
+
+
+def _validate_safe_volume_id(volume_id: str) -> str:
+    if (
+        not volume_id
+        or volume_id in {".", ".."}
+        or ".." in volume_id
+        or not _SAFE_VOL_ID_RE.match(volume_id)
+    ):
+        raise ManifestVerificationError(f"Unsafe volume_id in manifest: {volume_id!r}")
+    return volume_id
+
+
+def _validate_safe_rel_path(raw: str, *, allow_empty: bool = False, field: str = "rel_path") -> str:
+    if raw == "":
+        if allow_empty:
+            return ""
+        raise ManifestVerificationError(f"Empty {field} in manifest")
+    if "\x00" in raw:
+        raise ManifestVerificationError(f"NUL byte in manifest {field}: {raw!r}")
+    posix = raw.replace("\\", "/")
+    if posix.startswith("/"):
+        raise ManifestVerificationError(f"Absolute path forbidden in manifest {field}: {raw!r}")
+    parts = PurePosixPath(posix).parts
+    if not parts or any(p in ("..", "") for p in parts):
+        raise ManifestVerificationError(f"Path traversal forbidden in manifest {field}: {raw!r}")
+    return "/".join(parts)
 
 
 class ManifestVerificationError(RuntimeError):
@@ -76,6 +105,7 @@ def export_tape_manifest(
     ltfs_mountpoint: str | Path,
 ) -> ManifestExportResult:
     """Export `<mount>/_catalog/<volume_id>.manifest.jsonl.zst` and `_catalog/SHA256SUMS`."""
+    _validate_safe_volume_id(volume_id)
     mount = Path(ltfs_mountpoint).resolve()
     catalog_dir = mount / "_catalog"
     catalog_dir.mkdir(parents=True, exist_ok=True)
@@ -147,18 +177,39 @@ def export_tape_manifest(
     )
 
 
-def read_tape_manifest(manifest_path: str | Path) -> list[dict[str, Any]]:
-    """Decompress and parse a `.manifest.jsonl.zst` file into records."""
+def read_tape_manifest(
+    manifest_path: str | Path,
+    *,
+    max_decompressed_bytes: int = MAX_MANIFEST_DECOMPRESSED_BYTES,
+) -> list[dict[str, Any]]:
+    """Decompress and parse a `.manifest.jsonl.zst` file with a decompression-bomb size cap."""
     path = Path(manifest_path)
     decompressor = zstd.ZstdDecompressor()
+    chunks: list[bytes] = []
+    total = 0
     with path.open("rb") as raw_fh, decompressor.stream_reader(raw_fh) as reader:
-        raw_bytes = reader.read()
+        while True:
+            chunk = reader.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_decompressed_bytes:
+                raise ManifestVerificationError(
+                    f"Manifest {path} exceeds maximum decompressed size "
+                    f"({max_decompressed_bytes} bytes); aborting to prevent OOM."
+                )
+            chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
     lines = [line for line in raw_bytes.decode("utf-8").splitlines() if line.strip()]
     return [json.loads(line) for line in lines]
 
 
 def verify_tape_manifest(ltfs_mountpoint: str | Path, volume_id: str) -> bool:
     """Verify `_catalog/SHA256SUMS` and parseability of `<volume_id>.manifest.jsonl.zst`."""
+    try:
+        _validate_safe_volume_id(volume_id)
+    except ManifestVerificationError:
+        return False
     mount = Path(ltfs_mountpoint).resolve()
     catalog_dir = mount / "_catalog"
     sums_path = catalog_dir / "SHA256SUMS"
@@ -176,12 +227,19 @@ def verify_tape_manifest(ltfs_mountpoint: str | Path, volume_id: str) -> bool:
         if len(parts) != 2:
             return False
         expected_sha, rel_path = parts
-        target = mount / rel_path
-        if not target.is_file():
+        try:
+            safe_rel = _validate_safe_rel_path(rel_path, field="SHA256SUMS path")
+        except ManifestVerificationError:
+            return False
+        raw_target = mount / safe_rel
+        if raw_target.is_symlink():
+            return False
+        target = raw_target.resolve()
+        if not target.is_relative_to(mount) or not target.is_file():
             return False
         if compute_sha256(target) != expected_sha:
             return False
-        if rel_path == manifest_rel:
+        if safe_rel == manifest_rel:
             saw_manifest = True
 
     if not saw_manifest:
@@ -215,6 +273,7 @@ def _resolve_manifest_and_mount(
     )
 
     if volume_id is not None:
+        _validate_safe_volume_id(volume_id)
         candidate = catalog_dir / f"{volume_id}.manifest.jsonl.zst"
         if not candidate.is_file():
             raise FileNotFoundError(f"Manifest file not found: {candidate}")
@@ -264,6 +323,7 @@ def import_tape_manifest(
         raise ManifestVerificationError(
             f"Manifest header missing `volume_id`: {resolved_manifest}"
         )
+    _validate_safe_volume_id(resolved_vol_id)
 
     checksums_verified = False
     if verify_checksums:
@@ -326,14 +386,18 @@ def import_tape_manifest(
 
     locations_imported = 0
     for row in location_rows:
-        vol_id = str(row.get("volume_id") or resolved_vol_id)
+        vol_id = _validate_safe_volume_id(str(row.get("volume_id") or resolved_vol_id))
+        safe_container = _validate_safe_rel_path(
+            str(row.get("container_path") or ""), allow_empty=True, field="container_path"
+        )
+        safe_rel = _validate_safe_rel_path(str(row["rel_path"]), field="rel_path")
         if store.get_volume(vol_id) is None:
             store.register_volume(volume_id=vol_id, driver="ltfs", tier="cold", status="offline")
         store.upsert_location(
             sha256=str(row["sha256"]),
             volume_id=vol_id,
-            container_path=str(row.get("container_path") or ""),
-            rel_path=str(row["rel_path"]),
+            container_path=safe_container,
+            rel_path=safe_rel,
             data_offset=int(row["data_offset"]) if row.get("data_offset") is not None else None,
             data_size=int(row["data_size"]) if row.get("data_size") is not None else None,
             codec=str(row.get("codec") or "none"),

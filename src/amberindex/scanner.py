@@ -104,11 +104,20 @@ class ScanStats:
 def _unlink_purged_artifacts(artifacts_root: Path | None, rel_paths: Sequence[str]) -> None:
     if artifacts_root is None:
         return
+    resolved_root = artifacts_root.resolve()
     for rel_path in rel_paths:
-        target = artifacts_root / rel_path
+        raw_target = resolved_root / rel_path
+        if raw_target.is_symlink():
+            continue
         try:
-            if target.is_file():
-                target.unlink()
+            resolved_target = raw_target.resolve()
+            if (
+                not resolved_target.is_relative_to(resolved_root)
+                or resolved_target == resolved_root
+            ):
+                continue
+            if resolved_target.is_file():
+                resolved_target.unlink()
         except OSError:
             pass
 
@@ -190,6 +199,10 @@ class Scanner:
         tier: str = "hot",
         batch_id: str | None = None,
         mark_missing_deleted: bool = True,
+        exclude_dir_names: Sequence[str] = (),
+        include_top_dirs: Sequence[str] | None = None,
+        empty_mount_guard_threshold: int = 10,
+        allow_empty_wipe: bool = False,
     ) -> ScanStats:
         """Walk `root_dir`, update `objects`/`locations`/`stat_cache`, and enqueue Stage 1 jobs."""
         if tier == "cold":
@@ -222,9 +235,21 @@ class Scanner:
         stats = ScanStats(volume_id=volume_id)
         previous_paths = self.store.list_stat_cache_paths(volume_id)
         seen_paths: set[str] = set()
+        excluded_names = {"_catalog", *exclude_dir_names}
+        allowed_top = set(include_top_dirs) if include_top_dirs is not None else None
+        purge_existing = not self.allow_sensitive_on_local
 
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d != "_catalog")
+            cur_dir = Path(dirpath)
+            if cur_dir == root and allowed_top is not None:
+                dirnames[:] = sorted(
+                    d for d in dirnames if d in allowed_top and d not in excluded_names
+                )
+            else:
+                dirnames[:] = sorted(d for d in dirnames if d not in excluded_names)
+            if cur_dir == root and allowed_top is not None:
+                # Only traverse selected top-level directories (skip loose root files)
+                continue
             for filename in sorted(filenames):
                 full_path = Path(dirpath) / filename
                 if full_path.is_symlink() or not full_path.is_file():
@@ -256,6 +281,7 @@ class Scanner:
                         size_bytes=int(st.st_size),
                         mime_type=mime_type,
                         privacy_tier=decision.tier,
+                        purge_existing_tier0=purge_existing,
                     )
                     if upsert_res.downgraded_to_tier0:
                         stats.tier0_downgrades += 1
@@ -281,6 +307,7 @@ class Scanner:
                     size_bytes=int(st.st_size),
                     mime_type=mime_type,
                     privacy_tier=decision.tier,
+                    purge_existing_tier0=purge_existing,
                 )
                 if upsert_res.downgraded_to_tier0:
                     stats.tier0_downgrades += 1
@@ -323,6 +350,20 @@ class Scanner:
                     self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
 
         if mark_missing_deleted:
+            # Disconnected NFS/SMB mount safeguard: if a populated volume suddenly appears
+            # completely empty (0 files found while >= threshold existed), refuse to bulk-delete
+            # locations & stat_cache so a dropped mount never wipes the catalog!
+            if (
+                not allow_empty_wipe
+                and not seen_paths
+                and len(previous_paths) >= empty_mount_guard_threshold
+            ):
+                raise RuntimeError(
+                    f"Empty-mount safeguard triggered for volume {volume_id!r} ({root}): "
+                    f"found 0 files while {len(previous_paths)} cached paths exist. "
+                    "Verify the NAS/NFS/SMB mount is online before retrying "
+                    "(or pass allow_empty_wipe=True if deletion was intentional)."
+                )
             for missing_rel_path in sorted(previous_paths - seen_paths):
                 self.store.mark_location_state(
                     volume_id=volume_id,

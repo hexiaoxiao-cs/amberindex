@@ -17,6 +17,7 @@ from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
 from amberindex.desensitize import build_desensitizer, get_desensitizer_status
+from amberindex.immich import ImmichBackupManager
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.packer import stage_path
 from amberindex.policy import PrivacyPolicy, load_policy
@@ -43,9 +44,13 @@ tape_app = typer.Typer(
     help="LTO-9 tape initialization, sealing, automation, DR import & Bareos/Bacula checks."
 )
 policy_app = typer.Typer(help="Privacy policy diagnostics (Strict Default-Deny).")
+immich_app = typer.Typer(
+    help="Read-only Immich library backup, DB freshness checks & album/people metadata sync."
+)
 
 app.add_typer(tape_app, name="tape")
 app.add_typer(policy_app, name="policy")
+app.add_typer(immich_app, name="immich")
 
 console = Console()
 
@@ -557,6 +562,13 @@ def tape_init(
         float, typer.Option("--capacity-tb", help="Native tape capacity TB")
     ] = 18.0,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip interactive confirmation")] = False,
+    force_overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--force-overwrite",
+            help="DANGEROUS: permit formatting a non-blank tape or existing volume record",
+        ),
+    ] = False,
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Manual workflow to verify `stenc` encryption, run `mkltfs`, and register volume."""
@@ -572,6 +584,7 @@ def tape_init(
             volume_id=volume_id,
             pair_id=pair,
             capacity_bytes=int(capacity_tb * 1_000_000_000_000),
+            force_overwrite=force_overwrite,
         )
         console.print(
             f"[green]Initialized LTFS volume {vol['volume_id']}[/green] "
@@ -885,6 +898,120 @@ def watermark(
             f"Watermark level=[bold]{wm_status.level}[/bold] ({wm_status.usage_percent:.1f}%) "
             f"circuit_breaker={wm_status.circuit_breaker_active} "
             f"evicted={list(eviction.evicted_batches)}"
+        )
+
+
+@immich_app.command("status")
+def immich_status(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Inspect Immich backup directories, DB dump freshness, cache savings & 2-copy coverage."""
+    with _get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        insp = mgr.inspect()
+
+        console.print(
+            f"[bold]Immich Upload Location:[/bold] {insp.upload_location} "
+            f"({'exists' if insp.exists else 'MISSING'})"
+        )
+        inc_dirs = ", ".join(insp.present_include_dirs) or "-"
+        console.print(
+            f"[bold]Critical Data to Back Up:[/bold] {insp.included_files} file(s) "
+            f"({_format_bytes(insp.included_bytes)}) in {inc_dirs}"
+        )
+        console.print(
+            f"[bold]Excluded Regenerable Caches:[/bold] {insp.excluded_cache_files} file(s) "
+            f"({_format_bytes(insp.excluded_cache_bytes)} saved from tape)"
+        )
+        if insp.latest_db_backup is not None:
+            db_b = insp.latest_db_backup
+            fresh_tag = "[green]FRESH[/green]" if db_b.is_fresh else "[red]STALE[/red]"
+            console.print(
+                f"[bold]Latest DB Dump:[/bold] {db_b.rel_path} "
+                f"({_format_bytes(db_b.size_bytes)}, age={db_b.age_hours:.1f}h) {fresh_tag}"
+            )
+        else:
+            console.print("[bold]Latest DB Dump:[/bold] [yellow]None found under backups/[/yellow]")
+
+        cov = insp.coverage
+        console.print(
+            f"[bold]Cold 3-2-1 Coverage:[/bold] tracked={cov.total_tracked_files} "
+            f"2x_verified={cov.dual_copy_verified} ({cov.dual_copy_percent:.1f}%) "
+            f"1x_only={cov.single_copy_verified} hot_only={cov.hot_only_unarchived}"
+        )
+        for warn in insp.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warn}")
+
+
+@immich_app.command("scan")
+def immich_scan(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only incremental scan of Immich critical directories (skips thumbs/encoded-video)."""
+    with _get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        stats = mgr.scan()
+        console.print(
+            f"[green]Immich scan complete ({stats.volume_id}):[/green] "
+            f"scanned={stats.scanned_files} new={stats.new_objects} "
+            f"cache_hits={stats.cache_hits} tier0={stats.tier0_files} "
+            f"stage1_jobs={stats.enqueued_stage1_jobs}"
+        )
+
+
+@immich_app.command("sync-meta")
+def immich_sync_meta(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only sync of Immich albums, people, favorites & descriptions into AmberIndex."""
+    with _get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        res = mgr.sync_metadata()
+        console.print(
+            f"[green]Immich metadata sync complete:[/green] "
+            f"albums={res.albums_fetched} people={res.people_fetched} "
+            f"matched={res.assets_matched} unmatched={res.assets_unmatched} "
+            f"enrichments={res.enrichments_written}"
+        )
+
+
+@immich_app.command("backup")
+def immich_backup(
+    pair: Annotated[
+        str | None, typer.Option("--pair", help="Target tape pair ID (default: immich config)")
+    ] = None,
+    pack_small: Annotated[
+        bool,
+        typer.Option(
+            "--pack-small/--no-pack-small",
+            help="Pack small files into uncompressed .tar",
+        ),
+    ] = True,
+    pg_dump: Annotated[
+        bool,
+        typer.Option("--pg-dump", help="Also run on-demand pg_dump using immich.database_dsn"),
+    ] = False,
+    force_stale_db: Annotated[
+        bool,
+        typer.Option("--force-stale-db", help="Proceed even if Immich DB backup is missing/stale"),
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Stage critical Immich library + DB dumps into a Dual-Copy LTO-9 batch (read-only)."""
+    with _get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        res = mgr.stage_backup(
+            pair_id=pair,
+            pack_small=pack_small,
+            run_pg_dump=pg_dump,
+            force_stale_db=force_stale_db,
+        )
+        st = res.staging_result
+        console.print(
+            f"[green]Staged Immich backup {st.batch_id}[/green] -> pair={st.pair_id}, "
+            f"bundles={len(st.bundles)}, loose={len(st.loose_files)}, "
+            f"size={_format_bytes(st.total_bytes)}, "
+            f"skipped_cache={_format_bytes(res.inspection.excluded_cache_bytes)}"
         )
 
 

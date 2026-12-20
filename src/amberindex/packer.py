@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import shutil
 import tarfile
 from collections.abc import Sequence
@@ -27,6 +28,21 @@ from amberindex.scanner import (
 
 DEFAULT_TAR_TARGET_MAX_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB
 DEFAULT_SMALL_FILE_THRESHOLD_BYTES = 100 * 1024 * 1024  # 100 MiB
+SAFE_BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_safe_batch_id(batch_id: str) -> str:
+    """Validate that `batch_id` is a safe single path segment (no traversal or slashes)."""
+    if (
+        not batch_id
+        or batch_id in {".", ".."}
+        or "/" in batch_id
+        or "\\" in batch_id
+        or ".." in batch_id
+        or not SAFE_BATCH_ID_RE.match(batch_id)
+    ):
+        raise ValueError(f"Invalid unsafe batch_id: {batch_id!r}")
+    return batch_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,16 +90,18 @@ class StagingResult:
 
 
 class _HashingReader:
-    """File-like wrapper that computes SHA-256 on the fly while `tarfile.addfile` reads bytes."""
+    """File-like wrapper that computes SHA-256 and counts bytes read during `tarfile.addfile`."""
 
     def __init__(self, raw_fh: object) -> None:
         self._raw = raw_fh
         self._hasher = hashlib.sha256()
+        self.bytes_read = 0
 
     def read(self, size: int = -1) -> bytes:
         chunk: bytes = self._raw.read(size)  # type: ignore[attr-defined]
         if chunk:
             self._hasher.update(chunk)
+            self.bytes_read += len(chunk)
         return chunk
 
     @property
@@ -171,6 +189,12 @@ class TarPacker:
                         reader = _HashingReader(raw_fh)
                         tf.addfile(ti, reader)  # type: ignore[arg-type]
                         member_sha = reader.hexdigest
+                        # Guard against live file size growth/truncation during tar streaming
+                        if reader.bytes_read != ti.size or raw_fh.read(1):
+                            raise RuntimeError(
+                                f"Source file changed size while packing {src_path!r} "
+                                f"(expected {ti.size} bytes, read {reader.bytes_read})"
+                            )
 
                     # CPython's `TarFile.addfile` does not populate `ti.offset_data` in write mode;
                     # compute exact payload byte offset from post-write stream offset minus padded
@@ -264,6 +288,8 @@ def stage_path(
     allow_sensitive_on_local: bool = False,
     tika_locality: str = "local",
     remote_tier0_policy: str = "block",
+    exclude_dir_names: Sequence[str] = (),
+    include_top_dirs: Sequence[str] | None = None,
 ) -> StagingResult:
     """Stage a file or directory tree into a new staging batch with optional `.tar` packing."""
     if (
@@ -292,9 +318,18 @@ def stage_path(
             meta={"root": str(stg_root)},
         )
 
-    resolved_batch_id = batch_id or _generate_batch_id(store)
-    batch_dir = stg_root / "batches" / resolved_batch_id
+    resolved_batch_id = validate_safe_batch_id(batch_id or _generate_batch_id(store))
+    batches_root = (stg_root / "batches").resolve()
+    batch_dir = (batches_root / resolved_batch_id).resolve()
+    if not batch_dir.is_relative_to(batches_root) or batch_dir == batches_root:
+        raise ValueError(f"Refusing staging batch outside staging batches root: {batch_dir}")
     batch_dir.mkdir(parents=True, exist_ok=True)
+
+    # Guard against recursive self-packing if `staging_root` is inside `source_path`
+    if src == stg_root or stg_root in src.parents:
+        raise ValueError(
+            f"Refusing to stage source_path ({src}) that lies inside staging_root ({stg_root})."
+        )
 
     # Collect candidate `(abs_path, rel_path)` pairs.
     # If `rel_base` is provided and `src` is inside or equal to `rel_base`, compute paths
@@ -315,8 +350,24 @@ def stage_path(
         all_files.append((src, rel_path))
     else:
         root_name = src.name
+        excluded_names = {"_catalog", *exclude_dir_names}
+        allowed_top = set(include_top_dirs) if include_top_dirs is not None else None
         for dirpath, dirnames, filenames in os.walk(src):
-            dirnames[:] = sorted(dirnames)
+            cur_dir = Path(dirpath).resolve()
+            # Never recurse into `staging_root` if it lives beneath `src`!
+            kept: list[str] = []
+            for d in sorted(dirnames):
+                if d in excluded_names:
+                    continue
+                if cur_dir == src and allowed_top is not None and d not in allowed_top:
+                    continue
+                child = (cur_dir / d).resolve()
+                if child == stg_root or stg_root == child or child.is_symlink():
+                    continue
+                kept.append(d)
+            dirnames[:] = kept
+            if cur_dir == src and allowed_top is not None:
+                continue
             for fname in sorted(filenames):
                 full = Path(dirpath) / fname
                 if full.is_symlink() or not full.is_file():

@@ -166,13 +166,17 @@ class MeilisearchAdapter:
         params: dict[str, Any] = {"limit": limit}
         if filters:
             filter_parts: list[str] = []
+            allowed_keys = set(FILTERABLE_ATTRIBUTES)
             for key, val in filters.items():
                 if val is None:
                     continue
-                if isinstance(val, int):
+                if key not in allowed_keys:
+                    raise ValueError(f"Unsupported Meilisearch filter attribute: {key!r}")
+                if isinstance(val, int) and not isinstance(val, bool):
                     filter_parts.append(f"{key} = {val}")
                 else:
-                    escaped = str(val).replace('"', '\\"')
+                    # Escape backslashes BEFORE quotes to prevent Meilisearch filter injection
+                    escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
                     filter_parts.append(f'{key} = "{escaped}"')
             if filter_parts:
                 params["filter"] = " AND ".join(filter_parts)
@@ -417,17 +421,34 @@ class MeilisearchProjector:
             exif = latest_by_plugin.get("exiftool", {})
             tika = latest_by_plugin.get("tika", {})
             qwen = latest_by_plugin.get("qwen4_understand", {})
+            immich = latest_by_plugin.get("immich", {})
 
             if exif.get("taken_year") is not None:
                 doc["taken_year"] = int(exif["taken_year"])
             if qwen.get("doc_type"):
                 doc["doc_type"] = str(qwen["doc_type"])
-            if qwen.get("summary"):
-                doc["summary"] = str(qwen["summary"])
-            if qwen.get("entities"):
-                doc["entities"] = list(qwen["entities"])
-            if qwen.get("tags"):
-                doc["tags"] = list(qwen["tags"])
+            summary = str(qwen.get("summary") or immich.get("description") or "").strip()
+            if summary:
+                doc["summary"] = summary
+
+            entities: list[str] = list(qwen.get("entities") or [])
+            for person in immich.get("people") or []:
+                p_str = str(person)
+                if p_str and p_str not in entities:
+                    entities.append(p_str)
+            if entities:
+                doc["entities"] = entities
+
+            tags: list[str] = list(qwen.get("tags") or [])
+            for album in immich.get("albums") or []:
+                a_str = str(album)
+                if a_str and a_str not in tags:
+                    tags.append(a_str)
+            if immich.get("is_favorite") and "favorite" not in tags:
+                tags.append("favorite")
+            if tags:
+                doc["tags"] = tags
+
             if qwen.get("extracted_key_text"):
                 doc["extracted_key_text"] = str(qwen["extracted_key_text"])
             if tika.get("text_content"):
