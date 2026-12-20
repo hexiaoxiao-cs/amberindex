@@ -53,32 +53,38 @@ def query_bareos_uncopied_jobs(
     disk_pool: str | None = None,
 ) -> BaculaUncopiedSummary:
     """Query Bareos/Bacula PostgreSQL Catalog for uncopied DiskPool backup jobs (`Type='B'`)."""
-    with psycopg.connect(catalog_dsn, row_factory=dict_row) as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT
-                COUNT(*) AS job_count,
-                COALESCE(SUM(j.jobbytes), 0) AS total_bytes,
-                EXTRACT(EPOCH FROM (now() - MIN(j.endtime))) / 86400.0 AS oldest_age_days
-            FROM job j
-            JOIN pool p ON p.poolid = j.poolid
-            WHERE j.type = 'B'
-              AND j.jobstatus IN ('T', 'W')
-              AND (%(disk_pool)s::text IS NULL OR p.name = %(disk_pool)s)
-              AND j.jobid NOT IN (
-                  SELECT priorjobid FROM job WHERE priorjobid IS NOT NULL AND priorjobid > 0
-              )
-            """,
-            {"disk_pool": disk_pool},
-        )
-        row = cur.fetchone()
-        if not row:
-            return BaculaUncopiedSummary()
-        return BaculaUncopiedSummary(
-            job_count=int(row["job_count"] or 0),
-            total_bytes=int(row["total_bytes"] or 0),
-            oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
-        )
+    with psycopg.connect(
+        catalog_dsn,
+        row_factory=dict_row,
+        options="-c default_transaction_read_only=on",
+    ) as conn:
+        conn.read_only = True
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS job_count,
+                    COALESCE(SUM(j.jobbytes), 0) AS total_bytes,
+                    EXTRACT(EPOCH FROM (now() - MIN(j.endtime))) / 86400.0 AS oldest_age_days
+                FROM job j
+                JOIN pool p ON p.poolid = j.poolid
+                WHERE j.type = 'B'
+                  AND j.jobstatus IN ('T', 'W')
+                  AND (%(disk_pool)s::text IS NULL OR p.name = %(disk_pool)s)
+                  AND j.jobid NOT IN (
+                      SELECT priorjobid FROM job WHERE priorjobid IS NOT NULL AND priorjobid > 0
+                  )
+                """,
+                {"disk_pool": disk_pool},
+            )
+            row = cur.fetchone()
+            if not row:
+                return BaculaUncopiedSummary()
+            return BaculaUncopiedSummary(
+                job_count=int(row["job_count"] or 0),
+                total_bytes=int(row["total_bytes"] or 0),
+                oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
+            )
 
 
 # Backward-compatible alias

@@ -52,6 +52,7 @@ def create_app(
             volume_roots={
                 "NAS-HOT": cfg.paths.nas_hot_root,
                 "STAGING": cfg.paths.staging_root,
+                **{nv.volume_id: nv.path for nv in cfg.nas_volumes},
             },
             _db=db,
         )

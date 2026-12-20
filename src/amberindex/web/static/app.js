@@ -213,9 +213,23 @@
               </div>`;
           }
 
-          const volBadges = hit.volume_ids
-            .map((v) => `<span class="pill pill-sky">${escapeHtml(v)}</span>`)
-            .join("");
+          const wtf = hit.where_to_find || { online_nas: [], cold_archive: [], bareos_backups: [] };
+          const whereBadges = [
+            ...(wtf.online_nas || []).map(
+              (n) => `<span class="pill pill-ok" title="${escapeHtml(n.rel_path)}">NAS · ${escapeHtml(n.label || n.volume_id)}</span>`
+            ),
+            ...(wtf.cold_archive || []).map(
+              (c) => `<span class="pill pill-sky">${escapeHtml(c.driver === "disk" ? "Disk" : "LTFS")} · ${escapeHtml(c.volume_id)}</span>`
+            ),
+            ...(wtf.bareos_backups || []).map(
+              (b) => `<span class="pill pill-violet">Bareos · ${escapeHtml(b.volume_id)}${b.job_id ? ` #${b.job_id}` : ""}</span>`
+            ),
+          ].join("");
+          const fallbackVolBadges = whereBadges
+            ? whereBadges
+            : hit.volume_ids
+                .map((v) => `<span class="pill pill-sky">${escapeHtml(v)}</span>`)
+                .join("");
           const copyBadge = hit.verified_cold_copies >= 2
             ? '<span class="pill pill-ok">2x Cold Verified</span>'
             : hit.verified_cold_copies === 1
@@ -238,7 +252,7 @@
                 ${summaryHtml}
                 <div class="badge-row">
                   ${privacyBadge(hit.privacy_tier)}
-                  ${volBadges}
+                  ${fallbackVolBadges}
                   ${copyBadge}
                   ${av1Badge}
                 </div>
@@ -320,6 +334,51 @@
           mediaHtml += "</div>";
           sections.push(mediaHtml);
         }
+      }
+
+      // Universal Search "Where To Find It" summary card
+      const wtf = data.where_to_find || { online_nas: [], cold_archive: [], bareos_backups: [] };
+      const whereCards = [];
+      if ((wtf.online_nas || []).length) {
+        whereCards.push(
+          `<div class="where-group"><span class="pill pill-ok">Online NAS / Hot Disk</span>` +
+            wtf.online_nas
+              .map(
+                (n) =>
+                  `<div class="where-item"><strong>${escapeHtml(n.label || n.volume_id)}</strong> <span class="mono small muted">${escapeHtml(n.rel_path)}</span></div>`
+              )
+              .join("") +
+            `</div>`
+        );
+      }
+      if ((wtf.cold_archive || []).length) {
+        whereCards.push(
+          `<div class="where-group"><span class="pill pill-sky">Offline Cold Archive (LTFS / Cold HDD)</span>` +
+            wtf.cold_archive
+              .map(
+                (c) =>
+                  `<div class="where-item"><strong>${escapeHtml(c.volume_id)}</strong> (${escapeHtml(c.driver)}) <span class="mono small muted">${escapeHtml(c.container_path || c.rel_path)}${c.data_offset !== null ? ` @ offset ${c.data_offset}` : ""}</span></div>`
+              )
+              .join("") +
+            `</div>`
+        );
+      }
+      if ((wtf.bareos_backups || []).length) {
+        whereCards.push(
+          `<div class="where-group"><span class="pill pill-violet">Bareos Backup Tapes / Pools</span>` +
+            wtf.bareos_backups
+              .map(
+                (b) =>
+                  `<div class="where-item"><strong>${escapeHtml(b.volume_id)}</strong> <span class="small muted">Job #${escapeHtml(b.job_id)} · ${escapeHtml(b.client || "bareos")} · VolFile ${escapeHtml(b.tape_files || "-")} · Part ${escapeHtml(b.part || "1/1")}</span><br><span class="mono small muted">${escapeHtml(b.rel_path)}</span></div>`
+              )
+              .join("") +
+            `</div>`
+        );
+      }
+      if (whereCards.length) {
+        sections.push(
+          `<div class="drawer-section"><h4>Where To Find It</h4><div class="where-grid">${whereCards.join("")}</div></div>`
+        );
       }
 
       // Physical Locations Ledger (1:N)

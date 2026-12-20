@@ -58,6 +58,7 @@ class PosixDirectorySource:
         policy: PrivacyPolicy,
         default_pair_id: str = "ARC-001",
         exclude_dir_names: Sequence[str] = (),
+        label: str = "",
     ) -> None:
         self.name = name
         self.volume_id = volume_id
@@ -67,6 +68,7 @@ class PosixDirectorySource:
         self.policy = policy
         self.default_pair_id = default_pair_id
         self.exclude_dir_names = tuple(exclude_dir_names)
+        self.label = label
 
     def inspect(self) -> SourceInspection:
         root = self.root_dir.resolve()
@@ -113,9 +115,22 @@ class PosixDirectorySource:
             dual_copy_verified=dual,
             single_copy_verified=single,
             hot_only_unarchived=hot_only,
+            extra={"label": self.label} if self.label else {},
         )
 
     def scan(self) -> ScanStats:
+        if self.label:
+            existing = self.store.get_volume(self.volume_id)
+            meta = dict(existing.get("meta") or {}) if existing else {}
+            meta["root"] = str(self.root_dir.resolve())
+            meta["label"] = self.label
+            self.store.register_volume(
+                volume_id=self.volume_id,
+                driver="posix",
+                tier="hot",
+                status="online",
+                meta=meta,
+            )
         priv = self.config.privacy
         scanner = Scanner(
             self.store,

@@ -12,6 +12,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from amberindex.bareos_sync import BareosCatalogSyncer
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
@@ -54,12 +55,16 @@ source_app = typer.Typer(
 target_app = typer.Typer(
     help="Storage-agnostic cold archive targets (removable cold disks, LTFS tapes, etc.)."
 )
+bareos_app = typer.Typer(
+    help="Strictly read-only Bareos catalog file-hash -> physical tape volume sync."
+)
 
 app.add_typer(tape_app, name="tape")
 app.add_typer(policy_app, name="policy")
 app.add_typer(immich_app, name="immich")
 app.add_typer(source_app, name="source")
 app.add_typer(target_app, name="target")
+app.add_typer(bareos_app, name="bareos")
 
 console = Console()
 
@@ -132,6 +137,7 @@ def _get_runtime(config_path: Path | None = None):
             track1_engine=(
                 "bacula" if cfg.tape.track1_engine == "bacula" else "bareos"
             ),
+            bconsole_config_path=cfg.tape.bconsole_config_path,
         ),
         notifier=NtfyNotifier(
             cfg.ntfy,
@@ -142,6 +148,7 @@ def _get_runtime(config_path: Path | None = None):
         volume_roots={
             "NAS-HOT": cfg.paths.nas_hot_root,
             "STAGING": cfg.paths.staging_root,
+            **{nv.volume_id: nv.path for nv in cfg.nas_volumes},
         },
         _db=db,
     )
@@ -976,6 +983,55 @@ def target_flush_disk(
             f"(slot={res.copy_slot}, written={_format_bytes(res.bytes_written)}, "
             f"evicted={', '.join(res.evicted_batches) or 'none'})"
         )
+
+
+@bareos_app.command("sync")
+def bareos_sync(
+    min_job_id: Annotated[
+        int, typer.Option("--min-job-id", help="Sync only Bareos JobIds strictly greater than this")
+    ] = 0,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only sync of Bareos file SHA-256 digests -> physical tape volumes (`BAR-xxx`)."""
+    with _get_runtime(config) as rt:
+        syncer = BareosCatalogSyncer(rt.store, rt.config, rt.policy)
+        res = syncer.sync(min_job_id=min_job_id)
+        console.print(
+            f"[green]Bareos catalog sync complete:[/green] rows={res.rows_scanned} "
+            f"sha256_matched={res.matched_by_sha256} lstat_matched={res.matched_by_lstat_path} "
+            f"offline_created={res.offline_objects_created} locations={res.locations_upserted} "
+            f"spanning={res.spanning_files_mapped} volumes={res.volumes_registered} "
+            f"evicted={', '.join(res.stale_volumes_evicted) or 'none'}"
+        )
+
+
+@bareos_app.command("status")
+def bareos_status(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Show synced Bareos volumes and read-only uncopied DiskPool summary."""
+    with _get_runtime(config) as rt:
+        bareos_vols = [v for v in rt.store.list_volumes() if v.get("driver") == "bareos"]
+        tbl = Table(title="Synced Bareos Volumes (Read-Only)")
+        tbl.add_column("Volume")
+        tbl.add_column("Tier")
+        tbl.add_column("Status")
+        tbl.add_column("Pool")
+        tbl.add_column("Media Type")
+        tbl.add_column("Tracked Files", justify="right")
+        for vol in bareos_vols:
+            vid = str(vol["volume_id"])
+            meta = dict(vol.get("meta") or {})
+            active_count = len(rt.store.list_locations_for_volume(vid, active_only=True))
+            tbl.add_row(
+                vid,
+                str(vol["tier"]),
+                str(vol["status"]),
+                str(meta.get("pool") or "-"),
+                str(meta.get("media_type") or "-"),
+                str(active_count),
+            )
+        console.print(tbl)
 
 
 @immich_app.command("status")

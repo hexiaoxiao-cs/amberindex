@@ -51,6 +51,8 @@ def collect_readonly_storage_roots(
         (config.immich.volume_id or "IMMICH", config.immich.upload_location),
         ("BACULA_BACKUP", config.paths.bacula_backup_root),
     ]
+    for nas_vol in config.nas_volumes:
+        roots.append((nas_vol.volume_id, nas_vol.path))
     for idx, extra in enumerate(config.paths.readonly_storage_roots, start=1):
         roots.append((f"READONLY-{idx}", extra))
     return tuple(roots)

@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from amberindex.bareos_sync import BareosCatalogSyncer
 from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.tape.watermark import query_bareos_uncopied_jobs
 from amberindex.web.deps import (
@@ -256,4 +257,29 @@ def api_action_evict(svc: ServicesDep) -> dict[str, Any]:
         "evicted_batches": list(res.evicted_batches),
         "blocked_batches": dict(res.blocked_batches),
         "freed_bytes": res.freed_bytes,
+    }
+
+
+@router.post("/api/actions/bareos/sync", dependencies=[Depends(require_csrf_action)])
+def api_action_bareos_sync(svc: ServicesDep) -> dict[str, Any]:
+    dsn = svc.config.bareos.catalog_dsn or svc.config.database.track1_catalog_dsn
+    if not dsn:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Bareos catalog DSN not configured "
+                "(`bareos.catalog_dsn` or `database.bareos_dsn`)."
+            ),
+        )
+    res = BareosCatalogSyncer(svc.store, svc.config, svc.policy).sync()
+    return {
+        "rows_scanned": res.rows_scanned,
+        "matched_by_sha256": res.matched_by_sha256,
+        "matched_by_lstat_path": res.matched_by_lstat_path,
+        "offline_objects_created": res.offline_objects_created,
+        "locations_upserted": res.locations_upserted,
+        "spanning_files_mapped": res.spanning_files_mapped,
+        "volumes_registered": res.volumes_registered,
+        "stale_volumes_evicted": list(res.stale_volumes_evicted),
+        "projector_jobs_enqueued": res.projector_jobs_enqueued,
     }

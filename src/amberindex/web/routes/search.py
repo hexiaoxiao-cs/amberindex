@@ -9,6 +9,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 
+from amberindex.bareos_sync import (
+    format_bareos_restore_command,
+    parse_bareos_container_path,
+)
 from amberindex.desensitize import build_desensitizer
 from amberindex.policy import PrivacyTier
 from amberindex.web.deps import (
@@ -32,6 +36,80 @@ _SAFE_ARTIFACT_MEDIA_TYPES: dict[str, str] = {
     ".wav": "audio/wav",
     ".mp3": "audio/mpeg",
 }
+
+
+def _build_where_to_find(
+    sha256: str, active_locs: list[dict[str, Any]], store: Any
+) -> dict[str, list[dict[str, Any]]]:
+    """Group active locations into clear human-facing categories for Universal Search."""
+    online_nas: list[dict[str, Any]] = []
+    cold_archive: list[dict[str, Any]] = []
+    bareos_backups: list[dict[str, Any]] = []
+
+    for loc in active_locs:
+        vid = str(loc["volume_id"])
+        vol = store.get_volume(vid)
+        driver = str(vol["driver"]) if vol is not None else "posix"
+        tier = str(vol["tier"]) if vol is not None else "unknown"
+        meta = dict(vol.get("meta") or {}) if vol is not None else {}
+        label = str(meta.get("label") or vid)
+        rel_path = str(loc["rel_path"])
+        container = str(loc["container_path"] or "")
+
+        if driver in {"bareos", "bacula"}:
+            parsed = parse_bareos_container_path(container) or {}
+            job_id = int(parsed.get("job_id") or 0)
+            bareos_backups.append(
+                {
+                    "volume_id": vid,
+                    "label": label,
+                    "tier": tier,
+                    "job_id": job_id,
+                    "client": str(parsed.get("client") or ""),
+                    "tape_files": str(parsed.get("tape_files") or ""),
+                    "part": str(parsed.get("part") or "1/1"),
+                    "job_type": str(parsed.get("job_type") or "B"),
+                    "pool": str(parsed.get("pool") or meta.get("pool") or ""),
+                    "rel_path": rel_path,
+                    "verified_at": iso_format(loc.get("verified_at")),
+                    "restore_command": (
+                        format_bareos_restore_command(job_id=job_id, full_path=rel_path)
+                        if job_id > 0
+                        else f"bconsole # locate volume {vid}"
+                    ),
+                }
+            )
+        elif tier == "cold":
+            cold_archive.append(
+                {
+                    "volume_id": vid,
+                    "driver": driver,
+                    "label": label,
+                    "container_path": container,
+                    "rel_path": rel_path,
+                    "data_offset": loc.get("data_offset"),
+                    "verified": loc.get("verified_at") is not None,
+                    "verified_at": iso_format(loc.get("verified_at")),
+                    "restore_command": (
+                        f"amberctl restore {sha256} --volume {vid} --out ./restored"
+                    ),
+                }
+            )
+        elif tier == "hot":
+            online_nas.append(
+                {
+                    "volume_id": vid,
+                    "label": label,
+                    "rel_path": rel_path,
+                    "tier": tier,
+                }
+            )
+
+    return {
+        "online_nas": online_nas,
+        "cold_archive": cold_archive,
+        "bareos_backups": bareos_backups,
+    }
 
 
 @router.get("/api/search", dependencies=[Depends(require_auth)])
@@ -84,9 +162,14 @@ def api_search(
             if vol is not None:
                 if str(vol["tier"]) not in tiers:
                     tiers.append(str(vol["tier"]))
-                if vol["tier"] == "cold" and loc.get("verified_at") is not None:
+                if (
+                    vol["tier"] == "cold"
+                    and vol.get("driver") not in {"bareos", "bacula"}
+                    and loc.get("verified_at") is not None
+                ):
                     verified_cold_vols.add(str(vol["volume_id"]))
 
+        where_to_find = _build_where_to_find(sha, live_locs, svc.store)
         item: dict[str, Any] = {
             "sha256": sha,
             "filenames": filenames,
@@ -98,6 +181,7 @@ def api_search(
             "privacy_tier": int(ptier),
             "verified_cold_copies": len(verified_cold_vols),
             "has_av1_online": bool(hit.get("has_av1_online", False)),
+            "where_to_find": where_to_find,
             "thumbnail_url": None,
             "doc_type": None,
             "summary": None,
@@ -145,14 +229,20 @@ def api_object_detail(
     restore_commands: list[dict[str, str]] = []
     seen_vols: set[str] = set()
 
-    for loc in svc.store.list_locations_for_sha256(sha256, active_only=False):
+    all_locs = svc.store.list_locations_for_sha256(sha256, active_only=False)
+    active_locs = [loc for loc in all_locs if loc["state"] == "active"]
+    for loc in all_locs:
         vol = svc.store.get_volume(str(loc["volume_id"]))
         vol_tier = str(vol["tier"]) if vol is not None else "unknown"
         vol_status = str(vol["status"]) if vol is not None else "unknown"
+        vol_driver = str(vol["driver"]) if vol is not None else "posix"
+        vol_meta = dict(vol.get("meta") or {}) if vol is not None else {}
         locations.append(
             {
                 "id": loc.get("id"),
                 "volume_id": str(loc["volume_id"]),
+                "volume_label": str(vol_meta.get("label") or loc["volume_id"]),
+                "volume_driver": vol_driver,
                 "volume_tier": vol_tier,
                 "volume_status": vol_status,
                 "container_path": str(loc["container_path"] or ""),
@@ -169,11 +259,22 @@ def api_object_detail(
         if loc["state"] == "active" and str(loc["volume_id"]) not in seen_vols:
             vid = str(loc["volume_id"])
             seen_vols.add(vid)
+            if vol_driver in {"bareos", "bacula"}:
+                parsed = parse_bareos_container_path(str(loc["container_path"] or "")) or {}
+                jid = int(parsed.get("job_id") or 0)
+                cmd = (
+                    format_bareos_restore_command(job_id=jid, full_path=str(loc["rel_path"]))
+                    if jid > 0
+                    else f"bconsole # locate volume {vid}"
+                )
+            else:
+                cmd = f"amberctl restore {sha256} --volume {vid} --out ./restored"
             restore_commands.append(
                 {
                     "volume_id": vid,
+                    "driver": vol_driver,
                     "tier": vol_tier,
-                    "command": f"amberctl restore {sha256} --volume {vid} --out ./restored",
+                    "command": cmd,
                 }
             )
 
@@ -227,6 +328,7 @@ def api_object_detail(
             "local_sensitive_visible": core.can_expose_tier0_on_web(),
         },
         "locations": locations,
+        "where_to_find": _build_where_to_find(sha256, active_locs, svc.store),
         "relations": relations,
         "artifacts": artifacts,
         "enrichments": enrichments,

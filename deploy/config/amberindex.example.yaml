@@ -46,8 +46,17 @@ qwen4:
   embedding_model: qwen4-embed-local
   embedding_dimensions: 1536
   timeout_seconds: 120
-  max_tokens: 1024
+  max_tokens: 2048
   locality: local
+  # Optional pinned CA/self-signed cert for LAN HTTPS servers (e.g. /etc/amberindex/qwen4-cert.pem)
+  ca_cert_file: null
+  # Bypass system HTTP_PROXY/HTTPS_PROXY on local/LAN inference calls
+  trust_env: false
+  # Keep reasoning effort 'low' so structured JSON extraction stays fast and never truncates
+  reasoning_effort: low
+  # Disable or redirect to a dedicated embedding server if your VLM endpoint lacks /v1/embeddings
+  embedding_enabled: true
+  embedding_base_url: null
 
 ntfy:
   url: http://127.0.0.1:8090
@@ -75,6 +84,10 @@ tape:
   track1_disk_pool: DiskPool
   # Set true ONLY if your Bareos Track 1 tapes also use /etc/stenc/lto9.key LTO hardware encryption
   encrypt_track1_tapes: false
+  # Recommended safest default: 'readonly_notify' (hands off Bareos tapes, notify only).
+  # Set 'auto_copy' + restricted `bconsole_config_path` (chmod 0600) for automated Copy Jobs.
+  track1_mode: readonly_notify
+  bconsole_config_path: null
 
 watermark:
   warn_percent: 70.0
@@ -132,6 +145,27 @@ immich:
   api_key: null
   locality: local
   default_tape_pair: ARC-001
+
+# Strictly read-only Bareos PostgreSQL catalog file-hash -> physical tape sync
+# Requires ONLY SELECT on file/path/job/jobmedia/media/pool/client (`amberindex_ro`).
+bareos:
+  enabled: false
+  catalog_dsn: null
+  tape_media_types: ["LTO-9", "LTO-8", "LTO-7", "LTO-6", "LTO", "Tape"]
+  tape_pool_names: ["TapePool", "OffsiteTape", "FullTape"]
+  # Optional client mount prefix stripping for fallback non-SHA256 matching:
+  # client_path_prefixes:
+  #   nas-fd: /volume1
+  client_path_prefixes: {}
+  index_offline_files: true
+
+# Optional additional read-only NAS disks / shares for Universal Search
+# Each volume is enforced read-only and displayed by its friendly `label` in search results.
+nas_volumes: []
+#  - name: nas-photos
+#    volume_id: NAS-VOL1
+#    path: /mnt/nas_vol1
+#    label: "Synology Disk 1 (Photos)"
 
 web:
   # Bind 0.0.0.0 inside a trusted LAN/VLAN LXC, or keep 127.0.0.1 behind a reverse proxy.

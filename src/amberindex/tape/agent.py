@@ -199,6 +199,20 @@ class TapeAgent:
                 # Case B: Track 1 Bareos / Bacula tape (`BAR-xxx` / `BAC-xxx`)
                 if probe.format in ("bareos", "bacula"):
                     engine_label = probe.format.capitalize()
+                    if tape_cfg.track1_mode == "readonly_notify":
+                        # Safest passive coexistence: never invoke bconsole jobs or touch tape
+                        self.notifier.send(
+                            f"Detected {engine_label} Track 1 tape `{probe.label}`. "
+                            "AmberIndex is in `readonly_notify` mode — stepping aside so "
+                            f"{engine_label} owns the drive exclusively.",
+                            title=f"{engine_label} Tape Detected (Hands-Off)",
+                            priority="default",
+                            tags=("tape",),
+                        )
+                        return TapeAgentResult(
+                            action="track1_handoff", volume_id=probe.label
+                        )
+
                     if tape_cfg.encrypt_track1_tapes:
                         enc = self.driver.enable_encryption(
                             tape_cfg.nst_device,

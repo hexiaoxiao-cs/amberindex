@@ -13,8 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.desensitize import build_desensitizer, get_desensitizer_status
@@ -30,21 +28,31 @@ from amberindex.tape.watermark import EvictionEngine
 
 def embed_query_via_ai(cfg: AmberindexConfig, query: str) -> list[float] | None:
     """Call configured OpenAI-compatible embeddings endpoint with automatic remote redaction."""
+    if not cfg.ai.embedding_enabled:
+        return None
     try:
+        from amberindex.plugins.qwen4_plugin import build_ai_http_client
+
         q_text = query
         if cfg.ai.locality == "remote" and cfg.privacy.desensitize_remote_requests:
             q_text = build_desensitizer(privacy_config=cfg.privacy).desensitize_text(q_text)
-        url = cfg.ai.base_url.rstrip("/") + "/embeddings"
+        embed_base = (cfg.ai.embedding_base_url or cfg.ai.base_url).rstrip("/")
+        embed_key = cfg.ai.embedding_api_key or cfg.ai.api_key
+        url = embed_base + "/embeddings"
         headers = {
-            "Authorization": f"Bearer {cfg.ai.api_key}",
+            "Authorization": f"Bearer {embed_key}",
             "Content-Type": "application/json",
         }
-        with httpx.Client(timeout=min(15.0, cfg.ai.timeout_seconds)) as client:
+        with build_ai_http_client(
+            cfg.ai, for_embeddings=True, timeout=min(15.0, cfg.ai.timeout_seconds)
+        ) as client:
             resp = client.post(
                 url,
                 json={"model": cfg.ai.embedding_model, "input": q_text},
                 headers=headers,
             )
+            if resp.status_code in {404, 501}:
+                return None
             resp.raise_for_status()
             return [float(x) for x in resp.json()["data"][0]["embedding"]]
     except Exception:

@@ -691,6 +691,7 @@ class PostgresCatalogStore:
                       AND l.state = 'active'
                       AND l.verified_at IS NOT NULL
                       AND v.tier = 'cold'
+                      AND v.driver NOT IN ('bareos', 'bacula')
                     GROUP BY l.sha256
                 )
                 SELECT COUNT(*) AS under_replicated

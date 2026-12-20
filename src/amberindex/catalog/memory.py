@@ -663,7 +663,11 @@ class InMemoryCatalogStore:
                     and loc["verified_at"] is not None
                 ):
                     vol = self.volumes.get(loc["volume_id"])
-                    if vol is not None and vol["tier"] == "cold":
+                    if (
+                        vol is not None
+                        and vol["tier"] == "cold"
+                        and vol.get("driver") not in {"bareos", "bacula"}
+                    ):
                         cold_vols.add(loc["volume_id"])
             if len(cold_vols) < 2:
                 under += 1

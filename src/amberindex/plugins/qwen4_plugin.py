@@ -12,24 +12,85 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
+import ssl
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field
 
-from amberindex.config import AmberindexConfig, EndpointLocality
+from amberindex.config import AmberindexConfig, EndpointLocality, Qwen4Config
 from amberindex.desensitize import Desensitizer, build_desensitizer
 from amberindex.plugins.base import ExtractionContext, ExtractionResult
 from amberindex.policy import PrivacyTier
 
+_ALLOWED_DOC_TYPES: frozenset[str] = frozenset(
+    {
+        "receipt",
+        "paper",
+        "photo",
+        "screenshot",
+        "video_clip",
+        "code_project",
+        "note",
+        "other",
+    }
+)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
 QWEN4_SYSTEM_PROMPT = (
     "You are AmberIndex's offline archival metadata analyst. Analyze the provided file metadata "
-    "and lightweight visual proxy to output concise, structured bilingual indexing metadata "
-    "strictly matching the requested JSON schema. Never fabricate facts not grounded in inputs."
+    "and lightweight visual proxy (if attached) and return ONLY a single valid JSON object "
+    "(no markdown fences, no commentary) with these exact keys:\n"
+    '- "doc_type": one of "receipt", "paper", "photo", "screenshot", "video_clip", '
+    '"code_project", "note", "other"\n'
+    '- "summary": concise 1-2 sentence bilingual (English + Chinese if helpful) summary\n'
+    '- "entities": array of strings (people, places, organizations, projects)\n'
+    '- "tags": array of at most 8 normalized lowercase tags\n'
+    '- "inferred_date": "YYYY-MM" string or null\n'
+    '- "extracted_key_text": high-value OCR/text from screenshots, diagrams, or invoices '
+    '(empty string "" if none)\n'
+    "Never fabricate facts not grounded in the provided inputs."
 )
 
 PROMPT_HASH = hashlib.sha256(QWEN4_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
+
+
+def build_ai_http_client(
+    cfg: Qwen4Config, *, for_embeddings: bool = False, timeout: float | None = None
+) -> httpx.Client:
+    """Create an `httpx.Client` honoring pinned self-signed CA cert & proxy bypass (`trust_env`)."""
+    ca_path = (
+        (cfg.embedding_ca_cert_file or cfg.ca_cert_file) if for_embeddings else cfg.ca_cert_file
+    )
+    verify: bool | ssl.SSLContext = True
+    if ca_path is not None:
+        verify = ssl.create_default_context(cafile=str(ca_path))
+    return httpx.Client(
+        timeout=timeout if timeout is not None else cfg.timeout_seconds,
+        verify=verify,
+        trust_env=cfg.trust_env,
+    )
+
+
+def _parse_structured_understanding(raw_content: Any) -> Qwen4UnderstandingSchema:
+    """Parse & normalize VLM JSON output resiliently (strips <think>/fences & normalizes enum)."""
+    if isinstance(raw_content, str):
+        cleaned = _THINK_BLOCK_RE.sub("", raw_content).strip()
+        cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
+        parsed_json = json.loads(cleaned)
+    else:
+        parsed_json = raw_content
+    if not isinstance(parsed_json, dict):
+        raise ValueError(f"Expected JSON object from VLM, got {type(parsed_json).__name__}")
+    data = dict(parsed_json)
+    raw_doc_type = str(data.get("doc_type") or "other").strip().lower()
+    data["doc_type"] = raw_doc_type if raw_doc_type in _ALLOWED_DOC_TYPES else "other"
+    if isinstance(data.get("tags"), list) and len(data["tags"]) > 8:
+        data["tags"] = [str(t) for t in data["tags"][:8]]
+    return Qwen4UnderstandingSchema.model_validate(data)
 
 
 class Qwen4UnderstandingSchema(BaseModel):
@@ -171,7 +232,7 @@ class Qwen4UnderstandPlugin:
                     }
                 )
 
-        body = {
+        body: dict[str, Any] = {
             "model": ctx.config.qwen4.vlm_model,
             "max_tokens": ctx.config.qwen4.max_tokens,
             "temperature": 0.1,
@@ -188,6 +249,8 @@ class Qwen4UnderstandPlugin:
                 },
             },
         }
+        if ctx.config.qwen4.reasoning_effort is not None:
+            body["reasoning"] = {"effort": ctx.config.qwen4.reasoning_effort}
 
         url = ctx.config.qwen4.base_url.rstrip("/") + "/chat/completions"
         headers = {
@@ -203,14 +266,13 @@ class Qwen4UnderstandPlugin:
                 timeout=ctx.config.qwen4.timeout_seconds,
             )
         else:
-            with httpx.Client(timeout=ctx.config.qwen4.timeout_seconds) as client:
+            with build_ai_http_client(ctx.config.qwen4) as client:
                 resp = client.post(url, json=body, headers=headers)
         resp.raise_for_status()
 
         data = resp.json()
         raw_content = data["choices"][0]["message"]["content"]
-        parsed_json = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
-        validated = Qwen4UnderstandingSchema.model_validate(parsed_json)
+        validated = _parse_structured_understanding(raw_content)
 
         usage = data.get("usage")
         token_usage = (
@@ -278,10 +340,16 @@ class Qwen4EmbedderPlugin:
         return config.ai.locality
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
+        ai_cfg = ctx.config.qwen4
+        if not ai_cfg.embedding_enabled:
+            return ExtractionResult(
+                skipped=True,
+                skip_reason="Embeddings disabled (`ai.embedding_enabled = false`).",
+            )
         priv = ctx.config.privacy
         decision = ctx.policy.evaluate_endpoint(
             ctx.privacy_tier,
-            locality=ctx.config.qwen4.locality,
+            locality=ai_cfg.locality,
             requires_tier2=True,
             allow_sensitive_on_local=priv.allow_sensitive_on_local,
             desensitize_remote_requests=priv.desensitize_remote_requests,
@@ -293,13 +361,15 @@ class Qwen4EmbedderPlugin:
         card = build_semantic_card(ctx)
         if decision.must_desensitize:
             card = build_desensitizer(privacy_config=priv).desensitize_text(card)
-        url = ctx.config.qwen4.base_url.rstrip("/") + "/embeddings"
+        embed_base = (ai_cfg.embedding_base_url or ai_cfg.base_url).rstrip("/")
+        embed_key = ai_cfg.embedding_api_key or ai_cfg.api_key
+        url = embed_base + "/embeddings"
         headers = {
-            "Authorization": f"Bearer {ctx.config.qwen4.api_key}",
+            "Authorization": f"Bearer {embed_key}",
             "Content-Type": "application/json",
         }
         body = {
-            "model": ctx.config.qwen4.embedding_model,
+            "model": ai_cfg.embedding_model,
             "input": card,
         }
 
@@ -308,11 +378,19 @@ class Qwen4EmbedderPlugin:
                 url,
                 json=body,
                 headers=headers,
-                timeout=ctx.config.qwen4.timeout_seconds,
+                timeout=ai_cfg.timeout_seconds,
             )
         else:
-            with httpx.Client(timeout=ctx.config.qwen4.timeout_seconds) as client:
+            with build_ai_http_client(ai_cfg, for_embeddings=True) as client:
                 resp = client.post(url, json=body, headers=headers)
+        if resp.status_code in {404, 501}:
+            return ExtractionResult(
+                skipped=True,
+                skip_reason=(
+                    f"Embeddings endpoint unsupported at {url} (HTTP {resp.status_code}); "
+                    "configure `ai.embedding_base_url` or set `ai.embedding_enabled: false`."
+                ),
+            )
         resp.raise_for_status()
 
         data = resp.json()

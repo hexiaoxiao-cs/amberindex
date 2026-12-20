@@ -35,6 +35,21 @@ def build_default_source_registry(
             policy=policy,
         )
     )
+    for nas_vol in config.nas_volumes:
+        vol_root = (volume_roots or {}).get(nas_vol.volume_id, nas_vol.path)
+        registry.register(
+            PosixDirectorySource(
+                name=nas_vol.name,
+                volume_id=nas_vol.volume_id,
+                root_dir=vol_root,
+                store=store,
+                config=config,
+                policy=policy,
+                default_pair_id=nas_vol.default_pair_id,
+                exclude_dir_names=nas_vol.exclude_dirs,
+                label=nas_vol.label,
+            )
+        )
     registry.register(
         ImmichSource(
             store=store,

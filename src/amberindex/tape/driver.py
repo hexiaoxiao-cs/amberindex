@@ -133,12 +133,31 @@ class RealLtoDriver:
         sd_config_path: str | Path = Path("/etc/bareos/bareos-sd.d"),
         track1_label_regex: str = _DEFAULT_TRACK1_LABEL_REGEX,
         track1_engine: Literal["bareos", "bacula"] = "bareos",
+        bconsole_config_path: str | Path | None = None,
     ) -> None:
         self._timeout = command_timeout
         self._copy_job_timeout = copy_job_timeout
         self._sd_config_path = Path(sd_config_path)
         self._track1_label_re = re.compile(track1_label_regex)
         self._track1_engine: Literal["bareos", "bacula"] = track1_engine
+        self._bconsole_config_path = (
+            Path(bconsole_config_path) if bconsole_config_path is not None else None
+        )
+
+    def _bconsole_cmd(self) -> list[str]:
+        """Build `bconsole` argv, validating `0600` perms on restricted console config."""
+        if self._bconsole_config_path is None:
+            return ["bconsole"]
+        cfg = self._bconsole_config_path
+        if not cfg.is_file():
+            raise TapeDriverError(f"Restricted bconsole config file not found: {cfg}")
+        mode = cfg.stat().st_mode & 0o777
+        if mode & 0o077:
+            raise TapeDriverError(
+                f"bconsole config {cfg} has overly broad permissions ({oct(mode)}); "
+                "run `chmod 0600` to protect restricted Bareos Console credentials."
+            )
+        return ["bconsole", "-c", str(cfg)]
 
     def _run(
         self,
@@ -207,7 +226,7 @@ class RealLtoDriver:
     def track1_unmount(self, storage_name: str) -> None:
         safe_storage = _validate_bconsole_token(storage_name, field_name="storage_name")
         self._run(
-            ["bconsole"],
+            self._bconsole_cmd(),
             input_text=f"unmount storage={safe_storage}\nquit\n",
             check=False,
             timeout=60,
@@ -219,8 +238,9 @@ class RealLtoDriver:
         """Mount storage in Bareos/Bacula, trigger Copy Job, and wait synchronously for finish."""
         safe_storage = _validate_bconsole_token(storage_name, field_name="storage_name")
         safe_job = _validate_bconsole_token(copy_job, field_name="copy_job")
+        bcmd = self._bconsole_cmd()
         run_proc = self._run(
-            ["bconsole"],
+            bcmd,
             input_text=f"mount storage={safe_storage}\nrun job={safe_job} yes\nquit\n",
             timeout=120,
         )
@@ -236,7 +256,7 @@ class RealLtoDriver:
             )
         job_id = match.group(1)
         wait_proc = self._run(
-            ["bconsole"],
+            bcmd,
             input_text=f"wait jobid={job_id}\nlist jobid={job_id}\nquit\n",
             timeout=self._copy_job_timeout,
         )

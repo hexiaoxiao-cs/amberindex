@@ -175,9 +175,20 @@ class Qwen4Config(BaseModel):
     embedding_model: str = "qwen4-embed-local"
     embedding_dimensions: int = Field(default=1536, ge=1)
     timeout_seconds: float = Field(default=120.0, gt=0)
-    max_tokens: int = Field(default=1024, ge=1)
+    max_tokens: int = Field(default=2048, ge=1)
     locality: EndpointLocality = "local"
     allow_non_private_endpoints: bool = False
+    # Optional pinned CA/self-signed TLS cert file for LAN HTTPS inference servers
+    ca_cert_file: Path | None = None
+    # Bypass HTTP_PROXY/HTTPS_PROXY by default so local/LAN calls never hit corporate/system proxy
+    trust_env: bool = False
+    # Reasoning effort for reasoning-capable VLMs (e.g. Qwen 4); keeps JSON responses fast & intact
+    reasoning_effort: Literal["low", "medium", "high", "xhigh"] | None = "low"
+    # Optional dedicated/toggleable embeddings server (some VLM servers lack /embeddings)
+    embedding_enabled: bool = True
+    embedding_base_url: str | None = None
+    embedding_api_key: str | None = None
+    embedding_ca_cert_file: Path | None = None
 
     @model_validator(mode="after")
     def _enforce_local_endpoint(self) -> Qwen4Config:
@@ -187,6 +198,13 @@ class Qwen4Config(BaseModel):
             self.locality,
             allow_non_private=self.allow_non_private_endpoints,
         )
+        if self.embedding_base_url:
+            _validate_endpoint_locality(
+                "qwen4.embedding_base_url",
+                self.embedding_base_url,
+                self.locality,
+                allow_non_private=self.allow_non_private_endpoints,
+            )
         return self
 
 
@@ -221,6 +239,11 @@ class TapeConfig(BaseModel):
     track1_label_regex: str = r"\b((?:BAR|BAC|BAREOS)-\d{3,})\b"
     track1_disk_pool: str | None = "DiskPool"
     encrypt_track1_tapes: bool = False
+    # 'readonly_notify': hands-off when a Bareos tape is inserted (safest, notify only)
+    # 'auto_copy': run configured Track 1 Copy Job using restricted `bconsole_config_path`
+    track1_mode: Literal["auto_copy", "readonly_notify"] = "auto_copy"
+    # Optional dedicated restricted bconsole config (chmod 0600, Console ACL restricted)
+    bconsole_config_path: Path | None = None
     # Deprecated alias preserved for compatibility with older Bacula configs
     bacula_storage_name: str | None = None
 
@@ -352,6 +375,35 @@ class WebConfig(BaseModel):
     read_only_mode: bool = False
 
 
+class NasVolumeConfig(BaseModel):
+    """Additional read-only NAS share/disk volume registered for Universal Search."""
+
+    name: str
+    volume_id: str
+    path: Path
+    label: str = ""
+    exclude_dirs: list[str] = Field(default_factory=list)
+    default_pair_id: str = "ARC-001"
+
+
+class BareosSyncConfig(BaseModel):
+    """Strictly read-only Bareos PostgreSQL catalog file-hash -> tape volume sync settings."""
+
+    enabled: bool = False
+    catalog_dsn: str | None = None
+    tape_media_types: list[str] = Field(
+        default_factory=lambda: ["LTO-9", "LTO-8", "LTO-7", "LTO-6", "LTO", "Tape"]
+    )
+    tape_pool_names: list[str] = Field(
+        default_factory=lambda: ["TapePool", "OffsiteTape", "FullTape"]
+    )
+    # Map Bareos client name -> mount prefix stripped for fallback path matching
+    client_path_prefixes: dict[str, str] = Field(default_factory=dict)
+    # When True, SHA-256 files existing only on Bareos tapes (deleted from NAS) stay searchable
+    index_offline_files: bool = True
+    sync_batch_limit: int = Field(default=50_000, ge=1)
+
+
 class AmberindexConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -364,6 +416,8 @@ class AmberindexConfig(BaseModel):
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
     privacy: PrivacyRuntimeConfig = Field(default_factory=PrivacyRuntimeConfig)
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
+    bareos: BareosSyncConfig = Field(default_factory=BareosSyncConfig)
+    nas_volumes: list[NasVolumeConfig] = Field(default_factory=list)
     web: WebConfig = Field(default_factory=WebConfig)
 
     @model_validator(mode="before")
