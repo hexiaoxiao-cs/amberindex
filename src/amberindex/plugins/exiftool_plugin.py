@@ -86,8 +86,13 @@ class ExifToolPlugin:
         return dict(results[0]) if results else {}
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
-        if ctx.privacy_tier < PrivacyTier.TIER1_METADATA_ONLY:
-            return ExtractionResult(skipped=True, skip_reason="Tier 0 privacy blacklist")
+        decision = ctx.policy.evaluate_endpoint(
+            ctx.privacy_tier,
+            locality="local",
+            allow_sensitive_on_local=ctx.config.privacy.allow_sensitive_on_local,
+        )
+        if not decision.allowed:
+            return ExtractionResult(skipped=True, skip_reason=decision.reason)
         if not mime_matches(ctx.mime_type, self.mime_prefixes):
             return ExtractionResult(skipped=True, skip_reason=f"Unsupported mime {ctx.mime_type}")
         if ctx.source_path is None or not ctx.source_path.is_file():

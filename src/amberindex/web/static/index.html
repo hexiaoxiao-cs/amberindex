@@ -154,14 +154,22 @@
       <div id="volumes-grid" class="volumes-grid"></div>
     </section>
 
-    <!-- TAB 4: PRIVACY POLICY DRY-RUN TESTER -->
+    <!-- TAB 4: PRIVACY POLICY & LOCAL/REMOTE DESENSITIZATION -->
     <section id="tab-policy" class="tab-panel">
       <div class="section-header">
-        <h2>Default-Deny Privacy Policy Tester</h2>
-        <span class="muted small">Evaluation order: Tier 0 Blacklist &gt; Tier 2 Allowlist &gt; Tier 1 Default</span>
+        <h2>Configured Endpoint Locality (Local vs. Remote)</h2>
+        <span class="muted small">Local processors may handle full data; all Remote endpoints enforce outbound desensitization</span>
+      </div>
+      <div class="card" style="margin-bottom:18px;">
+        <div id="endpoints-locality-panel"></div>
       </div>
 
-      <div class="card">
+      <div class="section-header">
+        <h2>Path Privacy Classifier Dry-Run</h2>
+        <span class="muted small">Evaluation order: Tier 0 Sensitive &gt; Tier 2 Allowlist &gt; Tier 1 Default</span>
+      </div>
+
+      <div class="card" style="margin-bottom:18px;">
         <form id="policy-form" class="policy-form">
           <div class="form-row">
             <div class="field grow">
@@ -190,6 +198,23 @@
           </div>
         </form>
         <div id="policy-result" class="policy-result"></div>
+      </div>
+
+      <div class="section-header">
+        <h2>Remote Outbound Desensitization Sandbox</h2>
+        <span class="muted small">Preview automatic PII &amp; secret redaction applied to every `locality: remote` endpoint</span>
+      </div>
+      <div class="card">
+        <form id="desensitize-form" class="policy-form">
+          <div class="field">
+            <label for="desensitize-input">Sample Text (SSN, ID, email, phone, API key, password)</label>
+            <textarea id="desensitize-input" rows="4" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:10px;font-family:var(--font-mono);font-size:12px;">Tax return for alice@example.com, SSN 123-45-6789, phone 555-867-5309, API key sk-proj-abcdefghijklmnopqrstuvwx, password=MySuperSecret123</textarea>
+          </div>
+          <div style="margin-top:10px;">
+            <button type="submit" class="btn btn-primary btn-sm">Preview Remote Redaction</button>
+          </div>
+        </form>
+        <div id="desensitize-result" class="policy-result"></div>
       </div>
     </section>
   </main>

@@ -16,6 +16,7 @@ from rich.table import Table
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
+from amberindex.desensitize import build_desensitizer
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.packer import stage_path
 from amberindex.policy import PrivacyPolicy, load_policy
@@ -106,7 +107,11 @@ def _get_runtime(config_path: Path | None = None):
                 "bacula" if cfg.tape.track1_engine == "bacula" else "bareos"
             ),
         ),
-        notifier=NtfyNotifier(cfg.ntfy),
+        notifier=NtfyNotifier(
+            cfg.ntfy,
+            desensitize_remote=cfg.privacy.desensitize_remote_requests,
+            custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+        ),
         volume_roots={
             "NAS-HOT": cfg.paths.nas_hot_root,
             "STAGING": cfg.paths.staging_root,
@@ -132,6 +137,9 @@ def _format_bytes(num_bytes: int | None) -> str:
 
 def _embed_query_via_qwen4(cfg: AmberindexConfig, query: str) -> list[float] | None:
     try:
+        q_text = query
+        if cfg.qwen4.locality == "remote" and cfg.privacy.desensitize_remote_requests:
+            q_text = build_desensitizer(cfg.privacy.custom_redact_patterns).desensitize_text(q_text)
         url = cfg.qwen4.base_url.rstrip("/") + "/embeddings"
         headers = {
             "Authorization": f"Bearer {cfg.qwen4.api_key}",
@@ -140,7 +148,7 @@ def _embed_query_via_qwen4(cfg: AmberindexConfig, query: str) -> list[float] | N
         with httpx.Client(timeout=cfg.qwen4.timeout_seconds) as client:
             resp = client.post(
                 url,
-                json={"model": cfg.qwen4.embedding_model, "input": query},
+                json={"model": cfg.qwen4.embedding_model, "input": q_text},
                 headers=headers,
             )
             resp.raise_for_status()
@@ -283,6 +291,9 @@ def scan(
             rt.policy,
             artifacts_root=rt.config.paths.artifacts_root,
             chunk_size=rt.config.worker.scanner_chunk_bytes,
+            allow_sensitive_on_local=rt.config.privacy.allow_sensitive_on_local,
+            tika_locality=rt.config.tika.locality,
+            remote_tier0_policy=rt.config.privacy.remote_tier0_policy,
         )
         stats = scanner.scan_volume(volume_id=vol_id, root_dir=scan_root, tier=tier)
         console.print(
@@ -324,6 +335,9 @@ def stage(
             tar_target_max_bytes=cfg.tape.tar_target_max_gb * 1024 * 1024 * 1024,
             circuit_breaker_flag_file=cfg.paths.circuit_breaker_flag_file,
             rel_base=cfg.paths.nas_hot_root,
+            allow_sensitive_on_local=cfg.privacy.allow_sensitive_on_local,
+            tika_locality=cfg.tika.locality,
+            remote_tier0_policy=cfg.privacy.remote_tier0_policy,
         )
         console.print(
             f"[green]Staged {result.batch_id}[/green] -> pair={result.pair_id}, "
@@ -364,13 +378,30 @@ def search(
         query_vec: list[float] | None = None
         if hybrid:
             if rt.embed_query_fn is not None:
-                query_vec = rt.embed_query_fn(query)
+                q_embed = query
+                if (
+                    rt.config.qwen4.locality == "remote"
+                    and rt.config.privacy.desensitize_remote_requests
+                ):
+                    q_embed = build_desensitizer(
+                        rt.config.privacy.custom_redact_patterns
+                    ).desensitize_text(q_embed)
+                query_vec = rt.embed_query_fn(q_embed)
             else:
                 query_vec = _embed_query_via_qwen4(rt.config, query)
 
+        search_query = query
+        if (
+            rt.config.meilisearch.locality == "remote"
+            and rt.config.privacy.desensitize_remote_requests
+        ):
+            search_query = build_desensitizer(
+                rt.config.privacy.custom_redact_patterns
+            ).desensitize_text(search_query)
+
         hits = rt.search_client.search(
             rt.config.meilisearch.index_name,
-            query,
+            search_query,
             filters=filters or None,
             vector=query_vec,
             hybrid=hybrid and query_vec is not None,
@@ -715,11 +746,15 @@ def policy_check(
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Dry-run `policy.yaml` against a path and print resulting Privacy Tier (0/1/2)."""
+    cfg_for_endpoints: AmberindexConfig | None = None
+    pol_for_endpoints: PrivacyPolicy
     if policy_file is not None:
-        pol = load_policy(policy_file)
-        decision = pol.classify(path, mime_type=mime, is_dir=is_dir)
+        pol_for_endpoints = load_policy(policy_file)
+        decision = pol_for_endpoints.classify(path, mime_type=mime, is_dir=is_dir)
     else:
         with _get_runtime(config) as rt:
+            cfg_for_endpoints = rt.config
+            pol_for_endpoints = rt.policy
             decision = rt.policy.classify(
                 path, mime_type=mime, root=rt.config.paths.nas_hot_root, is_dir=is_dir
             )
@@ -728,10 +763,43 @@ def policy_check(
     console.print(f"[bold]Matched Rule:[/bold] {decision.matched_rule} ({decision.rule_kind})")
     console.print(f"[bold]Reason:[/bold] {decision.reason}")
     console.print(
-        f"[bold]Capabilities:[/bold] Stage1={decision.allows_stage1} "
+        f"[bold]Static Policy Capabilities:[/bold] Stage1={decision.allows_stage1} "
         f"Stage2_AI={decision.allows_stage2_ai} "
         f"MeiliContent={decision.allows_meilisearch_content}"
     )
+    if cfg_for_endpoints is not None:
+        priv = cfg_for_endpoints.privacy
+        ep_table = Table(title="Locality-Aware Endpoint Decisions")
+        ep_table.add_column("Endpoint")
+        ep_table.add_column("Locality")
+        ep_table.add_column("Allowed")
+        ep_table.add_column("Desensitize")
+        ep_table.add_column("Reason")
+        endpoints: list[tuple[str, str, bool]] = [
+            ("exiftool/proxy", "local", False),
+            ("tika", cfg_for_endpoints.tika.locality, False),
+            ("qwen4", cfg_for_endpoints.qwen4.locality, True),
+            ("meilisearch", cfg_for_endpoints.meilisearch.locality, False),
+            ("web", cfg_for_endpoints.web.locality, False),
+        ]
+        for ep_name, ep_loc, req_t2 in endpoints:
+            loc_lit = "remote" if ep_loc == "remote" else "local"
+            ep_dec = pol_for_endpoints.evaluate_endpoint(
+                decision.tier,
+                locality=loc_lit,
+                requires_tier2=req_t2,
+                allow_sensitive_on_local=priv.allow_sensitive_on_local,
+                desensitize_remote_requests=priv.desensitize_remote_requests,
+                remote_tier0_policy=priv.remote_tier0_policy,
+            )
+            ep_table.add_row(
+                ep_name,
+                loc_lit.upper(),
+                "yes" if ep_dec.allowed else "no",
+                "yes" if ep_dec.must_desensitize else "no",
+                ep_dec.reason,
+            )
+        console.print(ep_table)
 
 
 @app.command()
@@ -748,6 +816,11 @@ def reindex(
             rt.search_client,
             index_name=rt.config.meilisearch.index_name,
             embedding_dimensions=rt.config.meilisearch.embedding_dimensions,
+            locality=rt.config.meilisearch.locality,
+            allow_sensitive_on_local=rt.config.privacy.allow_sensitive_on_local,
+            desensitize_remote_requests=rt.config.privacy.desensitize_remote_requests,
+            remote_tier0_policy=rt.config.privacy.remote_tier0_policy,
+            custom_redact_patterns=rt.config.privacy.custom_redact_patterns,
         )
         count = projector.reindex_all(full=full)
         console.print(

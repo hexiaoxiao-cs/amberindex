@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
+from amberindex.desensitize import DesensitizationReport, build_desensitizer
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.policy import PrivacyPolicy, PrivacyTier, load_policy
 from amberindex.projector import MeilisearchAdapter, MeilisearchProjector, SearchIndexClient
@@ -43,6 +44,10 @@ class PolicyCheckRequest(BaseModel):
     path: str
     mime_type: str | None = None
     is_dir: bool = False
+
+
+class DesensitizePreviewRequest(BaseModel):
+    text: str
 
 
 class ScanActionRequest(BaseModel):
@@ -142,7 +147,11 @@ def create_app(
             policy=policy,
             store=PostgresCatalogStore(db),
             search_client=MeilisearchAdapter(cfg.meilisearch.url, cfg.meilisearch.api_key),
-            notifier=NtfyNotifier(cfg.ntfy),
+            notifier=NtfyNotifier(
+                cfg.ntfy,
+                desensitize_remote=cfg.privacy.desensitize_remote_requests,
+                custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+            ),
             volume_roots={
                 "NAS-HOT": cfg.paths.nas_hot_root,
                 "STAGING": cfg.paths.staging_root,
@@ -310,6 +319,28 @@ def create_app(
             "abort_flag_active": cfg.paths.abort_flag_file.exists(),
         }
 
+    def _can_expose_tier0(svc: WebServices) -> bool:
+        return (
+            svc.config.web.locality == "local"
+            and svc.config.privacy.allow_sensitive_on_local
+        )
+
+    def _must_desensitize_web(svc: WebServices) -> bool:
+        return (
+            svc.config.web.locality == "remote"
+            and svc.config.privacy.desensitize_remote_requests
+        )
+
+    def _embed_query_with_locality(svc: WebServices, query: str) -> list[float] | None:
+        q_text = query
+        if svc.config.qwen4.locality == "remote" and svc.config.privacy.desensitize_remote_requests:
+            q_text = build_desensitizer(
+                svc.config.privacy.custom_redact_patterns
+            ).desensitize_text(q_text)
+        if svc.embed_query_fn is not None:
+            return svc.embed_query_fn(q_text)
+        return _embed_query_local(svc.config, q_text)
+
     @app.get("/api/search")
     def api_search(
         q: str = Query(default="", max_length=500),
@@ -334,22 +365,35 @@ def create_app(
         query_vec: list[float] | None = None
         used_hybrid = False
         if hybrid and q.strip():
-            if svc.embed_query_fn is not None:
-                query_vec = svc.embed_query_fn(q)
-            else:
-                query_vec = _embed_query_local(svc.config, q)
+            query_vec = _embed_query_with_locality(svc, q)
             used_hybrid = query_vec is not None
+
+        search_q = q
+        if (
+            svc.config.meilisearch.locality == "remote"
+            and svc.config.privacy.desensitize_remote_requests
+        ):
+            search_q = build_desensitizer(
+                svc.config.privacy.custom_redact_patterns
+            ).desensitize_text(q)
 
         hits = svc.search_client.search(
             svc.config.meilisearch.index_name,
-            q,
+            search_q,
             filters=filters or None,
             vector=query_vec,
             hybrid=used_hybrid,
             limit=limit,
         )
 
-        # Enrich hits live from PostgreSQL SoT and strictly enforce Tier 0 zero-leakage!
+        allow_tier0 = _can_expose_tier0(svc)
+        desensitizer = (
+            build_desensitizer(svc.config.privacy.custom_redact_patterns)
+            if _must_desensitize_web(svc)
+            else None
+        )
+
+        # Enrich hits live from PostgreSQL SoT and apply locality-aware Tier 0 rules
         enriched_hits: list[dict[str, Any]] = []
         for hit in hits:
             sha = str(hit["id"])
@@ -390,7 +434,7 @@ def create_app(
                 "taken_year": None,
             }
 
-            if ptier > PrivacyTier.TIER0_BLACKLIST:
+            if ptier > PrivacyTier.TIER0_BLACKLIST or allow_tier0:
                 artifacts = svc.store.list_artifacts(sha)
                 thumb_type = _pick_thumbnail_artifact(artifacts)
                 if thumb_type is not None:
@@ -399,6 +443,9 @@ def create_app(
                 item["summary"] = hit.get("summary")
                 item["tags"] = list(hit.get("tags") or [])
                 item["taken_year"] = hit.get("taken_year")
+
+            if desensitizer is not None:
+                item = desensitizer.desensitize_payload(item)
 
             enriched_hits.append(item)
 
@@ -464,12 +511,13 @@ def create_app(
             for r in svc.store.list_relations(sha256)
         ]
 
-        # Enforce Invariant 5: Tier 0 NEVER exposes artifacts, enrichments, or embeddings!
+        # Locality-aware Tier 0 gate: local Web UI may show local-processed Tier 0 when
+        # `allow_sensitive_on_local=True`; remote Web UI or strict lockdown strips Tier 0.
         artifacts: list[dict[str, Any]] = []
         enrichments: list[dict[str, Any]] = []
         has_embedding = False
 
-        if ptier > PrivacyTier.TIER0_BLACKLIST:
+        if ptier > PrivacyTier.TIER0_BLACKLIST or _can_expose_tier0(svc):
             for art in svc.store.list_artifacts(sha256):
                 atype = str(art["artifact_type"])
                 artifacts.append(
@@ -495,7 +543,7 @@ def create_app(
                 )
             has_embedding = len(svc.store.list_embeddings(sha256)) > 0
 
-        return {
+        payload_out: dict[str, Any] = {
             "object": {
                 "sha256": sha256,
                 "size_bytes": int(obj["size_bytes"]),
@@ -503,6 +551,7 @@ def create_app(
                 "privacy_tier": int(ptier),
                 "privacy_tier_name": ptier.name,
                 "first_seen_at": _iso(obj.get("first_seen_at")),
+                "local_sensitive_visible": _can_expose_tier0(svc),
             },
             "locations": locations,
             "relations": relations,
@@ -511,6 +560,11 @@ def create_app(
             "has_embedding": has_embedding,
             "restore_commands": restore_commands,
         }
+        if _must_desensitize_web(svc):
+            payload_out = build_desensitizer(
+                svc.config.privacy.custom_redact_patterns
+            ).desensitize_payload(payload_out)
+        return payload_out
 
     @app.get("/api/artifacts/{sha256}/{artifact_type}")
     def api_artifact_file(sha256: str, artifact_type: str) -> FileResponse:
@@ -519,8 +573,11 @@ def create_app(
         if obj is None:
             raise HTTPException(status_code=404, detail="Object not found")
 
-        # Hard Invariant 5 gate: Tier 0 NEVER serves proxy artifacts
-        if PrivacyTier(int(obj["privacy_tier"])) == PrivacyTier.TIER0_BLACKLIST:
+        # Block Tier 0 artifacts whenever Web UI is remote OR `allow_sensitive_on_local=False`
+        if (
+            PrivacyTier(int(obj["privacy_tier"])) == PrivacyTier.TIER0_BLACKLIST
+            and not _can_expose_tier0(svc)
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="Artifacts are strictly forbidden for Tier 0 blacklisted objects.",
@@ -608,18 +665,141 @@ def create_app(
             )
         return {"batches": items}
 
+    @app.get("/api/privacy/endpoints")
+    def api_privacy_endpoints() -> dict[str, Any]:
+        svc = _svc()
+        cfg = svc.config
+        priv = cfg.privacy
+        endpoints = [
+            {
+                "name": "ExifTool",
+                "target": "local subprocess",
+                "locality": "local",
+                "desensitize_outbound": False,
+                "sensitive_tier0": "allow" if priv.allow_sensitive_on_local else "block",
+            },
+            {
+                "name": "Proxy Generator",
+                "target": "local Pillow/FFmpeg",
+                "locality": "local",
+                "desensitize_outbound": False,
+                "sensitive_tier0": "allow" if priv.allow_sensitive_on_local else "block",
+            },
+            {
+                "name": "Apache Tika",
+                "target": cfg.tika.url,
+                "locality": cfg.tika.locality,
+                "desensitize_outbound": (
+                    cfg.tika.locality == "remote" and priv.desensitize_remote_requests
+                ),
+                "sensitive_tier0": (
+                    ("allow" if priv.allow_sensitive_on_local else "block")
+                    if cfg.tika.locality == "local"
+                    else priv.remote_tier0_policy
+                ),
+            },
+            {
+                "name": "Qwen 4 AI / Embeddings",
+                "target": cfg.qwen4.base_url,
+                "locality": cfg.qwen4.locality,
+                "desensitize_outbound": (
+                    cfg.qwen4.locality == "remote" and priv.desensitize_remote_requests
+                ),
+                "sensitive_tier0": (
+                    ("allow" if priv.allow_sensitive_on_local else "block")
+                    if cfg.qwen4.locality == "local"
+                    else priv.remote_tier0_policy
+                ),
+            },
+            {
+                "name": "Meilisearch",
+                "target": cfg.meilisearch.url,
+                "locality": cfg.meilisearch.locality,
+                "desensitize_outbound": (
+                    cfg.meilisearch.locality == "remote" and priv.desensitize_remote_requests
+                ),
+                "sensitive_tier0": (
+                    ("allow" if priv.allow_sensitive_on_local else "block")
+                    if cfg.meilisearch.locality == "local"
+                    else priv.remote_tier0_policy
+                ),
+            },
+            {
+                "name": "ntfy Notifications",
+                "target": cfg.ntfy.url,
+                "locality": cfg.ntfy.locality,
+                "desensitize_outbound": (
+                    cfg.ntfy.locality == "remote" and priv.desensitize_remote_requests
+                ),
+                "sensitive_tier0": "allow" if cfg.ntfy.locality == "local" else "desensitize",
+            },
+            {
+                "name": "Web UI",
+                "target": f"http://{cfg.web.host}:{cfg.web.port}",
+                "locality": cfg.web.locality,
+                "desensitize_outbound": (
+                    cfg.web.locality == "remote" and priv.desensitize_remote_requests
+                ),
+                "sensitive_tier0": (
+                    ("allow" if priv.allow_sensitive_on_local else "block")
+                    if cfg.web.locality == "local"
+                    else "block"
+                ),
+            },
+        ]
+        return {
+            "privacy": {
+                "allow_sensitive_on_local": priv.allow_sensitive_on_local,
+                "desensitize_remote_requests": priv.desensitize_remote_requests,
+                "remote_tier0_policy": priv.remote_tier0_policy,
+                "custom_redact_patterns_count": len(priv.custom_redact_patterns),
+            },
+            "endpoints": endpoints,
+        }
+
+    @app.post("/api/privacy/desensitize")
+    def api_privacy_desensitize(req: DesensitizePreviewRequest) -> dict[str, Any]:
+        svc = _svc()
+        report = DesensitizationReport()
+        desensitizer = build_desensitizer(svc.config.privacy.custom_redact_patterns)
+        redacted = desensitizer.desensitize_text(req.text, report=report)
+        return {
+            "original_length": len(req.text),
+            "desensitized_text": redacted,
+            "redaction_counts": dict(report.counts),
+            "total_redactions": report.total_redactions,
+        }
+
     @app.post("/api/policy/check")
     def api_policy_check(req: PolicyCheckRequest) -> dict[str, Any]:
         svc = _svc()
+        cfg = svc.config
+        priv = cfg.privacy
         try:
             decision = svc.policy.classify(
                 req.path,
                 mime_type=req.mime_type,
-                root=svc.config.paths.nas_hot_root,
+                root=cfg.paths.nas_hot_root,
                 is_dir=req.is_dir,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        def _cap_mode(locality: str, *, requires_tier2: bool = False) -> str:
+            loc = "remote" if locality == "remote" else "local"
+            d = svc.policy.evaluate_endpoint(
+                decision.tier,
+                locality=loc,
+                requires_tier2=requires_tier2,
+                allow_sensitive_on_local=priv.allow_sensitive_on_local,
+                desensitize_remote_requests=priv.desensitize_remote_requests,
+                remote_tier0_policy=priv.remote_tier0_policy,
+            )
+            if not d.allowed:
+                return "deny"
+            if d.must_desensitize:
+                return "desensitize"
+            return "allow_local"
 
         return {
             "normalized_path": decision.normalized_path,
@@ -634,6 +814,13 @@ def create_app(
                 "proxy": decision.allows_proxy,
                 "stage2_ai": decision.allows_stage2_ai,
                 "meilisearch_content": decision.allows_meilisearch_content,
+            },
+            "endpoint_decisions": {
+                "exiftool": _cap_mode("local"),
+                "proxy": _cap_mode("local"),
+                "tika": _cap_mode(cfg.tika.locality),
+                "qwen4": _cap_mode(cfg.qwen4.locality, requires_tier2=True),
+                "meilisearch": _cap_mode(cfg.meilisearch.locality),
             },
         }
 
@@ -661,6 +848,9 @@ def create_app(
             svc.policy,
             artifacts_root=svc.config.paths.artifacts_root,
             chunk_size=svc.config.worker.scanner_chunk_bytes,
+            allow_sensitive_on_local=svc.config.privacy.allow_sensitive_on_local,
+            tika_locality=svc.config.tika.locality,
+            remote_tier0_policy=svc.config.privacy.remote_tier0_policy,
         )
         stats = scanner.scan_volume(
             volume_id=vol_id,
@@ -684,14 +874,20 @@ def create_app(
     @app.post("/api/actions/reindex")
     def api_action_reindex() -> dict[str, Any]:
         svc = _svc()
+        cfg = svc.config
         projector = MeilisearchProjector(
             svc.store,
             svc.search_client,
-            index_name=svc.config.meilisearch.index_name,
-            embedding_dimensions=svc.config.meilisearch.embedding_dimensions,
+            index_name=cfg.meilisearch.index_name,
+            embedding_dimensions=cfg.meilisearch.embedding_dimensions,
+            locality=cfg.meilisearch.locality,
+            allow_sensitive_on_local=cfg.privacy.allow_sensitive_on_local,
+            desensitize_remote_requests=cfg.privacy.desensitize_remote_requests,
+            remote_tier0_policy=cfg.privacy.remote_tier0_policy,
+            custom_redact_patterns=cfg.privacy.custom_redact_patterns,
         )
         count = projector.reindex_all(full=True)
-        return {"index_name": svc.config.meilisearch.index_name, "reindexed": count}
+        return {"index_name": cfg.meilisearch.index_name, "reindexed": count}
 
     @app.post("/api/actions/abort")
     def api_action_abort() -> dict[str, Any]:

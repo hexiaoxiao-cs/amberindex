@@ -21,7 +21,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
 
 
-def _build_test_client(tmp_path: Path):
+def _build_test_client(
+    tmp_path: Path,
+    *,
+    web_locality: str = "local",
+    allow_sensitive_on_local: bool = True,
+):
     cfg = AmberindexConfig()
     cfg.paths.nas_hot_root = tmp_path / "nas_hot"
     cfg.paths.staging_root = tmp_path / "staging"
@@ -29,6 +34,8 @@ def _build_test_client(tmp_path: Path):
     cfg.paths.abort_flag_file = tmp_path / "run" / "abort"
     cfg.paths.circuit_breaker_flag_file = tmp_path / "run" / "staging_paused"
     cfg.paths.policy_file = POLICY_PATH
+    cfg.web.locality = "remote" if web_locality == "remote" else "local"
+    cfg.privacy.allow_sensitive_on_local = allow_sensitive_on_local
     cfg.paths.nas_hot_root.mkdir(parents=True)
     cfg.paths.staging_root.mkdir(parents=True)
     cfg.paths.artifacts_root.mkdir(parents=True)
@@ -151,7 +158,13 @@ def _build_test_client(tmp_path: Path):
         "extracted_at": now,
     }
 
-    projector = MeilisearchProjector(store, meili, embedding_dimensions=4)
+    projector = MeilisearchProjector(
+        store,
+        meili,
+        embedding_dimensions=4,
+        locality=cfg.meilisearch.locality,
+        allow_sensitive_on_local=allow_sensitive_on_local and web_locality != "remote",
+    )
     projector.reindex_all(full=True)
 
     services = WebServices(
@@ -199,7 +212,10 @@ def test_web_ui_assets_health_status_and_volumes(tmp_path: Path) -> None:
 
 
 def test_web_search_object_inspector_and_tier0_zero_leakage(tmp_path: Path) -> None:
-    client, _, _, photo_sha, tax_sha = _build_test_client(tmp_path)
+    """When web is exposed remotely (or local sensitive is off), Tier 0 is strictly blocked."""
+    client, _, _, photo_sha, tax_sha = _build_test_client(
+        tmp_path, web_locality="remote", allow_sensitive_on_local=True
+    )
 
     # Search finds Tier 2 Kyoto photo with verified 2x cold copies + thumbnail URL
     r_search = client.get("/api/search", params={"q": "Kyoto", "tier": "cold"})
@@ -210,7 +226,7 @@ def test_web_search_object_inspector_and_tier0_zero_leakage(tmp_path: Path) -> N
     assert hits[0]["verified_cold_copies"] == 2
     assert hits[0]["thumbnail_url"] == f"/api/artifacts/{photo_sha}/thumb_webp"
 
-    # Search NEVER leaks Tier 0 secret text
+    # Search NEVER leaks Tier 0 secret text on remote endpoint
     assert client.get("/api/search", params={"q": "123-45-6789"}).json()["hits"] == []
 
     # Tier 2 object inspector returns full locations, offset, restore cmds, artifacts, enrichments
@@ -227,16 +243,72 @@ def test_web_search_object_inspector_and_tier0_zero_leakage(tmp_path: Path) -> N
     assert r_art.status_code == 200
     assert r_art.headers["content-type"] == "image/webp"
 
-    # Tier 0 object inspector STRICTLY omits artifacts & enrichments (Invariant 5!)
+    # Tier 0 object inspector STRICTLY omits artifacts & enrichments on remote Web UI
     detail0 = client.get(f"/api/objects/{tax_sha}").json()
     assert detail0["object"]["privacy_tier"] == 0
     assert detail0["artifacts"] == []
     assert detail0["enrichments"] == []
     assert detail0["has_embedding"] is False
 
-    # Tier 0 artifact endpoint returns HARD 403 Forbidden!
+    # Tier 0 artifact endpoint returns HARD 403 Forbidden on remote Web UI!
     r_art0 = client.get(f"/api/artifacts/{tax_sha}/thumb_webp")
     assert r_art0.status_code == 403
+
+
+def test_web_local_sensitive_access_and_privacy_endpoints(tmp_path: Path) -> None:
+    """Localhost Web UI (`web.locality=local` + `allow_sensitive_on_local=True`) can view Tier 0."""
+    client, _, _, _, tax_sha = _build_test_client(
+        tmp_path, web_locality="local", allow_sensitive_on_local=True
+    )
+
+    # Local Web UI is permitted to inspect local Tier 0 artifacts & enrichments
+    detail0 = client.get(f"/api/objects/{tax_sha}").json()
+    assert detail0["object"]["privacy_tier"] == 0
+    assert len(detail0["artifacts"]) == 1
+    assert len(detail0["enrichments"]) == 1
+    assert client.get(f"/api/artifacts/{tax_sha}/thumb_webp").status_code == 200
+
+    # Privacy endpoints matrix exposes all 7 configured processors/endpoints + runtime flags
+    ep_res = client.get("/api/privacy/endpoints")
+    assert ep_res.status_code == 200
+    ep_data = ep_res.json()
+    assert ep_data["privacy"]["allow_sensitive_on_local"] is True
+    assert ep_data["privacy"]["desensitize_remote_requests"] is True
+    assert {e["name"] for e in ep_data["endpoints"]} == {
+        "ExifTool",
+        "Proxy Generator",
+        "Apache Tika",
+        "Qwen 4 AI / Embeddings",
+        "Meilisearch",
+        "ntfy Notifications",
+        "Web UI",
+    }
+
+    # Interactive remote outbound desensitization preview redacts PII/secrets
+    des = client.post(
+        "/api/privacy/desensitize",
+        json={
+            "text": "Tax SSN 123-45-6789 email alice@example.com key sk-proj1234567890abcdef1234"
+        },
+    )
+    assert des.status_code == 200
+    body = des.json()
+    assert "123-45-6789" not in body["desensitized_text"]
+    assert "alice@example.com" not in body["desensitized_text"]
+    assert "sk-proj1234567890abcdef1234" not in body["desensitized_text"]
+    assert body["total_redactions"] >= 3
+    assert body["redaction_counts"]["ssn"] == 1
+    assert body["redaction_counts"]["email"] == 1
+
+    # Policy check returns locality-aware endpoint decisions
+    p0 = client.post(
+        "/api/policy/check",
+        json={"path": "tax/2026/w2.txt", "mime_type": "text/plain"},
+    ).json()
+    assert p0["tier"] == 0
+    assert p0["endpoint_decisions"]["tika"] == "allow_local"
+    assert p0["endpoint_decisions"]["qwen4"] == "allow_local"
+    assert p0["endpoint_decisions"]["meilisearch"] == "allow_local"
 
 
 def test_web_policy_checker_and_operations_endpoints(tmp_path: Path) -> None:

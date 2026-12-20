@@ -18,6 +18,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from amberindex.desensitize import Desensitizer, build_desensitizer
 from amberindex.plugins.base import ExtractionContext, ExtractionResult
 from amberindex.policy import PrivacyTier
 
@@ -68,24 +69,37 @@ def _encode_proxy_data_uri(proxy_path: Path) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def _build_metadata_prompt(ctx: ExtractionContext) -> str:
+def _build_metadata_prompt(
+    ctx: ExtractionContext, *, desensitizer: Desensitizer | None = None
+) -> str:
     exif = ctx.existing_enrichments.get("exiftool", {})
     tika = ctx.existing_enrichments.get("tika", {})
     text_snippet = str(tika.get("text_content", "") or "")[:4000]
 
-    info = {
+    info: dict[str, Any] = {
         "rel_path": ctx.rel_path,
         "mime_type": ctx.mime_type,
         "size_bytes": ctx.size_bytes,
         "exif": {
             k: exif.get(k)
-            for k in ("taken_at", "taken_year", "camera_make", "camera_model", "width", "height")
+            for k in (
+                "taken_at",
+                "taken_year",
+                "camera_make",
+                "camera_model",
+                "width",
+                "height",
+                "gps_latitude",
+                "gps_longitude",
+            )
             if exif.get(k) is not None
         },
         "tika_title": tika.get("title"),
         "tika_author": tika.get("author"),
         "tika_text_excerpt": text_snippet,
     }
+    if desensitizer is not None:
+        info = desensitizer.desensitize_payload(info)
     return "Analyze this archived item:\n" + json.dumps(info, ensure_ascii=False, indent=2)
 
 
@@ -109,23 +123,34 @@ class Qwen4UnderstandPlugin:
         return None
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
-        if not ctx.policy.allows_stage2_ai(ctx.privacy_tier):
-            return ExtractionResult(
-                skipped=True,
-                skip_reason=f"Stage 2 AI requires Tier 2 (got Tier {int(ctx.privacy_tier)})",
-            )
+        priv = ctx.config.privacy
+        decision = ctx.policy.evaluate_endpoint(
+            ctx.privacy_tier,
+            locality=ctx.config.qwen4.locality,
+            requires_tier2=True,
+            allow_sensitive_on_local=priv.allow_sensitive_on_local,
+            desensitize_remote_requests=priv.desensitize_remote_requests,
+            remote_tier0_policy=priv.remote_tier0_policy,
+        )
+        if not decision.allowed:
+            return ExtractionResult(skipped=True, skip_reason=decision.reason)
 
+        desensitizer = (
+            build_desensitizer(priv.custom_redact_patterns) if decision.must_desensitize else None
+        )
         user_content: list[dict[str, Any]] = [
-            {"type": "text", "text": _build_metadata_prompt(ctx)},
+            {"type": "text", "text": _build_metadata_prompt(ctx, desensitizer=desensitizer)},
         ]
-        proxy_path = self._select_visual_proxy(ctx)
-        if proxy_path is not None:
-            user_content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": _encode_proxy_data_uri(proxy_path)},
-                }
-            )
+        # Only attach visual proxy image if binary/image transit is permitted for this locality
+        if decision.allow_binary_or_images:
+            proxy_path = self._select_visual_proxy(ctx)
+            if proxy_path is not None:
+                user_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": _encode_proxy_data_uri(proxy_path)},
+                    }
+                )
 
         body = {
             "model": ctx.config.qwen4.vlm_model,
@@ -230,13 +255,21 @@ class Qwen4EmbedderPlugin:
         self._http_client = http_client
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
-        if not ctx.policy.allows_stage2_ai(ctx.privacy_tier):
-            return ExtractionResult(
-                skipped=True,
-                skip_reason=f"Embeddings require Tier 2 (got Tier {int(ctx.privacy_tier)})",
-            )
+        priv = ctx.config.privacy
+        decision = ctx.policy.evaluate_endpoint(
+            ctx.privacy_tier,
+            locality=ctx.config.qwen4.locality,
+            requires_tier2=True,
+            allow_sensitive_on_local=priv.allow_sensitive_on_local,
+            desensitize_remote_requests=priv.desensitize_remote_requests,
+            remote_tier0_policy=priv.remote_tier0_policy,
+        )
+        if not decision.allowed:
+            return ExtractionResult(skipped=True, skip_reason=decision.reason)
 
         card = build_semantic_card(ctx)
+        if decision.must_desensitize:
+            card = build_desensitizer(priv.custom_redact_patterns).desensitize_text(card)
         url = ctx.config.qwen4.base_url.rstrip("/") + "/embeddings"
         headers = {
             "Authorization": f"Bearer {ctx.config.qwen4.api_key}",

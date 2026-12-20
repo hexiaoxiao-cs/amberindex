@@ -88,6 +88,7 @@
     if (tabName === "search") runSearch();
     if (tabName === "dashboard") loadDashboard();
     if (tabName === "tapes") loadTapesAndBatches();
+    if (tabName === "policy") loadPrivacyEndpoints();
   }
 
   // --- Health & Volume Select ---
@@ -571,7 +572,76 @@
     }
   }
 
-  // --- Privacy Policy Tester ---
+  // --- Privacy Policy & Locality Matrix ---
+  async function loadPrivacyEndpoints() {
+    const el = document.getElementById("endpoints-locality-panel");
+    try {
+      const data = await apiFetch("/api/privacy/endpoints");
+      const priv = data.privacy;
+      const rows = data.endpoints
+        .map((ep) => {
+          const locPill = ep.locality === "local"
+            ? '<span class="pill pill-ok">LOCAL</span>'
+            : '<span class="pill pill-amber">REMOTE</span>';
+          const redactPill = ep.desensitize_outbound
+            ? '<span class="pill pill-amber">DESENSITIZED</span>'
+            : '<span class="pill pill-muted">RAW LOCAL</span>';
+          const t0Pill = ep.sensitive_tier0 === "allow"
+            ? '<span class="pill pill-ok">ALLOW (LOCAL)</span>'
+            : ep.sensitive_tier0 === "block"
+              ? '<span class="pill pill-danger">BLOCK</span>'
+              : `<span class="pill pill-amber">${escapeHtml(ep.sensitive_tier0.toUpperCase())}</span>`;
+          return `
+            <tr>
+              <td><strong>${escapeHtml(ep.name)}</strong></td>
+              <td class="mono small muted">${escapeHtml(ep.target)}</td>
+              <td>${locPill}</td>
+              <td>${redactPill}</td>
+              <td>${t0Pill}</td>
+            </tr>`;
+        })
+        .join("");
+
+      el.innerHTML = `
+        <div class="badge-row" style="margin-bottom:12px;">
+          <span class="pill ${priv.allow_sensitive_on_local ? "pill-ok" : "pill-danger"}">allow_sensitive_on_local: ${priv.allow_sensitive_on_local}</span>
+          <span class="pill ${priv.desensitize_remote_requests ? "pill-ok" : "pill-danger"}">desensitize_remote_requests: ${priv.desensitize_remote_requests}</span>
+          <span class="pill pill-sky">remote_tier0_policy: ${escapeHtml(priv.remote_tier0_policy)}</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Service / Processor</th><th>Target</th><th>Locality</th><th>Outbound Redaction</th><th>Tier 0 Policy</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+    } catch (err) {
+      el.innerHTML = `<div class="muted">Failed to load endpoint locality: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function runDesensitizePreview(textVal) {
+    const out = document.getElementById("desensitize-result");
+    try {
+      const res = await apiFetch("/api/privacy/desensitize", {
+        method: "POST",
+        body: JSON.stringify({ text: textVal }),
+      });
+      const badges = Object.entries(res.redaction_counts)
+        .map(([k, n]) => `<span class="pill pill-amber">${escapeHtml(k)}: ${n}</span>`)
+        .join("");
+      out.innerHTML = `
+        <div class="policy-verdict">
+          <div class="badge-row" style="margin-bottom:10px;">
+            <span class="pill pill-ok">Total Redactions: ${res.total_redactions}</span>
+            ${badges}
+          </div>
+          <pre class="text-box">${escapeHtml(res.desensitized_text)}</pre>
+        </div>`;
+    } catch (err) {
+      out.innerHTML = `<div class="policy-verdict"><span class="pill pill-danger">Error</span> ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
   async function runPolicyCheck(pathVal, mimeVal, isDir) {
     const out = document.getElementById("policy-result");
     try {
@@ -584,11 +654,21 @@
         }),
       });
 
-      const caps = Object.entries(res.capabilities)
-        .map(
-          ([k, ok]) =>
-            `<span class="pill ${ok ? "pill-ok" : "pill-danger"}">${ok ? "ALLOW" : "DENY"} · ${escapeHtml(k)}</span>`
-        )
+      const decisions = res.endpoint_decisions || {};
+      const caps = Object.entries(decisions)
+        .map(([k, mode]) => {
+          const cls = mode === "allow_local"
+            ? "pill-ok"
+            : mode === "desensitize"
+              ? "pill-amber"
+              : "pill-danger";
+          const label = mode === "allow_local"
+            ? "LOCAL ALLOW"
+            : mode === "desensitize"
+              ? "REMOTE DESENSITIZE"
+              : "DENY";
+          return `<span class="pill ${cls}">${label} · ${escapeHtml(k)}</span>`;
+        })
         .join("");
 
       out.innerHTML = `
@@ -714,6 +794,10 @@
         document.getElementById("policy-mime").value,
         document.getElementById("policy-isdir").checked
       );
+    });
+    document.getElementById("desensitize-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runDesensitizePreview(document.getElementById("desensitize-input").value);
     });
     document.querySelectorAll(".quick-examples .chip").forEach((chip) => {
       chip.addEventListener("click", () => {

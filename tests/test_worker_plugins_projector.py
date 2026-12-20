@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = REPO_ROOT / "deploy" / "config" / "policy.example.yaml"
 
 
-def _make_config(tmp_path: Path) -> AmberindexConfig:
+def _make_config(tmp_path: Path, *, allow_sensitive_on_local: bool = False) -> AmberindexConfig:
     cfg = AmberindexConfig()
     cfg.paths.nas_hot_root = tmp_path / "nas_hot"
     cfg.paths.staging_root = tmp_path / "staging"
@@ -36,6 +36,7 @@ def _make_config(tmp_path: Path) -> AmberindexConfig:
     cfg.qwen4.base_url = "http://qwen4.internal:8000/v1"
     cfg.qwen4.embedding_dimensions = 4
     cfg.meilisearch.embedding_dimensions = 4
+    cfg.privacy.allow_sensitive_on_local = allow_sensitive_on_local
     return cfg
 
 

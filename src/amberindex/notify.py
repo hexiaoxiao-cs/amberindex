@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 import httpx
 
 from amberindex.config import NtfyConfig
+from amberindex.desensitize import build_desensitizer
 
 Priority = Literal["min", "low", "default", "high", "urgent"]
 
@@ -41,10 +42,14 @@ class NtfyNotifier:
         *,
         http_client: httpx.Client | None = None,
         timeout_seconds: float = 10.0,
+        desensitize_remote: bool = True,
+        custom_redact_patterns: Sequence[str] = (),
     ) -> None:
         self.config = config
         self._http_client = http_client
         self._timeout = timeout_seconds
+        self._desensitize_remote = desensitize_remote
+        self._desensitizer = build_desensitizer(custom_redact_patterns)
 
     def send(
         self,
@@ -57,10 +62,17 @@ class NtfyNotifier:
         if not self.config.enabled:
             return
 
+        out_message = message
+        out_title = title
+        if self.config.locality == "remote" and self._desensitize_remote:
+            out_message = self._desensitizer.desensitize_text(out_message)
+            if out_title:
+                out_title = self._desensitizer.desensitize_text(out_title)
+
         url = f"{self.config.url.rstrip('/')}/{self.config.topic.lstrip('/')}"
         headers: dict[str, str] = {"Priority": priority}
-        if title:
-            headers["Title"] = title
+        if out_title:
+            headers["Title"] = out_title
         if tags:
             headers["Tags"] = ",".join(tags)
         if self.config.token:
@@ -68,11 +80,11 @@ class NtfyNotifier:
 
         if self._http_client is not None:
             resp = self._http_client.post(
-                url, content=message.encode("utf-8"), headers=headers, timeout=self._timeout
+                url, content=out_message.encode("utf-8"), headers=headers, timeout=self._timeout
             )
         else:
             with httpx.Client(timeout=self._timeout) as client:
-                resp = client.post(url, content=message.encode("utf-8"), headers=headers)
+                resp = client.post(url, content=out_message.encode("utf-8"), headers=headers)
         resp.raise_for_status()
 
 

@@ -129,6 +129,24 @@ class Worker:
             if not self.store.has_incomplete_stage1_jobs_for_batch(batch_id):
                 self.store.mark_batch_stage1_done(batch_id, True)
 
+    def _plugin_locality(self, plugin_name: str) -> Literal["local", "remote"]:
+        if plugin_name == "tika":
+            return self.config.tika.locality
+        if plugin_name in {"qwen4_understand", "embedder"}:
+            return self.config.qwen4.locality
+        return "local"
+
+    def _stage2_allowed_for_tier(self, tier: PrivacyTier) -> bool:
+        priv = self.config.privacy
+        return self.policy.evaluate_endpoint(
+            tier,
+            locality=self.config.qwen4.locality,
+            requires_tier2=True,
+            allow_sensitive_on_local=priv.allow_sensitive_on_local,
+            desensitize_remote_requests=priv.desensitize_remote_requests,
+            remote_tier0_policy=priv.remote_tier0_policy,
+        ).allowed
+
     def _advance_dag(self, sha256: str, stage: Literal[1, 2], plugin_name: str) -> None:
         obj = self.store.get_object(sha256)
         if obj is None:
@@ -138,8 +156,7 @@ class Worker:
         if stage == 1:
             if not self.store.has_incomplete_stage1_jobs_for_sha256(sha256):
                 self._refresh_batch_stage1_flags(sha256)
-                # Enqueue Stage 2 local AI ONLY for Tier 2 objects
-                if tier == PrivacyTier.TIER2_AI_ALLOWED:
+                if self._stage2_allowed_for_tier(tier):
                     self.store.enqueue_job(
                         sha256=sha256,
                         stage=2,
@@ -147,7 +164,7 @@ class Worker:
                     )
                 self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
         elif stage == 2:
-            if plugin_name == "qwen4_understand" and tier == PrivacyTier.TIER2_AI_ALLOWED:
+            if plugin_name == "qwen4_understand" and self._stage2_allowed_for_tier(tier):
                 self.store.enqueue_job(sha256=sha256, stage=2, plugin_name="embedder")
             self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
 
@@ -177,8 +194,18 @@ class Worker:
                 return True
 
             tier = PrivacyTier(obj["privacy_tier"])
-            # Non-negotiable defense-in-depth gate enforcing Invariant 5 (Strict Default-Deny)
-            if int(tier) < plugin.min_privacy_tier or tier == PrivacyTier.TIER0_BLACKLIST:
+            # Locality-aware privacy gate: local processors may process Tier 0 when
+            # `allow_sensitive_on_local=True`; remote endpoints enforce strict blocking/redaction.
+            priv = self.config.privacy
+            decision = self.policy.evaluate_endpoint(
+                tier,
+                locality=self._plugin_locality(plugin_name),
+                requires_tier2=(plugin.min_privacy_tier >= int(PrivacyTier.TIER2_AI_ALLOWED)),
+                allow_sensitive_on_local=priv.allow_sensitive_on_local,
+                desensitize_remote_requests=priv.desensitize_remote_requests,
+                remote_tier0_policy=priv.remote_tier0_policy,
+            )
+            if not decision.allowed:
                 self.store.complete_job(job_id, status="skipped")
                 self._advance_dag(sha256, stage, plugin_name)
                 return True

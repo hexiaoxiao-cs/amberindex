@@ -9,11 +9,13 @@ import ipaddress
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+EndpointLocality = Literal["local", "remote"]
 
 DEFAULT_CONFIG_SEARCH_PATHS: tuple[Path, ...] = (
     Path("amberindex.yaml"),
@@ -79,17 +81,51 @@ class DatabaseConfig(BaseModel):
         return self
 
 
+def _validate_endpoint_locality(
+    field_name: str,
+    url: str,
+    locality: EndpointLocality,
+    *,
+    allow_non_private: bool = False,
+) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{field_name} must be a valid http(s) URL, got: {url!r}")
+    if (
+        locality == "local"
+        and not allow_non_private
+        and not _is_private_or_local_host(parsed.hostname)
+    ):
+        raise ValueError(
+            f"{field_name} host {parsed.hostname!r} is not a private/local address, "
+            "so it cannot be configured with locality='local'. "
+            "Set locality='remote' to enable mandatory outbound desensitization."
+        )
+
+
 class MeilisearchConfig(BaseModel):
     url: str = "http://127.0.0.1:7700"
     api_key: str = ""
     index_name: str = "archive_files"
     embedding_dimensions: int = Field(default=1536, ge=1)
+    locality: EndpointLocality = "local"
+
+    @model_validator(mode="after")
+    def _check_locality(self) -> MeilisearchConfig:
+        _validate_endpoint_locality("meilisearch.url", self.url, self.locality)
+        return self
 
 
 class TikaConfig(BaseModel):
     url: str = "http://127.0.0.1:9998"
     timeout_seconds: float = Field(default=60.0, gt=0)
     skip_ocr: bool = True
+    locality: EndpointLocality = "local"
+
+    @model_validator(mode="after")
+    def _check_locality(self) -> TikaConfig:
+        _validate_endpoint_locality("tika.url", self.url, self.locality)
+        return self
 
 
 class Qwen4Config(BaseModel):
@@ -100,18 +136,17 @@ class Qwen4Config(BaseModel):
     embedding_dimensions: int = Field(default=1536, ge=1)
     timeout_seconds: float = Field(default=120.0, gt=0)
     max_tokens: int = Field(default=1024, ge=1)
+    locality: EndpointLocality = "local"
     allow_non_private_endpoints: bool = False
 
     @model_validator(mode="after")
     def _enforce_local_endpoint(self) -> Qwen4Config:
-        parsed = urlparse(self.base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError(f"qwen4.base_url must be a valid http(s) URL, got: {self.base_url!r}")
-        if not self.allow_non_private_endpoints and not _is_private_or_local_host(parsed.hostname):
-            raise ValueError(
-                f"qwen4.base_url host {parsed.hostname!r} is not a private/local address. "
-                "AmberIndex requires a locally hosted, network-isolated Qwen 4 endpoint."
-            )
+        _validate_endpoint_locality(
+            "qwen4.base_url",
+            self.base_url,
+            self.locality,
+            allow_non_private=self.allow_non_private_endpoints,
+        )
         return self
 
 
@@ -120,6 +155,12 @@ class NtfyConfig(BaseModel):
     topic: str = "amberindex-tape"
     token: str | None = None
     enabled: bool = True
+    locality: EndpointLocality = "local"
+
+    @model_validator(mode="after")
+    def _check_locality(self) -> NtfyConfig:
+        _validate_endpoint_locality("ntfy.url", self.url, self.locality)
+        return self
 
 
 class TapeConfig(BaseModel):
@@ -180,10 +221,26 @@ class WorkerConfig(BaseModel):
     scanner_chunk_bytes: int = Field(default=4 * 1024 * 1024, ge=4096)
 
 
+class PrivacyRuntimeConfig(BaseModel):
+    """Locality-aware privacy rules governing local vs. remote endpoint transit."""
+
+    # Local processors (`locality: local`) MAY process sensitive (Tier 0) files locally when True.
+    # Set to False for maximum lockdown where Tier 0 is skipped even by local extractors.
+    allow_sensitive_on_local: bool = True
+    # Mandatory desensitization (PII, secrets, GPS, sensitive path redaction) on ALL remote calls.
+    desensitize_remote_requests: bool = True
+    # How `locality: remote` endpoints handle Tier 0 files:
+    #   - 'block': never send Tier 0 files or metadata to remote endpoints (default, safest)
+    #   - 'desensitize_text_only': send strictly redacted text/metadata only (never media/files)
+    remote_tier0_policy: Literal["block", "desensitize_text_only"] = "block"
+    custom_redact_patterns: list[str] = Field(default_factory=list)
+
+
 class WebConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8080, ge=1, le=65535)
     title: str = "AmberIndex"
+    locality: EndpointLocality = "local"
 
 
 class AmberindexConfig(BaseModel):
@@ -196,6 +253,7 @@ class AmberindexConfig(BaseModel):
     tape: TapeConfig = Field(default_factory=TapeConfig)
     watermark: WatermarkConfig = Field(default_factory=WatermarkConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    privacy: PrivacyRuntimeConfig = Field(default_factory=PrivacyRuntimeConfig)
     web: WebConfig = Field(default_factory=WebConfig)
 
     @field_validator("paths", mode="before")

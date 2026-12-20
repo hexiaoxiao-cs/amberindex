@@ -53,6 +53,7 @@ def test_amberctl_full_end_to_end_smoke(tmp_path: Path) -> None:
     cfg.tape.stenc_key_file.write_bytes(b"MOCK-LTO9-AES256-KEY")
     cfg.qwen4.embedding_dimensions = 4
     cfg.meilisearch.embedding_dimensions = 4
+    cfg.privacy.allow_sensitive_on_local = False
 
     # Prepare NAS-HOT sample files (Tier 2 photo, Tier 2 note, Tier 0 tax secret)
     photo_file = cfg.paths.nas_hot_root / "photos" / "2026" / "fuji.jpg"
@@ -228,6 +229,7 @@ def test_amberctl_full_end_to_end_smoke(tmp_path: Path) -> None:
 
         r_secret = runner.invoke(app, ["search", "SSN-999-00-1234"])
         assert r_secret.exit_code == 0
+        assert "Search Results (0)" in r_secret.stdout
         assert tax_sha[:16] not in r_secret.stdout
 
         # 10. `amberctl locate`

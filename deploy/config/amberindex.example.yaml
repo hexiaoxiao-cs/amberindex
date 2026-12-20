@@ -26,14 +26,18 @@ meilisearch:
   api_key: change-me-at-least-16-bytes-master-key
   index_name: archive_files
   embedding_dimensions: 1536
+  # 'local' (this host/trusted LAN, full data allowed) or 'remote' (always desensitized)
+  locality: local
 
 tika:
   url: http://127.0.0.1:9998
   timeout_seconds: 60
   skip_ocr: true
+  locality: local
 
 qwen4:
-  # Must point to a locally hosted, network-isolated OpenAI-compatible endpoint.
+  # Set locality: 'local' for on-box/LAN inference (full data allowed) or
+  # locality: 'remote' for off-box/cloud APIs (mandatory PII/secret desensitization).
   base_url: http://10.0.0.10:8000/v1
   api_key: local-no-key
   vlm_model: qwen4-vl-local
@@ -41,14 +45,14 @@ qwen4:
   embedding_dimensions: 1536
   timeout_seconds: 120
   max_tokens: 1024
-  # Safety guardrail: forbids public internet endpoints by default.
-  allow_non_private_endpoints: false
+  locality: local
 
 ntfy:
   url: http://127.0.0.1:8090
   topic: amberindex-tape
   token: null
   enabled: true
+  locality: local
 
 tape:
   sg_device: /dev/sg2
@@ -83,8 +87,19 @@ worker:
   batch_size: 10
   scanner_chunk_bytes: 4194304
 
+privacy:
+  # Local processors (`locality: local`) may process sensitive (Tier 0) files on localhost/LAN.
+  # Set false if you want Tier 0 blocked even on local processors.
+  allow_sensitive_on_local: true
+  # Always desensitize PII, secrets, GPS & sensitive paths before sending to any `locality: remote` endpoint.
+  desensitize_remote_requests: true
+  # How `locality: remote` endpoints handle Tier 0 files: 'block' | 'desensitize_text_only'
+  remote_tier0_policy: block
+  custom_redact_patterns: []
+
 web:
   # Bind 0.0.0.0 inside a trusted LAN/VLAN LXC, or keep 127.0.0.1 behind a reverse proxy.
   host: 0.0.0.0
   port: 8080
   title: AmberIndex
+  locality: local

@@ -16,10 +16,23 @@ import re
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
+
+EndpointLocality = Literal["local", "remote"]
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointPolicyDecision:
+    """Locality-aware decision for sending an object to a local or remote processor."""
+
+    allowed: bool
+    must_desensitize: bool
+    allow_binary_or_images: bool
+    locality: EndpointLocality
+    reason: str
 
 
 class PrivacyTier(IntEnum):
@@ -428,6 +441,99 @@ class PrivacyPolicy:
 
     def allows_meilisearch_content(self, tier: int | PrivacyTier) -> bool:
         return PrivacyTier(tier) >= PrivacyTier.TIER1_METADATA_ONLY
+
+    def evaluate_endpoint(
+        self,
+        tier: int | PrivacyTier,
+        *,
+        locality: EndpointLocality,
+        requires_tier2: bool = False,
+        allow_sensitive_on_local: bool = True,
+        desensitize_remote_requests: bool = True,
+        remote_tier0_policy: Literal["block", "desensitize_text_only"] = "block",
+    ) -> EndpointPolicyDecision:
+        """Evaluate whether a file at `tier` may be sent to a `local` or `remote` endpoint.
+
+        - `locality == 'local'`:
+            Full raw data/proxies may be processed locally (including Tier 0 sensitive files when
+            `allow_sensitive_on_local=True`) with zero outbound desensitization needed.
+        - `locality == 'remote'`:
+            Outbound desensitization is MANDATORY (`must_desensitize=True` when enabled).
+            Tier 0 files are blocked by default (`remote_tier0_policy='block'`), or limited to
+            strictly redacted text-only metadata (`allow_binary_or_images=False`).
+        """
+        ptier = PrivacyTier(tier)
+
+        if locality == "local":
+            if ptier == PrivacyTier.TIER0_BLACKLIST:
+                if allow_sensitive_on_local:
+                    return EndpointPolicyDecision(
+                        allowed=True,
+                        must_desensitize=False,
+                        allow_binary_or_images=True,
+                        locality="local",
+                        reason="Local endpoint permitted to process Tier 0 sensitive data locally",
+                    )
+                return EndpointPolicyDecision(
+                    allowed=False,
+                    must_desensitize=False,
+                    allow_binary_or_images=False,
+                    locality="local",
+                    reason="Tier 0 blocked locally (privacy.allow_sensitive_on_local=False)",
+                )
+
+            if ptier == PrivacyTier.TIER1_METADATA_ONLY and requires_tier2:
+                return EndpointPolicyDecision(
+                    allowed=False,
+                    must_desensitize=False,
+                    allow_binary_or_images=False,
+                    locality="local",
+                    reason="Tier 1 Default-Deny requires explicit Tier 2 allowlist for AI",
+                )
+
+            return EndpointPolicyDecision(
+                allowed=True,
+                must_desensitize=False,
+                allow_binary_or_images=True,
+                locality="local",
+                reason="Local endpoint allowed with full data",
+            )
+
+        # Remote endpoint (`locality == 'remote'`)
+        must_redact = bool(desensitize_remote_requests)
+        if ptier == PrivacyTier.TIER0_BLACKLIST:
+            if remote_tier0_policy == "desensitize_text_only" and must_redact:
+                return EndpointPolicyDecision(
+                    allowed=True,
+                    must_desensitize=True,
+                    allow_binary_or_images=False,
+                    locality="remote",
+                    reason="Remote endpoint permitted redacted Tier 0 text/metadata only",
+                )
+            return EndpointPolicyDecision(
+                allowed=False,
+                must_desensitize=True,
+                allow_binary_or_images=False,
+                locality="remote",
+                reason="Tier 0 sensitive files are blocked from remote endpoints",
+            )
+
+        if ptier == PrivacyTier.TIER1_METADATA_ONLY and requires_tier2:
+            return EndpointPolicyDecision(
+                allowed=False,
+                must_desensitize=must_redact,
+                allow_binary_or_images=False,
+                locality="remote",
+                reason="Tier 1 Default-Deny requires explicit Tier 2 allowlist for remote AI",
+            )
+
+        return EndpointPolicyDecision(
+            allowed=True,
+            must_desensitize=must_redact,
+            allow_binary_or_images=True,
+            locality="remote",
+            reason="Remote endpoint allowed with mandatory outbound desensitization",
+        )
 
 
 def load_policy(policy_path: str | Path) -> PrivacyPolicy:

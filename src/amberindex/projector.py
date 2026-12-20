@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
-from amberindex.config import load_config
+from amberindex.config import EndpointLocality, load_config
 from amberindex.db import Database
+from amberindex.desensitize import build_desensitizer
 from amberindex.policy import PrivacyTier, sanitize_search_document
 
 logger = logging.getLogger(__name__)
@@ -295,11 +296,21 @@ class MeilisearchProjector:
         *,
         index_name: str = "archive_files",
         embedding_dimensions: int = 1536,
+        locality: EndpointLocality = "local",
+        allow_sensitive_on_local: bool = False,
+        desensitize_remote_requests: bool = True,
+        remote_tier0_policy: str = "block",
+        custom_redact_patterns: Sequence[str] = (),
     ) -> None:
         self.store = store
         self.search_client = search_client
         self.index_name = index_name
         self.embedding_dimensions = embedding_dimensions
+        self.locality = locality
+        self.allow_sensitive_on_local = allow_sensitive_on_local
+        self.desensitize_remote_requests = desensitize_remote_requests
+        self.remote_tier0_policy = remote_tier0_policy
+        self._desensitizer = build_desensitizer(custom_redact_patterns)
 
     def configure_index(self) -> None:
         self.search_client.ensure_index(
@@ -379,8 +390,21 @@ class MeilisearchProjector:
             "privacy_tier": int(privacy_tier),
         }
 
-        # Populate content/enrichment/vector fields ONLY for non-Tier-0 objects
-        if privacy_tier > PrivacyTier.TIER0_BLACKLIST:
+        # Determine whether content/enrichment fields may be projected for this locality:
+        # - Local Meilisearch + `allow_sensitive_on_local=True`: Tier 0 allowed locally.
+        # - Remote Meilisearch: Tier 0 content ALWAYS stripped (unless desensitize_text_only),
+        #   and ALL outbound documents pass through PII/secret desensitization!
+        include_content = (
+            privacy_tier > PrivacyTier.TIER0_BLACKLIST
+            or (self.locality == "local" and self.allow_sensitive_on_local)
+            or (
+                self.locality == "remote"
+                and self.remote_tier0_policy == "desensitize_text_only"
+                and self.desensitize_remote_requests
+            )
+        )
+
+        if include_content:
             latest_by_plugin: dict[str, dict[str, Any]] = {}
             for enr in self.store.list_enrichments(sha256):
                 pname = str(enr["plugin_name"])
@@ -407,11 +431,21 @@ class MeilisearchProjector:
                 doc["text_content"] = str(tika["text_content"])
 
             embeddings = self.store.list_embeddings(sha256)
-            if embeddings:
+            if embeddings and (
+                privacy_tier > PrivacyTier.TIER0_BLACKLIST or self.locality == "local"
+            ):
                 doc["_vectors"] = {"default": [float(v) for v in embeddings[0]["embedding"]]}
 
-        # Enforce Invariant 5 unconditionally via centralized allowlist sanitizer
-        return sanitize_search_document(doc, privacy_tier)
+        if not include_content:
+            doc = sanitize_search_document(doc, privacy_tier)
+
+        if self.locality == "remote" and self.desensitize_remote_requests:
+            vectors = doc.pop("_vectors", None)
+            doc = self._desensitizer.desensitize_payload(doc)
+            if vectors is not None:
+                doc["_vectors"] = vectors
+
+        return doc
 
     def project_object(self, sha256: str) -> dict[str, Any]:
         doc = self.build_document(sha256)
@@ -480,6 +514,11 @@ def _main() -> None:
             adapter,
             index_name=cfg.meilisearch.index_name,
             embedding_dimensions=cfg.meilisearch.embedding_dimensions,
+            locality=cfg.meilisearch.locality,
+            allow_sensitive_on_local=cfg.privacy.allow_sensitive_on_local,
+            desensitize_remote_requests=cfg.privacy.desensitize_remote_requests,
+            remote_tier0_policy=cfg.privacy.remote_tier0_policy,
+            custom_redact_patterns=cfg.privacy.custom_redact_patterns,
         )
         projector.configure_index()
         if args.reindex_full:

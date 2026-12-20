@@ -261,6 +261,9 @@ def stage_path(
     stage1_plugins: Sequence[str] = DEFAULT_STAGE1_PLUGINS,
     batch_id: str | None = None,
     rel_base: str | Path | None = None,
+    allow_sensitive_on_local: bool = False,
+    tika_locality: str = "local",
+    remote_tier0_policy: str = "block",
 ) -> StagingResult:
     """Stage a file or directory tree into a new staging batch with optional `.tar` packing."""
     if (
@@ -357,12 +360,36 @@ def stage_path(
             mime_type=mime_type,
             privacy_tier=privacy_tier,
         )
-        if res.is_new and res.effective_tier >= PrivacyTier.TIER1_METADATA_ONLY:
+        if res.is_new and (
+            res.effective_tier >= PrivacyTier.TIER1_METADATA_ONLY or allow_sensitive_on_local
+        ):
+            tika_loc = "remote" if tika_locality == "remote" else "local"
+            rt0 = (
+                "desensitize_text_only"
+                if remote_tier0_policy == "desensitize_text_only"
+                else "block"
+            )
+            max_tika_bytes = (
+                policy.config.tier2_ai_allowlist.max_file_size_mb_for_tika * 1024 * 1024
+            )
             for plugin_name in stage1_plugins:
-                if plugin_name == "tika" and not policy.allows_tika(
-                    res.effective_tier, size_bytes=size_bytes
-                ):
-                    continue
+                if plugin_name == "tika":
+                    dec = policy.evaluate_endpoint(
+                        res.effective_tier,
+                        locality=tika_loc,
+                        allow_sensitive_on_local=allow_sensitive_on_local,
+                        remote_tier0_policy=rt0,
+                    )
+                    if not dec.allowed or (max_tika_bytes > 0 and size_bytes > max_tika_bytes):
+                        continue
+                elif plugin_name in {"exiftool", "proxy"}:
+                    dec = policy.evaluate_endpoint(
+                        res.effective_tier,
+                        locality="local",
+                        allow_sensitive_on_local=allow_sensitive_on_local,
+                    )
+                    if not dec.allowed:
+                        continue
                 store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name)
         store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
 

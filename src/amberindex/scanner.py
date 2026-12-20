@@ -124,12 +124,18 @@ class Scanner:
         artifacts_root: Path | None = None,
         chunk_size: int = DEFAULT_CHUNK_BYTES,
         stage1_plugins: Sequence[str] = DEFAULT_STAGE1_PLUGINS,
+        allow_sensitive_on_local: bool = False,
+        tika_locality: str = "local",
+        remote_tier0_policy: str = "block",
     ) -> None:
         self.store = store
         self.policy = policy
         self.artifacts_root = artifacts_root
         self.chunk_size = chunk_size
         self.stage1_plugins = tuple(stage1_plugins)
+        self.allow_sensitive_on_local = allow_sensitive_on_local
+        self.tika_locality = tika_locality
+        self.remote_tier0_policy = remote_tier0_policy
 
     def _enqueue_stage1_for_object(
         self,
@@ -138,19 +144,39 @@ class Scanner:
         privacy_tier: PrivacyTier,
         size_bytes: int,
     ) -> int:
-        if privacy_tier == PrivacyTier.TIER0_BLACKLIST:
+        if privacy_tier == PrivacyTier.TIER0_BLACKLIST and not self.allow_sensitive_on_local:
             return 0
 
         enqueued = 0
         for plugin_name in self.stage1_plugins:
-            if plugin_name == "tika" and not self.policy.allows_tika(
-                privacy_tier, size_bytes=size_bytes
-            ):
-                continue
-            if plugin_name == "exiftool" and not self.policy.allows_exiftool(privacy_tier):
-                continue
-            if plugin_name == "proxy" and not self.policy.allows_proxy(privacy_tier):
-                continue
+            if plugin_name == "tika":
+                tika_loc = "remote" if self.tika_locality == "remote" else "local"
+                rt0 = (
+                    "desensitize_text_only"
+                    if self.remote_tier0_policy == "desensitize_text_only"
+                    else "block"
+                )
+                decision = self.policy.evaluate_endpoint(
+                    privacy_tier,
+                    locality=tika_loc,
+                    allow_sensitive_on_local=self.allow_sensitive_on_local,
+                    remote_tier0_policy=rt0,
+                )
+                if not decision.allowed:
+                    continue
+                max_bytes = (
+                    self.policy.config.tier2_ai_allowlist.max_file_size_mb_for_tika * 1024 * 1024
+                )
+                if max_bytes > 0 and size_bytes > max_bytes:
+                    continue
+            elif plugin_name in {"exiftool", "proxy"}:
+                decision = self.policy.evaluate_endpoint(
+                    privacy_tier,
+                    locality="local",
+                    allow_sensitive_on_local=self.allow_sensitive_on_local,
+                )
+                if not decision.allowed:
+                    continue
             job_id = self.store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name)
             if job_id is not None:
                 enqueued += 1

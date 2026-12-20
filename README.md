@@ -9,10 +9,11 @@
 ## Key Capabilities
 
 - **PostgreSQL 17 + `pgvector` Single Source of Truth**: Tracks volumes, content-addressed objects (`sha256`), 1:N physical locations, O(1) `.tar` byte offsets, online lightweight proxy artifacts, versioned plugin enrichments, semantic embeddings, and Phase 2 derived-asset lineage (`object_relations`). Meilisearch (`archive_files`) is strictly a rebuildable read model (`amberctl reindex --full`).
-- **Strict Default-Deny Privacy Policy (3 Tiers)**:
-  - **Tier 0 (Hard Blacklist)**: Tax, banking, ID/passport, medical, legal, `.ssh`, `.gnupg`, `.env`, keys/secrets — **never** sent to ExifTool, Tika, Proxy generators, local VLM, or Meilisearch content fields. Multi-path files always inherit `min(tier)` and automatically purge derived artifacts on downgrade.
-  - **Tier 1 (Default Metadata Only)**: Unmatched paths get deterministic local Stage 1 extraction only; never sent to AI.
-  - **Tier 2 (Explicit AI Allowlist)**: Explicitly opted-in paths run async Stage 2 local VLM/embedding extraction against a network-isolated OpenAI-compatible endpoint (e.g., local Qwen 4) using **only** lightweight online proxies.
+- **Locality-Aware Privacy & Automatic Remote Desensitization**:
+  - Every endpoint (`tika`, `qwen4`, `meilisearch`, `ntfy`, `web`) declares explicit `locality: local | remote` in `amberindex.yaml` (public internet URLs are rejected if marked `local`).
+  - **Local Processing (`locality: local`)**: When `privacy.allow_sensitive_on_local: true` (default), localhost / private-LAN processors can index and analyze sensitive (Tier 0) files locally without sending data off-box. Set to `false` for strict local lockdown.
+  - **Remote Endpoints (`locality: remote`)**: Every outbound payload (Tika text, VLM prompts, embedding cards, search docs/queries, ntfy alerts, Web API) passes through automatic desensitization (redacting PEM keys, JWTs, AWS/API keys, `password=/token=`, SSN, national ID, IBAN, Luhn-verified payment cards, emails, phone numbers, GPS/author EXIF, and sensitive path segments). Tier 0 files are blocked on remote endpoints by default (`remote_tier0_policy: block`, or `desensitize_text_only` which strictly strips media/binaries).
+  - **3-Tier Path Classification (`policy.yaml`)**: Tier 0 (Hard Blacklist: tax/banking/passport/medical/legal/`.ssh`/keys), Tier 1 (Default Metadata Only), Tier 2 (Explicit AI Allowlist). Multi-path files inherit `min(tier)` and purge derived artifacts on downgrade.
 - **Two-Stage Plug-and-Play Extraction (`FOR UPDATE SKIP LOCKED` DAG)**:
   - **Stage 1 (Deterministic / Fast)**: Incremental `stat_cache` + streaming SHA-256 scanner, persistent `-stay_open` ExifTool, Apache Tika (`skipOcr: true`), and Pillow/FFmpeg online proxy generation (`1024px` WebP, `320px` thumbnail, `3x3` video storyboard, mono audio).
   - **Stage 2 (Async Local AI)**: Structured Outputs JSON Schema understanding + semantic embeddings — never blocks cold archival flushing and runs with zero outbound internet routing.
