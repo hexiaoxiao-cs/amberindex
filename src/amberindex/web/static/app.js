@@ -1,0 +1,743 @@
+(() => {
+  "use strict";
+
+  const state = {
+    activeTab: "search",
+    searchTimer: null,
+  };
+
+  function escapeHtml(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined) return "-";
+    let v = Number(bytes);
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    for (const unit of units) {
+      if (v < 1024 || unit === "TiB") {
+        return `${v.toFixed(v < 10 && unit !== "B" ? 2 : 1)} ${unit}`;
+      }
+      v /= 1024;
+    }
+    return `${bytes} B`;
+  }
+
+  function privacyBadge(tier) {
+    if (tier === 0) return '<span class="pill pill-danger">Tier 0 · Blacklist</span>';
+    if (tier === 2) return '<span class="pill pill-amber">Tier 2 · AI</span>';
+    return '<span class="pill pill-muted">Tier 1 · Meta</span>';
+  }
+
+  function tierBadge(tier) {
+    if (tier === "cold") return '<span class="pill pill-sky">cold</span>';
+    if (tier === "staging") return '<span class="pill pill-amber">staging</span>';
+    return '<span class="pill pill-ok">hot</span>';
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const resp = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    if (!resp.ok) {
+      let detail = `${resp.status} ${resp.statusText}`;
+      try {
+        const err = await resp.json();
+        if (err.detail) detail = err.detail;
+      } catch (_) {
+        // ignore JSON parse error
+      }
+      throw new Error(detail);
+    }
+    return resp.json();
+  }
+
+  async function copyText(text, label = "Copied to clipboard") {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(label);
+    } catch (_) {
+      showToast(text);
+    }
+  }
+
+  // --- Navigation ---
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".tab-panel").forEach((sec) => {
+      sec.classList.toggle("active", sec.id === `tab-${tabName}`);
+    });
+    if (tabName === "search") runSearch();
+    if (tabName === "dashboard") loadDashboard();
+    if (tabName === "tapes") loadTapesAndBatches();
+  }
+
+  // --- Health & Volume Select ---
+  async function loadHealth() {
+    const pill = document.getElementById("health-pill");
+    try {
+      const h = await apiFetch("/api/health");
+      const allOk = Object.values(h).every((s) => s && s.ok);
+      pill.className = `pill ${allOk ? "pill-ok" : "pill-amber"}`;
+      pill.textContent = allOk ? "All Systems Healthy" : "Degraded";
+      renderHealthGrid(h);
+    } catch (err) {
+      pill.className = "pill pill-danger";
+      pill.textContent = "API Offline";
+    }
+  }
+
+  function renderHealthGrid(h) {
+    const grid = document.getElementById("health-grid");
+    const items = [
+      ["PostgreSQL 17 + pgvector", h.postgres],
+      ["Meilisearch Read-Model", h.meilisearch],
+      ["Apache Tika (skipOcr)", h.tika],
+      ["ntfy Notifications", h.ntfy],
+    ];
+    grid.innerHTML = items
+      .map(([name, info]) => {
+        const ok = info && info.ok;
+        const badge = info && info.disabled
+          ? '<span class="pill pill-muted">DISABLED</span>'
+          : ok
+            ? '<span class="pill pill-ok">HEALTHY</span>'
+            : '<span class="pill pill-danger">DOWN</span>';
+        return `<div class="health-card"><strong>${escapeHtml(name)}</strong>${badge}</div>`;
+      })
+      .join("");
+  }
+
+  async function populateVolumeFilter() {
+    try {
+      const data = await apiFetch("/api/volumes");
+      const sel = document.getElementById("filter-volume");
+      const current = sel.value;
+      sel.innerHTML = '<option value="">All volumes</option>' +
+        data.volumes
+          .map(
+            (v) =>
+              `<option value="${escapeHtml(v.volume_id)}">${escapeHtml(v.volume_id)} (${escapeHtml(v.tier)})</option>`
+          )
+          .join("");
+      sel.value = current;
+    } catch (_) {
+      // ignore on boot
+    }
+  }
+
+  // --- Search & Browse ---
+  async function runSearch() {
+    const q = document.getElementById("search-input").value.trim();
+    const tier = document.getElementById("filter-tier").value;
+    const volume = document.getElementById("filter-volume").value;
+    const docType = document.getElementById("filter-doctype").value;
+    const privacy = document.getElementById("filter-privacy").value;
+    const hybrid = document.getElementById("hybrid-toggle").checked;
+
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (tier) params.set("tier", tier);
+    if (volume) params.set("volume", volume);
+    if (docType) params.set("doc_type", docType);
+    if (privacy !== "") params.set("privacy_tier", privacy);
+    if (hybrid) params.set("hybrid", "true");
+    params.set("limit", "48");
+
+    const metaEl = document.getElementById("search-meta");
+    const grid = document.getElementById("search-results");
+    metaEl.textContent = "Searching...";
+
+    try {
+      const data = await apiFetch(`/api/search?${params.toString()}`);
+      metaEl.textContent = `${data.total} result(s)${data.hybrid_used ? " · Hybrid AI" : ""}`;
+      if (!data.hits.length) {
+        grid.innerHTML = `
+          <div class="empty-state">
+            <strong>No matching archived files found.</strong>
+            <p class="small">Try broadening filters or click <em>Scan NAS-HOT</em> in Dashboard.</p>
+          </div>`;
+        return;
+      }
+
+      grid.innerHTML = data.hits
+        .map((hit) => {
+          const title = hit.filenames[0] || hit.sha256.slice(0, 16);
+          const primaryPath = hit.paths[0] || "";
+          const isTier0 = hit.privacy_tier === 0;
+
+          let thumbHtml = "";
+          if (isTier0) {
+            thumbHtml = `
+              <div class="result-thumb thumb-tier0">
+                <div class="thumb-placeholder">
+                  <strong>Tier 0 Protected</strong>
+                  <div class="small">Zero preview · Zero content indexed</div>
+                </div>
+              </div>`;
+          } else if (hit.thumbnail_url) {
+            thumbHtml = `
+              <div class="result-thumb">
+                <img src="${escapeHtml(hit.thumbnail_url)}" alt="${escapeHtml(title)}" loading="lazy" />
+              </div>`;
+          } else {
+            thumbHtml = `
+              <div class="result-thumb">
+                <div class="thumb-placeholder">
+                  <div class="mono small">${escapeHtml(hit.doc_type || hit.mime_type)}</div>
+                  <div class="small muted">${escapeHtml(formatBytes(hit.size_bytes))}</div>
+                </div>
+              </div>`;
+          }
+
+          const volBadges = hit.volume_ids
+            .map((v) => `<span class="pill pill-sky">${escapeHtml(v)}</span>`)
+            .join("");
+          const copyBadge = hit.verified_cold_copies >= 2
+            ? '<span class="pill pill-ok">2x Cold Verified</span>'
+            : hit.verified_cold_copies === 1
+              ? '<span class="pill pill-amber">1x Cold</span>'
+              : "";
+          const av1Badge = hit.has_av1_online
+            ? '<span class="pill pill-amber">AV1 Online</span>'
+            : "";
+
+          const summaryHtml = !isTier0 && hit.summary
+            ? `<div class="result-summary">${escapeHtml(hit.summary)}</div>`
+            : "";
+
+          return `
+            <article class="result-card" data-sha="${escapeHtml(hit.sha256)}">
+              ${thumbHtml}
+              <div class="result-body">
+                <div class="result-title">${escapeHtml(title)}</div>
+                <div class="result-path">${escapeHtml(primaryPath)}</div>
+                ${summaryHtml}
+                <div class="badge-row">
+                  ${privacyBadge(hit.privacy_tier)}
+                  ${volBadges}
+                  ${copyBadge}
+                  ${av1Badge}
+                </div>
+              </div>
+            </article>`;
+        })
+        .join("");
+
+      grid.querySelectorAll(".result-card").forEach((card) => {
+        card.addEventListener("click", () => openObjectDrawer(card.dataset.sha));
+      });
+    } catch (err) {
+      metaEl.textContent = "Error";
+      grid.innerHTML = `<div class="empty-state">Search failed: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  // --- Object Inspector Drawer ---
+  function closeDrawer() {
+    document.getElementById("drawer-backdrop").classList.add("hidden");
+    document.getElementById("object-drawer").classList.add("hidden");
+  }
+
+  async function openObjectDrawer(sha256) {
+    const backdrop = document.getElementById("drawer-backdrop");
+    const drawer = document.getElementById("object-drawer");
+    const titleEl = document.getElementById("drawer-title");
+    const subEl = document.getElementById("drawer-subtitle");
+    const bodyEl = document.getElementById("drawer-body");
+
+    backdrop.classList.remove("hidden");
+    drawer.classList.remove("hidden");
+    titleEl.textContent = "Loading...";
+    subEl.textContent = sha256;
+    bodyEl.innerHTML = '<div class="muted">Fetching live catalog record from PostgreSQL...</div>';
+
+    try {
+      const data = await apiFetch(`/api/objects/${encodeURIComponent(sha256)}`);
+      const obj = data.object;
+      const firstLoc = data.locations.find((l) => l.state === "active") || data.locations[0];
+      const fname = firstLoc ? firstLoc.rel_path.split("/").pop() : sha256.slice(0, 16);
+      titleEl.textContent = fname;
+      subEl.textContent = `${obj.sha256} · ${formatBytes(obj.size_bytes)} · ${obj.mime_type}`;
+
+      const sections = [];
+
+      // Privacy & identity strip
+      sections.push(`
+        <div class="badge-row">
+          ${privacyBadge(obj.privacy_tier)}
+          ${data.has_embedding ? '<span class="pill pill-amber">Vector Embedded</span>' : ""}
+          <button class="btn btn-ghost btn-sm" id="copy-sha-btn">Copy SHA-256</button>
+        </div>`);
+
+      // Tier 0 strict notice OR media preview
+      if (obj.privacy_tier === 0) {
+        sections.push(`
+          <div class="policy-verdict">
+            <span class="pill pill-danger">Invariant 5 · Default-Deny Hard Blacklist</span>
+            <p class="small muted" style="margin:8px 0 0;">
+              This file is classified as Tier 0. Proxies, ExifTool, Apache Tika text, local AI understanding,
+              embeddings, and Meilisearch content fields are permanently blocked and omitted.
+            </p>
+          </div>`);
+      } else {
+        const visualArt = data.artifacts.find((a) =>
+          ["vlm_proxy_1024", "storyboard_3x3", "thumb_webp"].includes(a.artifact_type)
+        );
+        const audioArt = data.artifacts.find((a) => a.artifact_type === "audio_mono");
+        if (visualArt || audioArt) {
+          let mediaHtml = '<div class="drawer-section"><h4>Online Lightweight Proxy</h4>';
+          if (visualArt) {
+            mediaHtml += `<img class="preview-media" src="${escapeHtml(visualArt.url)}" alt="${escapeHtml(fname)}" />`;
+          }
+          if (audioArt) {
+            mediaHtml += `<audio controls style="width:100%;margin-top:8px;" src="${escapeHtml(audioArt.url)}"></audio>`;
+          }
+          mediaHtml += "</div>";
+          sections.push(mediaHtml);
+        }
+      }
+
+      // Physical Locations Ledger (1:N)
+      const locRows = data.locations
+        .map(
+          (l) => `
+          <tr>
+            <td><strong>${escapeHtml(l.volume_id)}</strong> ${tierBadge(l.volume_tier)}</td>
+            <td class="mono small">${escapeHtml(l.rel_path)}${l.container_path ? `<br><span class="muted">tar: ${escapeHtml(l.container_path)}</span>` : ""}</td>
+            <td class="mono small">${l.data_offset !== null ? l.data_offset : "-"}</td>
+            <td><span class="pill ${l.state === "active" ? "pill-ok" : "pill-muted"}">${escapeHtml(l.state)}</span>${l.verified_at ? '<br><span class="small muted">verified</span>' : ""}</td>
+          </tr>`
+        )
+        .join("");
+
+      sections.push(`
+        <div class="drawer-section">
+          <h4>Physical Locations (1:N Ledger)</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Volume</th><th>Path / Container</th><th>O(1) Offset</th><th>State</th></tr></thead>
+              <tbody>${locRows || '<tr><td colspan="4" class="muted">No locations</td></tr>'}</tbody>
+            </table>
+          </div>
+        </div>`);
+
+      // Ready-to-copy Restore Commands
+      if (data.restore_commands.length) {
+        const cmds = data.restore_commands
+          .map(
+            (c, i) => `
+            <div class="cmd-box">
+              <code>${escapeHtml(c.command)}</code>
+              <button class="btn btn-sm btn-secondary copy-cmd-btn" data-idx="${i}">Copy</button>
+            </div>`
+          )
+          .join("");
+        sections.push(`<div class="drawer-section"><h4>O(1) Verified Restore Commands</h4>${cmds}</div>`);
+      }
+
+      // Asset Lineage Relations
+      if (data.relations.length) {
+        const relRows = data.relations
+          .map(
+            (r) => `
+            <tr>
+              <td><span class="pill pill-amber">${escapeHtml(r.relation_type)}</span></td>
+              <td class="mono small">${escapeHtml(r.source_sha256.slice(0, 14))} &rarr; ${escapeHtml(r.derived_sha256.slice(0, 14))}</td>
+              <td class="mono small muted">${escapeHtml(JSON.stringify(r.params))}</td>
+            </tr>`
+          )
+          .join("");
+        sections.push(`
+          <div class="drawer-section">
+            <h4>Asset Lineage (object_relations)</h4>
+            <div class="table-wrap"><table><thead><tr><th>Type</th><th>Link</th><th>Params</th></tr></thead><tbody>${relRows}</tbody></table></div>
+          </div>`);
+      }
+
+      // Enrichments (AI Understanding, ExifTool, Tika)
+      if (obj.privacy_tier > 0 && data.enrichments.length) {
+        const enrHtml = data.enrichments
+          .map((e) => {
+            const header = `${e.plugin_name} v${e.plugin_version}${e.model_id ? ` · ${e.model_id}` : ""}`;
+            if (e.plugin_name === "tika" && e.payload.text_content) {
+              return `
+                <div class="drawer-section">
+                  <h4>${escapeHtml(header)}</h4>
+                  <pre class="text-box">${escapeHtml(e.payload.text_content.slice(0, 8000))}</pre>
+                </div>`;
+            }
+            return `
+              <div class="drawer-section">
+                <h4>${escapeHtml(header)}</h4>
+                <pre class="text-box">${escapeHtml(JSON.stringify(e.payload, null, 2))}</pre>
+              </div>`;
+          })
+          .join("");
+        sections.push(enrHtml);
+      }
+
+      bodyEl.innerHTML = sections.join("");
+
+      const copyShaBtn = document.getElementById("copy-sha-btn");
+      if (copyShaBtn) {
+        copyShaBtn.addEventListener("click", () => copyText(obj.sha256, "SHA-256 copied"));
+      }
+      bodyEl.querySelectorAll(".copy-cmd-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = data.restore_commands[Number(btn.dataset.idx)];
+          if (item) copyText(item.command, "Restore command copied");
+        });
+      });
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="empty-state">Failed to load object: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  // --- Dashboard ---
+  async function loadDashboard() {
+    await loadHealth();
+    try {
+      const s = await apiFetch("/api/status");
+      const cat = s.catalog;
+      const stg = s.staging;
+
+      document.getElementById("stats-cards").innerHTML = `
+        <div class="stat-card">
+          <div class="stat-label">Unique Objects (SHA-256)</div>
+          <div class="stat-value">${cat.total_objects.toLocaleString()}</div>
+          <div class="stat-sub">${escapeHtml(formatBytes(cat.total_unique_bytes))} deduplicated</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Privacy Distribution</div>
+          <div class="stat-value" style="font-size:16px;margin-top:8px;">
+            <span class="pill pill-amber">T2: ${cat.privacy_tiers.tier2}</span>
+            <span class="pill pill-muted">T1: ${cat.privacy_tiers.tier1}</span>
+            <span class="pill pill-danger">T0: ${cat.privacy_tiers.tier0}</span>
+          </div>
+          <div class="stat-sub">Strict Default-Deny enforced</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Cold Tape Volumes</div>
+          <div class="stat-value">${cat.cold_volumes_count}</div>
+          <div class="stat-sub">${cat.volumes_count} total registered volumes</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Pending Staging Batches</div>
+          <div class="stat-value">${cat.pending_batches_count}</div>
+          <div class="stat-sub">${s.track1 ? `${escapeHtml(s.track1.engine)}: ${s.track1.job_count ?? "?"} uncopied` : "Track 1 catalog not linked"}</div>
+        </div>`;
+
+      const cbBadge = document.getElementById("cb-badge");
+      cbBadge.className = `pill ${stg.circuit_breaker_active ? "pill-danger" : "pill-ok"}`;
+      cbBadge.textContent = stg.circuit_breaker_active ? "PAUSED (>=90%)" : "NORMAL";
+
+      const pct = Math.min(100, Math.max(0, stg.usage_percent));
+      document.getElementById("watermark-panel").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:baseline;">
+          <strong style="font-size:22px;">${pct.toFixed(1)}%</strong>
+          <span class="muted small">${escapeHtml(formatBytes(stg.used_bytes))} / ${escapeHtml(formatBytes(stg.total_bytes))}</span>
+        </div>
+        <div class="meter">
+          <div class="meter-fill meter-${escapeHtml(stg.level)}" style="width:${pct}%"></div>
+        </div>
+        <div class="badge-row">
+          <span class="pill pill-muted">Warn: ${stg.thresholds.warn_percent}%</span>
+          <span class="pill pill-amber">High: ${stg.thresholds.high_percent}%</span>
+          <span class="pill pill-danger">Cap: ${stg.thresholds.circuit_breaker_percent}%</span>
+          ${s.abort_flag_active ? '<span class="pill pill-danger">ABORT FLAG SET</span>' : ""}
+        </div>`;
+
+      const jobRows = [
+        ["Stage 1 · Deterministic", s.jobs.stage1],
+        ["Stage 2 · Local AI", s.jobs.stage2],
+        ["Stage 3 · Projector", s.jobs.stage3],
+      ]
+        .map(
+          ([label, j]) => `
+          <tr>
+            <td><strong>${escapeHtml(label)}</strong></td>
+            <td>${j.pending}</td>
+            <td>${j.running}</td>
+            <td>${j.done}</td>
+            <td class="muted">${j.skipped}</td>
+            <td>${j.failed > 0 ? `<span class="pill pill-danger">${j.failed}</span>` : "0"}</td>
+          </tr>`
+        )
+        .join("");
+
+      document.getElementById("jobs-panel").innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Stage</th><th>Pending</th><th>Running</th><th>Done</th><th>Skipped</th><th>Failed</th></tr></thead>
+            <tbody>${jobRows}</tbody>
+          </table>
+        </div>`;
+    } catch (err) {
+      showToast(`Dashboard error: ${err.message}`);
+    }
+  }
+
+  // --- Tapes & Batches ---
+  async function loadTapesAndBatches() {
+    try {
+      const [bData, vData] = await Promise.all([
+        apiFetch("/api/batches"),
+        apiFetch("/api/volumes"),
+      ]);
+
+      const batchesEl = document.getElementById("batches-panel");
+      if (!bData.batches.length) {
+        batchesEl.innerHTML = '<div class="muted">No staging batches created yet.</div>';
+      } else {
+        const rows = bData.batches
+          .map((b) => {
+            const lockPill = b.evicted_at
+              ? '<span class="pill pill-muted">EVICTED</span>'
+              : b.can_evict
+                ? '<span class="pill pill-ok">UNLOCKED (READY)</span>'
+                : `<span class="pill pill-amber">LOCKED (${escapeHtml(b.eviction_status)})</span>`;
+            return `
+              <tr>
+                <td class="mono small"><strong>${escapeHtml(b.batch_id)}</strong></td>
+                <td class="mono small">${escapeHtml(b.pair_id)}</td>
+                <td>${escapeHtml(formatBytes(b.total_bytes))}</td>
+                <td>${b.stage1_done ? '<span class="pill pill-ok">DONE</span>' : '<span class="pill pill-amber">PENDING</span>'}</td>
+                <td class="mono small">${b.copy_a_verified ? `<span class="pill pill-ok">${escapeHtml(b.copy_a_volume)}</span>` : "-"}</td>
+                <td class="mono small">${b.copy_b_verified ? `<span class="pill pill-ok">${escapeHtml(b.copy_b_volume)}</span>` : "-"}</td>
+                <td>${lockPill}</td>
+              </tr>`;
+          })
+          .join("");
+        batchesEl.innerHTML = `
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Batch</th><th>Pair</th><th>Size</th><th>Stage 1</th><th>Copy A</th><th>Copy B</th><th>Dual-Copy Lock</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>`;
+      }
+
+      const volGrid = document.getElementById("volumes-grid");
+      if (!vData.volumes.length) {
+        volGrid.innerHTML = '<div class="empty-state">No volumes registered yet. Run a scan or initialize a tape pair.</div>';
+      } else {
+        volGrid.innerHTML = vData.volumes
+          .map((v) => {
+            const pct = v.usage_percent !== null ? Math.min(100, v.usage_percent) : null;
+            return `
+              <div class="card">
+                <div class="card-head">
+                  <strong class="mono">${escapeHtml(v.volume_id)}</strong>
+                  ${tierBadge(v.tier)}
+                </div>
+                <div class="badge-row" style="margin-bottom:10px;">
+                  <span class="pill pill-muted">${escapeHtml(v.driver)}</span>
+                  <span class="pill ${v.status === "sealed" ? "pill-amber" : "pill-ok"}">${escapeHtml(v.status)}</span>
+                  ${v.pair_id ? `<span class="pill pill-sky">Pair ${escapeHtml(v.pair_id)}</span>` : ""}
+                </div>
+                <div class="small muted">Active indexed files: <strong>${v.active_files_count}</strong></div>
+                ${
+                  pct !== null
+                    ? `<div class="meter"><div class="meter-fill ${pct >= 93 ? "meter-circuit_breaker" : "meter-green"}" style="width:${pct}%"></div></div>
+                       <div class="small muted">${pct.toFixed(1)}% (${escapeHtml(formatBytes(v.used_bytes))} / ${escapeHtml(formatBytes(v.capacity_bytes))})</div>`
+                    : ""
+                }
+                ${v.encryption_kad ? `<div class="mono small muted" style="margin-top:8px;">AES-256 KAD: ${escapeHtml(v.encryption_kad)}</div>` : ""}
+              </div>`;
+          })
+          .join("");
+      }
+    } catch (err) {
+      showToast(`Failed loading tapes: ${err.message}`);
+    }
+  }
+
+  // --- Privacy Policy Tester ---
+  async function runPolicyCheck(pathVal, mimeVal, isDir) {
+    const out = document.getElementById("policy-result");
+    try {
+      const res = await apiFetch("/api/policy/check", {
+        method: "POST",
+        body: JSON.stringify({
+          path: pathVal,
+          mime_type: mimeVal || null,
+          is_dir: isDir,
+        }),
+      });
+
+      const caps = Object.entries(res.capabilities)
+        .map(
+          ([k, ok]) =>
+            `<span class="pill ${ok ? "pill-ok" : "pill-danger"}">${ok ? "ALLOW" : "DENY"} · ${escapeHtml(k)}</span>`
+        )
+        .join("");
+
+      out.innerHTML = `
+        <div class="policy-verdict">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            ${privacyBadge(res.tier)}
+            <code class="mono small">${escapeHtml(res.normalized_path || "(empty)")}</code>
+          </div>
+          <p class="small" style="margin:10px 0 4px;"><strong>Matched rule:</strong> <code class="mono">${escapeHtml(res.matched_rule)}</code> (${escapeHtml(res.rule_kind)})</p>
+          <p class="small muted" style="margin:0;">${escapeHtml(res.reason)}</p>
+          <div class="cap-grid">${caps}</div>
+        </div>`;
+    } catch (err) {
+      out.innerHTML = `<div class="policy-verdict"><span class="pill pill-danger">Error</span> ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  // --- Actions ---
+  async function bindActions() {
+    document.getElementById("act-scan").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/actions/scan", {
+          method: "POST",
+          body: JSON.stringify({ volume: "NAS-HOT" }),
+        });
+        showToast(
+          `Scan complete: ${res.scanned_files} files (${res.new_objects} new, ${res.cache_hits} cached, ${res.tier0_files} Tier 0)`
+        );
+        await Promise.all([loadDashboard(), populateVolumeFilter()]);
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("act-reindex").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/actions/reindex", { method: "POST" });
+        showToast(`Rebuilt Meilisearch index (${res.reindexed} documents)`);
+      } catch (err) {
+        showToast(`Reindex failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("act-evict").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/actions/evict", { method: "POST" });
+        const count = res.evicted_batches.length;
+        const blocked = Object.keys(res.blocked_batches).length;
+        showToast(`Evicted ${count} batch(es); ${blocked} batch(es) remain protected by Dual-Copy Lock.`);
+        await loadDashboard();
+      } catch (err) {
+        showToast(`Eviction check failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("act-abort").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/actions/abort", { method: "POST" });
+        showToast(`Abort flag created: ${res.abort_flag_file}`);
+        await loadDashboard();
+      } catch (err) {
+        showToast(`Abort failed: ${err.message}`);
+      }
+    });
+  }
+
+  // --- Init ---
+  function init() {
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+    document.getElementById("brand-home").addEventListener("click", () => switchTab("search"));
+    document.getElementById("refresh-btn").addEventListener("click", () => {
+      loadHealth();
+      populateVolumeFilter();
+      switchTab(state.activeTab);
+    });
+
+    const searchInput = document.getElementById("search-input");
+    searchInput.addEventListener("input", () => {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(runSearch, 200);
+    });
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        clearTimeout(state.searchTimer);
+        runSearch();
+      }
+    });
+    document.getElementById("search-btn").addEventListener("click", runSearch);
+    ["filter-tier", "filter-volume", "filter-doctype", "filter-privacy", "hybrid-toggle"].forEach(
+      (id) => document.getElementById(id).addEventListener("change", runSearch)
+    );
+    document.getElementById("clear-filters-btn").addEventListener("click", () => {
+      searchInput.value = "";
+      document.getElementById("filter-tier").value = "";
+      document.getElementById("filter-volume").value = "";
+      document.getElementById("filter-doctype").value = "";
+      document.getElementById("filter-privacy").value = "";
+      document.getElementById("hybrid-toggle").checked = false;
+      runSearch();
+    });
+
+    document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+    document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
+
+    document.getElementById("policy-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runPolicyCheck(
+        document.getElementById("policy-path").value,
+        document.getElementById("policy-mime").value,
+        document.getElementById("policy-isdir").checked
+      );
+    });
+    document.querySelectorAll(".quick-examples .chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        document.getElementById("policy-path").value = chip.dataset.example;
+        document.getElementById("policy-mime").value = chip.dataset.mime || "";
+        document.getElementById("policy-isdir").checked = false;
+        runPolicyCheck(chip.dataset.example, chip.dataset.mime || "", false);
+      });
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeDrawer();
+      if (e.key === "/" && document.activeElement.tagName !== "INPUT") {
+        e.preventDefault();
+        switchTab("search");
+        searchInput.focus();
+      }
+    });
+
+    bindActions();
+    loadHealth();
+    populateVolumeFilter();
+    runSearch();
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

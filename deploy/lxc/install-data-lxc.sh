@@ -105,6 +105,7 @@ cp "${APP_DIR}/deploy/lxc/systemd/ntfy.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-worker-stage1.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-worker-stage2-ai.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-projector.service" /etc/systemd/system/
+cp "${APP_DIR}/deploy/systemd/amberindex-web.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-pg-backup.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-pg-backup.timer" /etc/systemd/system/
 
@@ -117,4 +118,4 @@ echo "  3. Run: sudo -u amberindex AMBERINDEX_CONFIG=${CFG_DIR}/amberindex.yaml 
 echo "  4. Enable services:"
 echo "     systemctl enable --now meilisearch apache-tika ntfy \\"
 echo "       amberindex-worker-stage1 amberindex-worker-stage2-ai \\"
-echo "       amberindex-projector amberindex-pg-backup.timer"
+echo "       amberindex-projector amberindex-web amberindex-pg-backup.timer"

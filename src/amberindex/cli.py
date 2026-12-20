@@ -822,5 +822,34 @@ def migrate(
         )
 
 
+@app.command()
+def web(
+    host: Annotated[
+        str | None, typer.Option("--host", help="Bind host (default from config)")
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", help="Bind port (default from config)")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Launch the lightweight FastAPI Web UI for search, inspection, and operations."""
+    import uvicorn
+
+    from amberindex.web.app import create_app
+
+    cfg = load_config(config)
+    bind_host = host or cfg.web.host
+    bind_port = port or cfg.web.port
+    console.print(
+        f"[green]Starting AmberIndex Web UI[/green] on http://{bind_host}:{bind_port}"
+    )
+    uvicorn.run(
+        create_app(config_path=config),
+        host=bind_host,
+        port=bind_port,
+        log_level="info",
+    )
+
+
 if __name__ == "__main__":
     app()

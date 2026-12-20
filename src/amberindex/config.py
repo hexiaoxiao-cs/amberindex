@@ -180,6 +180,12 @@ class WorkerConfig(BaseModel):
     scanner_chunk_bytes: int = Field(default=4 * 1024 * 1024, ge=4096)
 
 
+class WebConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = Field(default=8080, ge=1, le=65535)
+    title: str = "AmberIndex"
+
+
 class AmberindexConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -190,6 +196,7 @@ class AmberindexConfig(BaseModel):
     tape: TapeConfig = Field(default_factory=TapeConfig)
     watermark: WatermarkConfig = Field(default_factory=WatermarkConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
 
     @field_validator("paths", mode="before")
     @classmethod

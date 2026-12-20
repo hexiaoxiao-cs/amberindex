@@ -1,0 +1,19 @@
+[Unit]
+Description=AmberIndex Lightweight Web UI (FastAPI + Uvicorn)
+After=network-online.target postgresql.service meilisearch.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amberindex
+Group=amberindex
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl web --host 0.0.0.0 --port 8080
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

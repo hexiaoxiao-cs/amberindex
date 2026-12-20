@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AmberIndex — Cold Archive &amp; Local Multimodal Search</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand" id="brand-home" role="button" tabindex="0">
+        <span class="brand-gem" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+            <path d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z" stroke="currentColor" stroke-width="1.8" fill="rgba(245,158,11,0.16)"/>
+            <path d="M12 6.2L16.8 9V15L12 17.8L7.2 15V9L12 6.2Z" fill="currentColor" opacity="0.88"/>
+          </svg>
+        </span>
+        <div>
+          <span class="brand-name">AmberIndex</span>
+          <span class="brand-sub">Cold Archive &amp; Search</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary">
+        <button class="nav-tab active" data-tab="search">Search</button>
+        <button class="nav-tab" data-tab="dashboard">Dashboard</button>
+        <button class="nav-tab" data-tab="tapes">Tapes &amp; Batches</button>
+        <button class="nav-tab" data-tab="policy">Privacy Policy</button>
+      </nav>
+
+      <div class="topbar-right">
+        <span id="health-pill" class="pill pill-muted" title="System health">Checking...</span>
+        <button id="refresh-btn" class="btn btn-ghost btn-sm" title="Refresh data">Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: SEARCH & BROWSE -->
+    <section id="tab-search" class="tab-panel active">
+      <div class="search-hero">
+        <div class="search-input-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"></circle>
+            <path d="M20 20L16.65 16.65"></path>
+          </svg>
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Search filenames, extracted text, AI summaries, entities, tags... (press /)"
+            autocomplete="off"
+          />
+          <label class="hybrid-toggle" title="Combine Meilisearch BM25 with local Qwen 4 embeddings">
+            <input id="hybrid-toggle" type="checkbox" />
+            <span>Hybrid AI</span>
+          </label>
+          <button id="search-btn" class="btn btn-primary">Search</button>
+        </div>
+
+        <div class="filter-row">
+          <div class="filter-group">
+            <label for="filter-tier">Tier</label>
+            <select id="filter-tier">
+              <option value="">All tiers</option>
+              <option value="hot">Hot (NAS)</option>
+              <option value="staging">Staging</option>
+              <option value="cold">Cold (Tape)</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label for="filter-volume">Volume</label>
+            <select id="filter-volume">
+              <option value="">All volumes</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label for="filter-doctype">Doc Type</label>
+            <select id="filter-doctype">
+              <option value="">All types</option>
+              <option value="photo">Photo</option>
+              <option value="video_clip">Video Clip</option>
+              <option value="paper">Paper</option>
+              <option value="receipt">Receipt</option>
+              <option value="note">Note</option>
+              <option value="code_project">Code Project</option>
+              <option value="screenshot">Screenshot</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label for="filter-privacy">Privacy</label>
+            <select id="filter-privacy">
+              <option value="">All tiers</option>
+              <option value="2">Tier 2 (AI Allowed)</option>
+              <option value="1">Tier 1 (Metadata Only)</option>
+              <option value="0">Tier 0 (Blacklist)</option>
+            </select>
+          </div>
+          <button id="clear-filters-btn" class="btn btn-ghost btn-sm">Clear</button>
+          <span id="search-meta" class="search-meta"></span>
+        </div>
+      </div>
+
+      <div id="search-results" class="results-grid"></div>
+    </section>
+
+    <!-- TAB 2: DASHBOARD & OPERATIONS -->
+    <section id="tab-dashboard" class="tab-panel">
+      <div class="section-header">
+        <h2>System Overview &amp; Operations</h2>
+        <div class="action-row">
+          <button id="act-scan" class="btn btn-primary btn-sm">Scan NAS-HOT</button>
+          <button id="act-reindex" class="btn btn-secondary btn-sm">Rebuild Meilisearch</button>
+          <button id="act-evict" class="btn btn-secondary btn-sm">Evict Verified Batches</button>
+          <button id="act-abort" class="btn btn-danger btn-sm">Abort Tape Countdown</button>
+        </div>
+      </div>
+
+      <div id="health-grid" class="health-grid"></div>
+      <div id="stats-cards" class="stats-grid"></div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-head">
+            <h3>Dynamic Staging Watermark</h3>
+            <span id="cb-badge" class="pill pill-ok">NORMAL</span>
+          </div>
+          <div id="watermark-panel"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>DAG Job Queue (SKIP LOCKED)</h3>
+            <span class="muted small">PostgreSQL SoT</span>
+          </div>
+          <div id="jobs-panel"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TAPES & DUAL-COPY BATCHES -->
+    <section id="tab-tapes" class="tab-panel">
+      <div class="section-header">
+        <h2>Dual-Copy Staging Batches (Eviction Lock)</h2>
+      </div>
+      <div class="card">
+        <div id="batches-panel"></div>
+      </div>
+
+      <div class="section-header mt-lg">
+        <h2>Registered Storage Volumes &amp; Cold Tape Shelf</h2>
+      </div>
+      <div id="volumes-grid" class="volumes-grid"></div>
+    </section>
+
+    <!-- TAB 4: PRIVACY POLICY DRY-RUN TESTER -->
+    <section id="tab-policy" class="tab-panel">
+      <div class="section-header">
+        <h2>Default-Deny Privacy Policy Tester</h2>
+        <span class="muted small">Evaluation order: Tier 0 Blacklist &gt; Tier 2 Allowlist &gt; Tier 1 Default</span>
+      </div>
+
+      <div class="card">
+        <form id="policy-form" class="policy-form">
+          <div class="form-row">
+            <div class="field grow">
+              <label for="policy-path">Relative or NAS File Path</label>
+              <input id="policy-path" type="text" placeholder="e.g. photos/private/passport.jpg" required />
+            </div>
+            <div class="field">
+              <label for="policy-mime">MIME Type (optional)</label>
+              <input id="policy-mime" type="text" placeholder="e.g. image/jpeg" />
+            </div>
+            <div class="field field-check">
+              <label class="checkbox-label">
+                <input id="policy-isdir" type="checkbox" />
+                <span>Directory</span>
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary">Evaluate</button>
+          </div>
+          <div class="quick-examples">
+            <span class="muted small">Quick test:</span>
+            <button type="button" class="chip" data-example="photos/2026/kyoto.jpg" data-mime="image/jpeg">photos/2026/kyoto.jpg</button>
+            <button type="button" class="chip" data-example="photos/private/passport.jpg" data-mime="image/jpeg">photos/private/passport.jpg</button>
+            <button type="button" class="chip" data-example="projects/app/.env.production" data-mime="text/plain">projects/app/.env.production</button>
+            <button type="button" class="chip" data-example="downloads/unknown_archive.zip" data-mime="application/zip">downloads/unknown_archive.zip</button>
+            <button type="button" class="chip" data-example="projects/app/bin/tool" data-mime="application/x-executable">executable in projects/</button>
+          </div>
+        </form>
+        <div id="policy-result" class="policy-result"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- SLIDE-OVER OBJECT INSPECTOR DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="object-drawer" class="drawer hidden" aria-label="Object details">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawer-title">Object Inspector</h3>
+        <div id="drawer-subtitle" class="mono small muted"></div>
+      </div>
+      <button id="drawer-close" class="btn btn-ghost btn-sm" aria-label="Close">Close (Esc)</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

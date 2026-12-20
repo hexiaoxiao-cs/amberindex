@@ -82,3 +82,9 @@ worker:
   lock_timeout_seconds: 300
   batch_size: 10
   scanner_chunk_bytes: 4194304
+
+web:
+  # Bind 0.0.0.0 inside a trusted LAN/VLAN LXC, or keep 127.0.0.1 behind a reverse proxy.
+  host: 0.0.0.0
+  port: 8080
+  title: AmberIndex

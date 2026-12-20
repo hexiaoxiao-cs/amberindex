@@ -143,6 +143,35 @@ services:
     networks:
       - amberindex_net
 
+  web-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["workers"]
+    restart: unless-stopped
+    command: ["uv", "run", "amberctl", "web", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${WEB_PORT:-8080}:8080"
+    environment:
+      AMBERINDEX_CONFIG: /etc/amberindex/amberindex.yaml
+      AMBERINDEX_DATABASE__DSN: postgresql://${POSTGRES_USER:-amberindex}:${POSTGRES_PASSWORD:-amberindex-dev-password}@postgres:5432/${POSTGRES_DB:-amberindex}
+      AMBERINDEX_MEILISEARCH__URL: http://meilisearch:7700
+      AMBERINDEX_MEILISEARCH__API_KEY: ${MEILI_MASTER_KEY:-amberindex-dev-master-key-16chars}
+      AMBERINDEX_TIKA__URL: http://tika:9998
+      AMBERINDEX_NTFY__URL: http://ntfy:80
+    volumes:
+      - ./deploy/config:/etc/amberindex:ro
+      - ${NAS_HOT_HOST_PATH:-./.data/nas_hot}:/mnt/nas_hot:ro
+      - ${STAGING_HOST_PATH:-./.data/tape_staging}:/mnt/tape_staging
+      - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+    networks:
+      - amberindex_net
+
 networks:
   amberindex_net:
     driver: bridge
