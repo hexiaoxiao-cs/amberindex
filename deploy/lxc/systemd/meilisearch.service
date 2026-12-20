@@ -1,0 +1,23 @@
+[Unit]
+Description=Meilisearch (AmberIndex Native LXC Search Read-Model)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=meilisearch
+Group=meilisearch
+StateDirectory=meilisearch
+EnvironmentFile=-/etc/amberindex/meilisearch.env
+ExecStart=/usr/local/bin/meilisearch \
+  --db-path /var/lib/meilisearch/data.ms \
+  --http-addr 127.0.0.1:7700 \
+  --env production \
+  --no-analytics
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

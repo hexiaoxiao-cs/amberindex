@@ -35,7 +35,10 @@ uv sync
 uv run pytest
 ```
 
-### 2. Start Data & Compute Plane (Docker Compose — Mode A)
+### 2. Deploy: Proxmox Native LXC (Recommended, Zero Docker) or Docker Compose
+
+- **Proxmox VE LXC (Ultra-Lightweight, Zero Docker)**: Native `systemd` units for PostgreSQL 17 (`pgvector`), Meilisearch, Apache Tika (`skipOcr`), `ntfy`, Python workers, and LXC-native `amberctl tape watch` daemon (~512 MB–2 GB RAM). See [deploy/lxc/README.md](deploy/lxc/README.md).
+- **Docker Compose**:
 
 ```bash
 cp .env.example .env
@@ -43,7 +46,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-For native Proxmox VE deployment (Hardware Control Plane VM + Mode B LXC + `systemd`), see [deploy/PROXMOX_NATIVE.md](deploy/PROXMOX_NATIVE.md).
+For Proxmox Backup VM + native `systemd` instructions, see [deploy/PROXMOX_NATIVE.md](deploy/PROXMOX_NATIVE.md).
 
 ### 3. Configure & Verify
 
@@ -69,6 +72,7 @@ amberctl locate <sha256>                                # Full 1:N location ledg
 amberctl restore <sha256...> --out ./restored           # Elevator-sorted O(1) seek restore + SHA-256 verify
 amberctl tape init ARC-001A --pair ARC-001              # Manual stenc + mkltfs initialization
 amberctl tape seal ARC-001                              # Seal dual-copy tape pair read-only
+amberctl tape watch --interval 5.0                      # LXC edge-triggered sg_turs tape watcher daemon
 amberctl tape import-manifest /mnt/ltfs                 # Self-healing DR: rebuild DB from tape manifest
 amberctl tape check-bareos /etc/bareos/bareos-sd.d --dir-conf /etc/bareos/bareos-dir.d
 amberctl abort                                          # Cancel active 30s auto-flush countdown

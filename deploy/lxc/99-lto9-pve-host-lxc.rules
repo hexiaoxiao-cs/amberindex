@@ -1,0 +1,10 @@
+# OPTIONAL Proxmox VE HOST udev rule for triggering AmberIndex inside CT-Tape via `pct exec`
+# Use this on the Proxmox HOST if you prefer zero-polling event-driven triggers instead of
+# running `amberindex-tape-watcher.service` inside the LXC.
+#
+# Install on Proxmox HOST to: /etc/udev/rules.d/99-lto9-pve-host-lxc.rules
+# Replace `202` with your CT-Tape container ID, then run:
+#   udevadm control --reload-rules && udevadm trigger
+
+ACTION=="change", SUBSYSTEM=="scsi_tape", KERNEL=="nst0", ENV{DISK_MEDIA_CHANGE}=="1", RUN+="/usr/sbin/pct exec 202 -- /opt/amberindex/.venv/bin/amberctl tape run-once"
+ACTION=="change", SUBSYSTEM=="scsi_generic", KERNEL=="sg2", ENV{DISK_MEDIA_CHANGE}=="1", RUN+="/usr/sbin/pct exec 202 -- /opt/amberindex/.venv/bin/amberctl tape run-once"

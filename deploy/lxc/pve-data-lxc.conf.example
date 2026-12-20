@@ -1,0 +1,19 @@
+# Example Proxmox VE LXC config snippet for CT-Data (Unprivileged, Zero Docker)
+# Path on Proxmox Host: /etc/pve/lxc/<CTID>.conf
+#
+# Mount your NAS shares once on the Proxmox host (e.g. /mnt/pve/nas_hot, /mnt/pve/tape_staging,
+# /mnt/pve/nas_artifacts) and bind-mount them directly into this unprivileged LXC:
+
+unprivileged: 1
+cores: 2
+memory: 2048
+swap: 512
+features: nesting=0
+
+# Bind-mount NAS shares from Proxmox host (zero NFS/SMB permission overhead inside LXC)
+mp0: /mnt/pve/nas_hot,mp=/mnt/nas_hot,ro=1
+mp1: /mnt/pve/tape_staging,mp=/mnt/tape_staging
+mp2: /mnt/pve/nas_artifacts,mp=/mnt/nas_artifacts
+
+# Optional: isolate network to internal homelab VLAN via vmbr0 + tag=<VLAN_ID>
+# net0: name=eth0,bridge=vmbr0,firewall=1,tag=20,ip=dhcp

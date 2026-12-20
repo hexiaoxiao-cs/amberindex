@@ -517,3 +517,57 @@ class TapeAgent:
                 encryption_kad=enc.kad,
             )
             return vol
+
+
+class TapeWatcher:
+    """Edge-triggered `sg_turs` polling daemon for Proxmox LXC containers.
+
+    Inside LXC, container `systemd-udevd` typically does not receive host kernel SCSI
+    `DISK_MEDIA_CHANGE` uevents. `TapeWatcher` polls `sg_turs` lightly (e.g. every 5s),
+    fires `TapeAgent.handle_tape_insertion()` once on a `not-ready -> ready` rising edge,
+    and waits for media removal/ejection before re-arming (never spam-looping on failure).
+    """
+
+    def __init__(
+        self,
+        agent: TapeAgent,
+        *,
+        poll_interval_seconds: float = 5.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if poll_interval_seconds <= 0:
+            raise ValueError("poll_interval_seconds must be > 0")
+        self.agent = agent
+        self.poll_interval_seconds = poll_interval_seconds
+        self._sleep = sleep_fn
+        self.media_present = False
+
+    def poll_once(self) -> TapeAgentResult | None:
+        """Check drive readiness once; run `TapeAgent` only on rising edge (`absent -> ready`)."""
+        sg_device = self.agent.config.tape.sg_device
+        ready = self.agent.driver.test_unit_ready(sg_device)
+
+        if not ready:
+            self.media_present = False
+            return None
+
+        if self.media_present:
+            # Tape was already processed and has not been removed yet; do not re-trigger.
+            return None
+
+        self.media_present = True
+        result = self.agent.handle_tape_insertion()
+        # If the agent successfully ejected the tape, re-arm immediately for the next cartridge.
+        if not self.agent.driver.test_unit_ready(sg_device):
+            self.media_present = False
+        return result
+
+    def watch_forever(self, *, max_polls: int | None = None) -> None:
+        """Run the lightweight edge-triggered watch loop until interrupted (or `max_polls`)."""
+        polls = 0
+        while max_polls is None or polls < max_polls:
+            self.poll_once()
+            polls += 1
+            if max_polls is not None and polls >= max_polls:
+                break
+            self._sleep(self.poll_interval_seconds)

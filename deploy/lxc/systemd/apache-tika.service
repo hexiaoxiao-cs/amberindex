@@ -1,0 +1,21 @@
+[Unit]
+Description=Apache Tika Server (AmberIndex Native LXC, skipOcr=true)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amberindex
+Group=amberindex
+# Bounded JVM heap keeps Apache Tika lightweight inside LXC
+ExecStart=/usr/bin/java -Xms128m -Xmx512m \
+  -jar /opt/tika/tika-server-standard.jar \
+  -h 127.0.0.1 -p 9998 \
+  -c /etc/amberindex/tika-config.xml
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

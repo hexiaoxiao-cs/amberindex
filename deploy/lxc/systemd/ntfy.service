@@ -1,0 +1,21 @@
+[Unit]
+Description=ntfy Server (AmberIndex Native LXC Notification Hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ntfy
+Group=ntfy
+CacheDirectory=ntfy
+ExecStart=/usr/bin/ntfy serve \
+  --listen-http :8090 \
+  --cache-file /var/cache/ntfy/cache.db \
+  --attachment-cache-dir /var/cache/ntfy/attachments
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

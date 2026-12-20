@@ -21,7 +21,7 @@ from amberindex.packer import stage_path
 from amberindex.policy import PrivacyPolicy, load_policy
 from amberindex.projector import MeilisearchAdapter, MeilisearchProjector, SearchIndexClient
 from amberindex.scanner import Scanner
-from amberindex.tape.agent import TapeAgent
+from amberindex.tape.agent import TapeAgent, TapeWatcher
 from amberindex.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
 from amberindex.tape.driver import DiskUsage, RealLtoDriver, TapeDriver, get_filesystem_usage
 from amberindex.tape.manifest import ManifestVerificationError, import_tape_manifest
@@ -599,6 +599,28 @@ def _run_track1_check(sd_conf: Path, dir_conf: Path | None, engine_label: str) -
     if not ok:
         raise typer.Exit(code=1)
     console.print(f"[green]{engine_label} coexistence safeguards verified OK.[/green]")
+
+
+@tape_app.command("watch")
+def tape_watch(
+    interval: Annotated[
+        float,
+        typer.Option("--interval", help="Polling interval in seconds for LXC `sg_turs` watcher"),
+    ] = 5.0,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Edge-triggered `sg_turs` tape watcher daemon (ideal inside Proxmox LXC containers)."""
+    with _get_runtime(config) as rt:
+        agent = TapeAgent(rt.store, rt.tape_driver, rt.config, rt.notifier)
+        watcher = TapeWatcher(agent, poll_interval_seconds=interval)
+        console.print(
+            f"[green]Watching {rt.config.tape.sg_device}[/green] every {interval:.1f}s "
+            "(Ctrl+C to stop)..."
+        )
+        try:
+            watcher.watch_forever()
+        except KeyboardInterrupt:
+            console.print("[yellow]Tape watcher stopped.[/yellow]")
 
 
 @tape_app.command("import-manifest")

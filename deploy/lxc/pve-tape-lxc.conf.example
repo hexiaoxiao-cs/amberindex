@@ -1,0 +1,26 @@
+# Example Proxmox VE LXC config snippet for CT-Tape (Privileged LXC + LTO-9 SCSI Passthrough)
+# Path on Proxmox Host: /etc/pve/lxc/<CTID>.conf
+#
+# Runs Bareos SD, stenc, LTFS (FUSE), and AmberIndex tape-watcher in ~256-512 MB RAM!
+# Verify your drive's actual /dev/nstX and /dev/sgX paths on the PVE host via `lsscsi -g`.
+
+unprivileged: 0
+cores: 2
+memory: 512
+swap: 256
+# FUSE is required for mounting LTFS tapes at /mnt/ltfs
+features: fuse=1
+
+# Proxmox VE 8.1+ native device passthrough (recommended):
+dev0: /dev/nst0,mode=0660
+dev1: /dev/sg2,mode=0660
+
+# --- Alternative legacy cgroup2 syntax (PVE 7.x / older 8.0) ---
+# lxc.cgroup2.devices.allow: c 9:* rwm
+# lxc.cgroup2.devices.allow: c 21:* rwm
+# lxc.mount.entry: /dev/nst0 dev/nst0 none bind,optional,create=file
+# lxc.mount.entry: /dev/sg2 dev/sg2 none bind,optional,create=file
+
+# Bind-mount staging & Bacula/Bareos disk pool from Proxmox host
+mp0: /mnt/pve/tape_staging,mp=/mnt/tape_staging
+mp1: /mnt/pve/bareos_diskpool,mp=/mnt/bacula_backup

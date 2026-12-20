@@ -11,7 +11,7 @@ from amberindex.config import AmberindexConfig
 from amberindex.notify import RecordingNotifier
 from amberindex.packer import stage_path
 from amberindex.policy import load_policy
-from amberindex.tape.agent import TapeAgent
+from amberindex.tape.agent import TapeAgent, TapeWatcher
 from amberindex.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
 from amberindex.tape.driver import (
     DiskUsage,
@@ -294,6 +294,49 @@ def test_bconsole_job_status_parser() -> None:
     fail_out = "| 1043 | CopyUncopiedToTape | 2026-12-19 | C | F | 0 | 0 | E |"
     assert _parse_bconsole_job_status(ok_out) == "T"
     assert _parse_bconsole_job_status(fail_out) == "E"
+
+
+def test_lxc_tape_watcher_edge_trigger_and_no_spam_loop(tmp_path: Path) -> None:
+    """LXC TapeWatcher fires once on rising edge, re-arms on eject, never loops if stuck loaded."""
+    cfg = _make_config(tmp_path, abort_window=0)
+    store = InMemoryCatalogStore()
+    driver = MockTapeDriver()
+    notifier = RecordingNotifier()
+    agent = TapeAgent(store, driver, cfg, notifier)
+    watcher = TapeWatcher(agent, poll_interval_seconds=1.0, sleep_fn=lambda _: None)
+
+    # 1. Empty drive -> no action
+    assert watcher.poll_once() is None
+    assert watcher.media_present is False
+
+    # 2. Insert Bareos tape -> fires once, ejects, and automatically re-arms
+    bar_cart = MockCartridge(format="bareos", label="BAR-009", backing_dir=tmp_path / "bar9")
+    driver.insert_cartridge(bar_cart)
+    res1 = watcher.poll_once()
+    assert res1 is not None and res1.action == "bareos_flushed"
+    assert watcher.media_present is False  # re-armed immediately after eject
+
+    # 3. Insert tape while lock is held (tape stays loaded) -> MUST NOT re-fire until removed!
+    cfg.paths.drive_lock_file.parent.mkdir(parents=True, exist_ok=True)
+    import fcntl
+
+    with cfg.paths.drive_lock_file.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        driver.insert_cartridge(bar_cart)
+        res_busy = watcher.poll_once()
+        assert res_busy is not None and res_busy.action == "locked_busy"
+        assert watcher.media_present is True
+        # Second poll while same tape is still sitting in drive returns None (no spam!)
+        assert watcher.poll_once() is None
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    # Removing tape resets falling edge; re-inserting fires again cleanly
+    driver.loaded_cartridge = None
+    assert watcher.poll_once() is None
+    assert watcher.media_present is False
+    driver.insert_cartridge(bar_cart)
+    res2 = watcher.poll_once()
+    assert res2 is not None and res2.action == "bareos_flushed"
 
 
 def test_dynamic_watermark_70_85_90_circuit_breaker_and_bacula_alert(tmp_path: Path) -> None:
