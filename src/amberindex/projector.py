@@ -84,6 +84,17 @@ class MeilisearchAdapter:
 
         self._client = meilisearch.Client(url, api_key or None)
 
+    def _wait_checked(self, task_uid: int) -> None:
+        result = self._client.wait_for_task(task_uid)
+        status = getattr(result, "status", None) or (
+            result.get("status") if isinstance(result, dict) else None
+        )
+        if status == "failed":
+            err = getattr(result, "error", None) or (
+                result.get("error") if isinstance(result, dict) else None
+            )
+            raise RuntimeError(f"Meilisearch task {task_uid} failed: {err}")
+
     def ensure_index(
         self,
         index_name: str,
@@ -93,12 +104,13 @@ class MeilisearchAdapter:
         embedding_dimensions: int,
     ) -> None:
         task = self._client.create_index(index_name, {"primaryKey": "id"})
+        # Ignore `index_already_exists` if index is already present
         self._client.wait_for_task(task.task_uid)
         idx = self._client.index(index_name)
         t1 = idx.update_filterable_attributes(list(filterable_attributes))
-        self._client.wait_for_task(t1.task_uid)
+        self._wait_checked(t1.task_uid)
         t2 = idx.update_searchable_attributes(list(searchable_attributes))
-        self._client.wait_for_task(t2.task_uid)
+        self._wait_checked(t2.task_uid)
         t3 = idx.update_embedders(
             {
                 "default": {
@@ -107,7 +119,7 @@ class MeilisearchAdapter:
                 }
             }
         )
-        self._client.wait_for_task(t3.task_uid)
+        self._wait_checked(t3.task_uid)
 
     def clear_index(self, index_name: str) -> None:
         try:
@@ -119,9 +131,17 @@ class MeilisearchAdapter:
     def upsert_documents(self, index_name: str, docs: Sequence[dict[str, Any]]) -> None:
         if not docs:
             return
+        # Meilisearch v1.13+ requires documents without embeddings to explicitly pass
+        # `_vectors: {"default": None}` when a `userProvided` embedder is configured.
+        prepared: list[dict[str, Any]] = []
+        for doc in docs:
+            payload = dict(doc)
+            if "_vectors" not in payload:
+                payload["_vectors"] = {"default": None}
+            prepared.append(payload)
         idx = self._client.index(index_name)
-        task = idx.add_documents(list(docs), primary_key="id")
-        self._client.wait_for_task(task.task_uid)
+        task = idx.add_documents(prepared, primary_key="id")
+        self._wait_checked(task.task_uid)
 
     def get_document(self, index_name: str, doc_id: str) -> dict[str, Any] | None:
         idx = self._client.index(index_name)

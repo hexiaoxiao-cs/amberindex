@@ -254,8 +254,9 @@ def test_amberctl_full_end_to_end_smoke(tmp_path: Path) -> None:
             ],
         )
         assert r_restore.exit_code == 0
-        assert "Restored 2 file(s)" in r_restore.stdout
-        assert "SHA-256 verified" in r_restore.stdout
+        restore_norm = " ".join(r_restore.stdout.split())
+        assert "Restored 2 file(s)" in restore_norm
+        assert "SHA-256 verified" in restore_norm
 
         restored_files = {compute_sha256(p) for p in restore_dir.rglob("*") if p.is_file()}
         assert restored_files == {photo_sha, note_sha}
@@ -316,4 +317,4 @@ def test_amberctl_full_end_to_end_smoke(tmp_path: Path) -> None:
             ],
         )
         assert r_dr_restore.exit_code == 0
-        assert "SHA-256 verified" in r_dr_restore.stdout
+        assert "SHA-256 verified" in " ".join(r_dr_restore.stdout.split())

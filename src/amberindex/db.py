@@ -187,17 +187,40 @@ def enqueue_job(
     priority: int = 0,
     max_attempts: int = 3,
 ) -> int | None:
-    """Enqueue a DAG job idempotently (no-op if `(sha256, plugin_name)` already exists)."""
+    """Enqueue a DAG job idempotently.
+
+    - Stage 1 & 2 jobs are strictly deduplicated (`DO NOTHING` on conflict) so moves/renames
+      never re-trigger deterministic or AI extractors.
+    - Stage 3 (`projector`) jobs reset finished rows back to `pending` so Meilisearch always
+      reflects newly completed enrichments, embeddings, or location changes.
+    """
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO jobs (sha256, stage, plugin_name, priority, max_attempts)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (sha256, plugin_name) DO NOTHING
-            RETURNING id
-            """,
-            (sha256, stage, plugin_name, priority, max_attempts),
-        )
+        if stage == 3:
+            cur.execute(
+                """
+                INSERT INTO jobs (sha256, stage, plugin_name, priority, max_attempts)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (sha256, plugin_name) DO UPDATE SET
+                    status = 'pending',
+                    attempts = 0,
+                    locked_until = NULL,
+                    last_error = NULL,
+                    updated_at = now()
+                WHERE jobs.stage = 3 AND jobs.status <> 'running'
+                RETURNING id
+                """,
+                (sha256, stage, plugin_name, priority, max_attempts),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO jobs (sha256, stage, plugin_name, priority, max_attempts)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (sha256, plugin_name) DO NOTHING
+                RETURNING id
+                """,
+                (sha256, stage, plugin_name, priority, max_attempts),
+            )
         row = cur.fetchone()
         return int(row["id"]) if row is not None else None
 

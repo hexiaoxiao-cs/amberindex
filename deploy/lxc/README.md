@@ -49,10 +49,11 @@ sudo bash /tmp/amberindex/deploy/lxc/install-data-lxc.sh
 ```
 
 Then:
-1. Create PostgreSQL role & database `amberindex`:
+1. Create PostgreSQL role, UTF-8 database `amberindex`, and pre-enable extensions (`vector` requires superuser):
    ```bash
    sudo -u postgres psql -c "CREATE USER amberindex WITH PASSWORD 'strong-password';"
-   sudo -u postgres psql -c "CREATE DATABASE amberindex OWNER amberindex;"
+   sudo -u postgres psql -c "CREATE DATABASE amberindex OWNER amberindex ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';"
+   sudo -u postgres psql -d amberindex -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;"
    ```
 2. Update `/etc/amberindex/amberindex.yaml` with the PostgreSQL DSN, Meilisearch key (from
    `/etc/amberindex/meilisearch.env`), and your local Qwen 4 LAN endpoint.

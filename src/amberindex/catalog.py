@@ -1405,6 +1405,14 @@ class InMemoryCatalogStore:
     ) -> int | None:
         key = (sha256, plugin_name)
         if key in self._job_keys:
+            existing = self.jobs[self._job_keys[key]]
+            if stage == 3 and existing["stage"] == 3 and existing["status"] != "running":
+                existing["status"] = "pending"
+                existing["attempts"] = 0
+                existing["locked_until"] = None
+                existing["last_error"] = None
+                existing["updated_at"] = _utcnow()
+                return int(existing["id"])
             return None
         self._job_seq += 1
         now = _utcnow()

@@ -8,10 +8,9 @@ Type=simple
 User=ntfy
 Group=ntfy
 CacheDirectory=ntfy
-ExecStart=/usr/bin/ntfy serve \
+ExecStart=/usr/local/bin/ntfy serve \
   --listen-http :8090 \
-  --cache-file /var/cache/ntfy/cache.db \
-  --attachment-cache-dir /var/cache/ntfy/attachments
+  --cache-file /var/cache/ntfy/cache.db
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

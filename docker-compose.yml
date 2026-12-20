@@ -61,7 +61,6 @@ services:
     command: ["serve"]
     environment:
       NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
-      NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
     ports:
       - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${NTFY_PORT:-8090}:80"
     volumes:

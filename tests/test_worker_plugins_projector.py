@@ -221,6 +221,25 @@ def test_stage1_to_stage2_dag_privacy_gating_and_projector_rebuild(tmp_path: Pat
     assert set(rebuilt_tax.keys()).issubset(TIER0_SAFE_SEARCH_FIELDS)
 
 
+def test_stage3_projector_job_reenqueues_after_completion() -> None:
+    """Completing a projector job must allow re-projection when later enrichments arrive."""
+    store = InMemoryCatalogStore()
+    sha = "d" * 64
+    store.upsert_object(sha256=sha, size_bytes=10, mime_type="text/plain", privacy_tier=1)
+
+    j1 = store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+    assert j1 is not None
+    claimed = store.claim_next_job(stage=3, plugin_names=("projector",))
+    assert claimed is not None
+    store.complete_job(int(claimed["id"]), status="done")
+
+    # Re-enqueueing stage=3 resets finished job back to pending (unlike stage 1/2!)
+    j2 = store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+    assert j2 == j1
+    claimed2 = store.claim_next_job(stage=3, plugin_names=("projector",))
+    assert claimed2 is not None and claimed2["status"] == "running"
+
+
 def test_extraction_context_forbids_ltfs_tape_reads(tmp_path: Path) -> None:
     """Invariant 2: ExtractionContext rejects any file inside ltfs_mountpoint."""
     cfg = _make_config(tmp_path)

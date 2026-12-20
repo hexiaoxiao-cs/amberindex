@@ -1,6 +1,6 @@
 [Unit]
 Description=AmberIndex Stage 3 Meilisearch Hybrid Projector Worker
-After=network-online.target postgresql.service
+After=network-online.target postgresql.service meilisearch.service
 Wants=network-online.target
 
 [Service]

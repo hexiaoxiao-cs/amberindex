@@ -5,17 +5,20 @@
 #   sudo bash deploy/lxc/install-data-lxc.sh
 
 set -euo pipefail
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APP_DIR="/opt/amberindex"
 CFG_DIR="/etc/amberindex"
 TIKA_VERSION="${TIKA_VERSION:-3.1.0}"
 MEILI_VERSION="${MEILI_VERSION:-v1.13.3}"
+NTFY_VERSION="${NTFY_VERSION:-2.38.4}"
 
 echo "==> [1/7] Installing system packages (PG17 + pgvector, Java JRE for Tika, media tools)..."
 apt-get update
 apt-get install -y --no-install-recommends \
-  ca-certificates curl gnupg lsb-release \
+  ca-certificates curl gnupg lsb-release openssl rsync \
   python3.12 python3.12-venv \
   exiftool ffmpeg libvips42 poppler-utils zstd \
   openjdk-21-jre-headless
@@ -69,13 +72,20 @@ if [ ! -f /opt/tika/tika-server-standard.jar ]; then
 fi
 cp "${APP_DIR}/deploy/tika/tika-config.xml" "${CFG_DIR}/tika-config.xml"
 
-echo "==> [6/7] Installing ntfy native package..."
-if ! command -v ntfy >/dev/null 2>&1; then
-  curl -fsSL https://archive.heckel.io/apt/pubkey.txt | gpg --dearmor -o /usr/share/keyrings/archive.heckel.io.gpg
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/archive.heckel.io.gpg] https://archive.heckel.io/apt debian main" \
-    > /etc/apt/sources.list.d/archive.heckel.io.list
-  apt-get update
-  apt-get install -y ntfy
+echo "==> [6/7] Installing ntfy (${NTFY_VERSION}) native binary from GitHub Releases..."
+if [ ! -x /usr/local/bin/ntfy ]; then
+  ARCH="$(dpkg --print-architecture)"
+  case "${ARCH}" in
+    amd64) NTFY_ARCH="linux_amd64" ;;
+    arm64) NTFY_ARCH="linux_arm64" ;;
+    *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;;
+  esac
+  TMP_NTFY="$(mktemp -d)"
+  curl -fsSL "https://github.com/binwiederhier/ntfy/releases/download/v${NTFY_VERSION}/ntfy_${NTFY_VERSION}_${NTFY_ARCH}.tar.gz" \
+    -o "${TMP_NTFY}/ntfy.tar.gz"
+  tar -xzf "${TMP_NTFY}/ntfy.tar.gz" -C "${TMP_NTFY}" --strip-components=1
+  install -m 0755 "${TMP_NTFY}/ntfy" /usr/local/bin/ntfy
+  rm -rf "${TMP_NTFY}"
 fi
 
 echo "==> [7/7] Installing configs and systemd units..."

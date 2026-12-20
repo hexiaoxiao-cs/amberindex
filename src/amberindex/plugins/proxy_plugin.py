@@ -108,6 +108,27 @@ class ProxyPlugin:
         except Exception:
             return False
 
+    def _probe_duration_seconds(self, source_path: Path) -> float | None:
+        if not shutil.which(self._ffprobe) and self._run_cmd is _default_run_cmd:
+            return None
+        try:
+            proc = self._run_cmd(
+                [
+                    self._ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(source_path),
+                ]
+            )
+            val = float(proc.stdout.strip())
+            return val if val > 0 else None
+        except Exception:
+            return None
+
     def _generate_video_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
         assert ctx.source_path is not None
         if not shutil.which(self._ffmpeg) and self._run_cmd is _default_run_cmd:
@@ -117,8 +138,12 @@ class ProxyPlugin:
         out_dir.mkdir(parents=True, exist_ok=True)
         outputs: list[ArtifactOutput] = []
 
+        duration = self._probe_duration_seconds(ctx.source_path)
+        sample_fps = max(0.1, min(9.0, 9.0 / duration)) if duration else 0.5
+
         storyboard_name = "storyboard_3x3.webp"
         storyboard_path = out_dir / storyboard_name
+        # Force static `libwebp` (never `libwebp_anim`) so single-frame 3x3 tiles encode reliably.
         self._run_cmd(
             [
                 self._ffmpeg,
@@ -126,9 +151,13 @@ class ProxyPlugin:
                 "-i",
                 str(ctx.source_path),
                 "-vf",
-                "fps=1/10,scale=340:-1,tile=3x3",
+                f"fps={sample_fps:.4f},scale=340:-2,tile=3x3:padding=2:margin=2",
                 "-frames:v",
                 "1",
+                "-c:v",
+                "libwebp",
+                "-quality",
+                "80",
                 str(storyboard_path),
             ]
         )
