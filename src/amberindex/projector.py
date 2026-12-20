@@ -21,6 +21,7 @@ from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import EndpointLocality, PrivacyRuntimeConfig, load_config
 from amberindex.db import Database
 from amberindex.desensitize import build_desensitizer
+from amberindex.plugins import PluginRegistry, build_default_registry
 from amberindex.policy import PrivacyTier, sanitize_search_document
 
 logger = logging.getLogger(__name__)
@@ -306,6 +307,7 @@ class MeilisearchProjector:
         remote_tier0_policy: str = "block",
         custom_redact_patterns: Sequence[str] = (),
         privacy_config: PrivacyRuntimeConfig | None = None,
+        registry: PluginRegistry | None = None,
     ) -> None:
         self.store = store
         self.search_client = search_client
@@ -318,6 +320,7 @@ class MeilisearchProjector:
         self._desensitizer = build_desensitizer(
             custom_redact_patterns, privacy_config=privacy_config
         )
+        self._registry = registry or build_default_registry()
 
     def configure_index(self) -> None:
         self.search_client.ensure_index(
@@ -418,41 +421,8 @@ class MeilisearchProjector:
                 if pname not in latest_by_plugin:
                     latest_by_plugin[pname] = dict(enr["payload"])
 
-            exif = latest_by_plugin.get("exiftool", {})
-            tika = latest_by_plugin.get("tika", {})
-            qwen = latest_by_plugin.get("qwen4_understand", {})
-            immich = latest_by_plugin.get("immich", {})
-
-            if exif.get("taken_year") is not None:
-                doc["taken_year"] = int(exif["taken_year"])
-            if qwen.get("doc_type"):
-                doc["doc_type"] = str(qwen["doc_type"])
-            summary = str(qwen.get("summary") or immich.get("description") or "").strip()
-            if summary:
-                doc["summary"] = summary
-
-            entities: list[str] = list(qwen.get("entities") or [])
-            for person in immich.get("people") or []:
-                p_str = str(person)
-                if p_str and p_str not in entities:
-                    entities.append(p_str)
-            if entities:
-                doc["entities"] = entities
-
-            tags: list[str] = list(qwen.get("tags") or [])
-            for album in immich.get("albums") or []:
-                a_str = str(album)
-                if a_str and a_str not in tags:
-                    tags.append(a_str)
-            if immich.get("is_favorite") and "favorite" not in tags:
-                tags.append("favorite")
-            if tags:
-                doc["tags"] = tags
-
-            if qwen.get("extracted_key_text"):
-                doc["extracted_key_text"] = str(qwen["extracted_key_text"])
-            if tika.get("text_content"):
-                doc["text_content"] = str(tika["text_content"])
+            # Delegate enrichment -> search-field mapping to self-describing plugins & mappers
+            doc.update(self._registry.merge_search_fields(latest_by_plugin))
 
             embeddings = self.store.list_embeddings(sha256)
             if embeddings and (

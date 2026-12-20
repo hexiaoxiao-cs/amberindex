@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 import httpx
 
+from amberindex.config import AmberindexConfig, EndpointLocality
 from amberindex.desensitize import build_desensitizer
 from amberindex.plugins.base import ExtractionContext, ExtractionResult, mime_matches
 from amberindex.policy import PrivacyTier
@@ -20,6 +21,7 @@ class TikaPlugin:
     version: int = 1
     stage: Literal[1, 2] = 1
     min_privacy_tier: int = int(PrivacyTier.TIER1_METADATA_ONLY)
+    depends_on: tuple[str, ...] = ()
     mime_prefixes: tuple[str, ...] = (
         "application/pdf",
         "text/",
@@ -33,6 +35,14 @@ class TikaPlugin:
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
+
+    def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
+        return config.tika.locality
+
+    def to_search_fields(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("text_content"):
+            return {"text_content": str(payload["text_content"])}
+        return {}
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
         priv_cfg = ctx.config.privacy

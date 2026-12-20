@@ -78,6 +78,10 @@ amberctl tape import-manifest /mnt/ltfs                 # Self-healing DR: rebui
 amberctl tape check-bareos /etc/bareos/bareos-sd.d --dir-conf /etc/bareos/bareos-dir.d
 amberctl abort                                          # Cancel active 30s auto-flush countdown
 amberctl policy check <path>                            # Dry-run 3-tier Default-Deny privacy policy
+amberctl source list                                    # List all plug-and-play BackupSource plugins & 2x coverage
+amberctl source backup <nas-hot|immich> --pair ARC-001  # Stage any registered BackupSource into a Dual-Copy batch
+amberctl target init-disk DISK-001B --pair ARC-001 --mount /mnt/cold_hdd  # Init offline cold HDD ArchiveTarget
+amberctl target flush-disk DISK-001B --pair ARC-001 --mount /mnt/cold_hdd --slot B  # Mix LTO Copy A + HDD Copy B
 amberctl immich status                                  # Inspect Immich originals, DB dump freshness & 2x LTO coverage
 amberctl immich scan                                    # Read-only scan of Immich (skips regenerable thumbs/encoded-video)
 amberctl immich sync-meta                               # Sync Immich albums, people & favorites into catalog & search

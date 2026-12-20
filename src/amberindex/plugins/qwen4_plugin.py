@@ -18,6 +18,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from amberindex.config import AmberindexConfig, EndpointLocality
 from amberindex.desensitize import Desensitizer, build_desensitizer
 from amberindex.plugins.base import ExtractionContext, ExtractionResult
 from amberindex.policy import PrivacyTier
@@ -110,10 +111,28 @@ class Qwen4UnderstandPlugin:
     version: int = 1
     stage: Literal[1, 2] = 2
     min_privacy_tier: int = int(PrivacyTier.TIER2_AI_ALLOWED)
+    depends_on: tuple[str, ...] = ()
     mime_prefixes: tuple[str, ...] = ("",)
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
+
+    def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
+        return config.ai.locality
+
+    def to_search_fields(self, payload: dict[str, Any]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if payload.get("doc_type"):
+            fields["doc_type"] = str(payload["doc_type"])
+        if payload.get("summary"):
+            fields["summary"] = str(payload["summary"])
+        if payload.get("entities"):
+            fields["entities"] = list(payload["entities"])
+        if payload.get("tags"):
+            fields["tags"] = list(payload["tags"])
+        if payload.get("extracted_key_text"):
+            fields["extracted_key_text"] = str(payload["extracted_key_text"])
+        return fields
 
     def _select_visual_proxy(self, ctx: ExtractionContext) -> Path | None:
         for preferred in ("vlm_proxy_1024", "storyboard_3x3", "thumb_webp"):
@@ -249,10 +268,14 @@ class Qwen4EmbedderPlugin:
     version: int = 1
     stage: Literal[1, 2] = 2
     min_privacy_tier: int = int(PrivacyTier.TIER2_AI_ALLOWED)
+    depends_on: tuple[str, ...] = ("qwen4_understand",)
     mime_prefixes: tuple[str, ...] = ("",)
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
+
+    def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
+        return config.ai.locality
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
         priv = ctx.config.privacy

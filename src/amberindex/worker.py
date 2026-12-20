@@ -10,27 +10,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
-from amberindex.config import AmberindexConfig, load_config
+from amberindex.config import AmberindexConfig, EndpointLocality, load_config
 from amberindex.db import Database
-from amberindex.plugins.base import ExtractionContext, PluginRegistry
-from amberindex.plugins.exiftool_plugin import ExifToolPlugin
-from amberindex.plugins.proxy_plugin import ProxyPlugin
-from amberindex.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
-from amberindex.plugins.tika_plugin import TikaPlugin
+from amberindex.plugins import build_default_registry
+from amberindex.plugins.base import ExtractionContext, ExtractorPlugin, PluginRegistry
 from amberindex.policy import PrivacyPolicy, PrivacyTier, load_policy
 
 logger = logging.getLogger(__name__)
-
-
-def build_default_registry() -> PluginRegistry:
-    """Register all built-in Stage 1 and Stage 2 extractor plugins."""
-    registry = PluginRegistry()
-    registry.register(ExifToolPlugin())
-    registry.register(TikaPlugin())
-    registry.register(ProxyPlugin())
-    registry.register(Qwen4UnderstandPlugin())
-    registry.register(Qwen4EmbedderPlugin())
-    return registry
 
 
 class Worker:
@@ -129,19 +115,15 @@ class Worker:
             if not self.store.has_incomplete_stage1_jobs_for_batch(batch_id):
                 self.store.mark_batch_stage1_done(batch_id, True)
 
-    def _plugin_locality(self, plugin_name: str) -> Literal["local", "remote"]:
-        if plugin_name == "tika":
-            return self.config.tika.locality
-        if plugin_name in {"qwen4_understand", "embedder"}:
-            return self.config.qwen4.locality
-        return "local"
+    def _plugin_locality(self, plugin_name: str) -> EndpointLocality:
+        return self.registry.plugin_locality(plugin_name, self.config)
 
-    def _stage2_allowed_for_tier(self, tier: PrivacyTier) -> bool:
+    def _plugin_allowed_for_tier(self, plugin: ExtractorPlugin, tier: PrivacyTier) -> bool:
         priv = self.config.privacy
         return self.policy.evaluate_endpoint(
             tier,
-            locality=self.config.qwen4.locality,
-            requires_tier2=True,
+            locality=self._plugin_locality(plugin.name),
+            requires_tier2=(plugin.min_privacy_tier >= int(PrivacyTier.TIER2_AI_ALLOWED)),
             allow_sensitive_on_local=priv.allow_sensitive_on_local,
             desensitize_remote_requests=priv.desensitize_remote_requests,
             remote_tier0_policy=priv.remote_tier0_policy,
@@ -156,16 +138,31 @@ class Worker:
         if stage == 1:
             if not self.store.has_incomplete_stage1_jobs_for_sha256(sha256):
                 self._refresh_batch_stage1_flags(sha256)
-                if self._stage2_allowed_for_tier(tier):
+                # Dynamically enqueue Stage 2 root plugins (depends_on == ()) allowed by policy
+                for s2_plugin in self.registry.stage_root_plugins(2):
+                    if self._plugin_allowed_for_tier(s2_plugin, tier):
+                        self.store.enqueue_job(
+                            sha256=sha256,
+                            stage=2,
+                            plugin_name=s2_plugin.name,
+                        )
+                self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+        elif stage == 2:
+            # Dynamically enqueue downstream Stage 2 plugins whose `depends_on` are satisfied
+            completed_names = {
+                str(j["plugin_name"])
+                for j in self.store.list_jobs(sha256=sha256, stage=2)
+                if j["status"] == "done"
+            }
+            for downstream in self.registry.downstream_plugins(
+                plugin_name, stage=2, completed_names=completed_names
+            ):
+                if self._plugin_allowed_for_tier(downstream, tier):
                     self.store.enqueue_job(
                         sha256=sha256,
                         stage=2,
-                        plugin_name="qwen4_understand",
+                        plugin_name=downstream.name,
                     )
-                self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
-        elif stage == 2:
-            if plugin_name == "qwen4_understand" and self._stage2_allowed_for_tier(tier):
-                self.store.enqueue_job(sha256=sha256, stage=2, plugin_name="embedder")
             self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
 
     def run_once(self, stage: Literal[1, 2]) -> bool:

@@ -11,24 +11,19 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import os
 import re
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
-from amberindex.packer import validate_safe_batch_id
-from amberindex.policy import normalize_rel_path
-from amberindex.scanner import compute_sha256
 from amberindex.tape.driver import TapeDriver
 from amberindex.tape.manifest import export_tape_manifest
 from amberindex.tape.watermark import EvictionEngine
+from amberindex.targets.base import write_and_verify_batch_to_directory
 
 _ARC_SLOT_RE = re.compile(r"^(ARC-\d{3,})([AB])$")
 
@@ -42,17 +37,6 @@ class TapeAgentResult:
     evicted_batches: tuple[str, ...] = field(default_factory=tuple)
     aborted: bool = False
     error: str | None = None
-
-
-def _drop_page_cache(path: Path) -> None:
-    """Flush file buffers and advise OS kernel to evict page cache before tape readback."""
-    try:
-        with path.open("rb") as fh:
-            os.fsync(fh.fileno())
-            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-    except OSError:
-        pass
 
 
 def parse_ltfs_copy_slot(volume_id: str) -> tuple[str, str]:
@@ -163,102 +147,14 @@ class TapeAgent:
         mountpoint: Path,
     ) -> int:
         """Sequentially copy staged batch files to LTFS, readback-verify SHA-256, & update DB."""
-        validate_safe_batch_id(batch_id)
-        staging_batches_root = (self.config.paths.staging_root / "batches").resolve()
-        staging_batch_dir = (staging_batches_root / batch_id).resolve()
-        if (
-            not staging_batch_dir.is_relative_to(staging_batches_root)
-            or staging_batch_dir == staging_batches_root
-            or not staging_batch_dir.is_dir()
-        ):
-            raise FileNotFoundError(f"Staging batch directory missing: {staging_batch_dir}")
-
-        staging_locs = self.store.list_locations_for_batch(
-            batch_id, volume_id="STAGING", active_only=True
-        )
-        if not staging_locs:
-            raise RuntimeError(
-                f"Refusing to flush batch {batch_id!r}: no active STAGING locations in catalog."
-            )
-
-        tape_batch_dir = mountpoint / "batches" / batch_id
-        tape_batch_dir.mkdir(parents=True, exist_ok=True)
-
-        # Collect physical files in staging batch (both `.tar` bundles and loose files)
-        files_to_copy: list[tuple[Path, Path, str]] = []
-        for dirpath, dirnames, filenames in os.walk(staging_batch_dir):
-            dirnames[:] = sorted(dirnames)
-            for fname in sorted(filenames):
-                src = Path(dirpath) / fname
-                if not src.is_symlink() and src.is_file():
-                    rel_under_batch = src.relative_to(staging_batch_dir)
-                    tape_rel = normalize_rel_path(Path("batches") / batch_id / rel_under_batch)
-                    files_to_copy.append((src, tape_batch_dir / rel_under_batch, tape_rel))
-
-        # 1. Sequential stream write to LTFS tape
-        written_bytes = 0
-        expected_hashes: list[tuple[Path, str, str]] = []
-        for src, dst, tape_rel in files_to_copy:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            expected_sha = compute_sha256(src)
-            shutil.copyfile(src, dst)
-            _drop_page_cache(dst)
-            written_bytes += dst.stat().st_size
-            expected_hashes.append((dst, expected_sha, tape_rel))
-
-        # 2. Post-write readback SHA-256 verification directly from mounted tape
-        verified_sha_by_rel: dict[str, str] = {}
-        for dst, expected_sha, tape_rel in expected_hashes:
-            actual_sha = compute_sha256(dst)
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"Tape readback SHA-256 mismatch for {dst}: "
-                    f"expected={expected_sha}, got={actual_sha}"
-                )
-            verified_sha_by_rel[tape_rel] = actual_sha
-
-        # 3. Verify EVERY catalog location in `staging_locs` matches a verified tape file
-        #    BEFORE recording `verified_at` (prevents false verification on partial/missing files!)
-        for loc in staging_locs:
-            phys_rel = normalize_rel_path(
-                str(loc["container_path"]) if loc["container_path"] else str(loc["rel_path"])
-            )
-            if phys_rel not in verified_sha_by_rel:
-                raise RuntimeError(
-                    f"Staging catalog integrity mismatch in {batch_id!r}: physical file "
-                    f"{phys_rel!r} was not written/verified on tape {volume_id!r}."
-                )
-            if not loc["container_path"] and verified_sha_by_rel[phys_rel] != str(loc["sha256"]):
-                raise RuntimeError(
-                    f"Loose file SHA-256 mismatch for {phys_rel!r} in {batch_id!r}: "
-                    f"catalog={loc['sha256']}, tape={verified_sha_by_rel[phys_rel]}"
-                )
-
-        # 4. Record verified cold locations in PostgreSQL SoT (preserving tar data_offset!)
-        verified_ts = datetime.now(UTC)
-        for loc in staging_locs:
-            self.store.upsert_location(
-                sha256=str(loc["sha256"]),
-                volume_id=volume_id,
-                container_path=str(loc["container_path"] or ""),
-                rel_path=str(loc["rel_path"]),
-                data_offset=loc["data_offset"],
-                data_size=loc["data_size"],
-                codec=str(loc["codec"] or "none"),
-                mtime=loc["mtime"],
-                batch_id=batch_id,
-                verified_at=verified_ts,
-                state="active",
-            )
-            self.store.enqueue_job(sha256=str(loc["sha256"]), stage=3, plugin_name="projector")
-
-        self.store.record_batch_copy_verified(
+        return write_and_verify_batch_to_directory(
+            store=self.store,
+            staging_root=self.config.paths.staging_root,
             batch_id=batch_id,
-            copy_slot=copy_slot,
             volume_id=volume_id,
-            verified_at=verified_ts,
+            copy_slot=copy_slot,
+            target_mountpoint=mountpoint,
         )
-        return written_bytes
 
     def handle_tape_insertion(self) -> TapeAgentResult:
         """Run the full-auto tape insertion state machine (Section 8.3)."""

@@ -1,0 +1,269 @@
+"""Search, Object Inspector, and Artifact streaming routes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
+
+from amberindex.desensitize import build_desensitizer
+from amberindex.policy import PrivacyTier
+from amberindex.web.deps import (
+    ServicesDep,
+    iso_format,
+    pick_thumbnail_artifact,
+    require_auth,
+)
+
+router = APIRouter(tags=["search"])
+
+
+@router.get("/api/search", dependencies=[Depends(require_auth)])
+def api_search(
+    svc: ServicesDep,
+    q: str = Query(default="", max_length=500),
+    tier: str | None = Query(default=None),
+    volume: str | None = Query(default=None),
+    doc_type: str | None = Query(default=None),
+    privacy_tier: int | None = Query(default=None, ge=0, le=2),
+    hybrid: bool = Query(default=False),
+    limit: int = Query(default=30, ge=1, le=100),
+) -> dict[str, Any]:
+    filters: dict[str, Any] = {}
+    if tier:
+        filters["tiers"] = tier
+    if volume:
+        filters["volume_ids"] = volume
+    if doc_type:
+        filters["doc_type"] = doc_type
+    if privacy_tier is not None:
+        filters["privacy_tier"] = privacy_tier
+
+    core = svc.as_core_services()
+    hits, used_hybrid = core.search_raw(q, filters=filters or None, hybrid=hybrid, limit=limit)
+
+    allow_tier0 = core.can_expose_tier0_on_web()
+    desensitizer = (
+        build_desensitizer(privacy_config=svc.config.privacy)
+        if core.must_desensitize_web()
+        else None
+    )
+
+    enriched_hits: list[dict[str, Any]] = []
+    for hit in hits:
+        sha = str(hit["id"])
+        obj = svc.store.get_object(sha)
+        if obj is None:
+            continue
+
+        ptier = PrivacyTier(int(obj["privacy_tier"]))
+        live_locs = svc.store.list_locations_for_sha256(sha, active_only=True)
+        paths = sorted({str(loc["rel_path"]) for loc in live_locs})
+        filenames = sorted({Path(p).name for p in paths if p})
+        volume_ids = sorted({str(loc["volume_id"]) for loc in live_locs})
+        tiers: list[str] = []
+        verified_cold_vols: set[str] = set()
+        for loc in live_locs:
+            vol = svc.store.get_volume(str(loc["volume_id"]))
+            if vol is not None:
+                if str(vol["tier"]) not in tiers:
+                    tiers.append(str(vol["tier"]))
+                if vol["tier"] == "cold" and loc.get("verified_at") is not None:
+                    verified_cold_vols.add(str(vol["volume_id"]))
+
+        item: dict[str, Any] = {
+            "sha256": sha,
+            "filenames": filenames,
+            "paths": paths,
+            "volume_ids": volume_ids,
+            "tiers": tiers,
+            "size_bytes": int(obj["size_bytes"]),
+            "mime_type": str(obj["mime_type"]),
+            "privacy_tier": int(ptier),
+            "verified_cold_copies": len(verified_cold_vols),
+            "has_av1_online": bool(hit.get("has_av1_online", False)),
+            "thumbnail_url": None,
+            "doc_type": None,
+            "summary": None,
+            "tags": [],
+            "taken_year": None,
+        }
+
+        if ptier > PrivacyTier.TIER0_BLACKLIST or allow_tier0:
+            artifacts = svc.store.list_artifacts(sha)
+            thumb_type = pick_thumbnail_artifact(artifacts)
+            if thumb_type is not None:
+                item["thumbnail_url"] = f"/api/artifacts/{sha}/{thumb_type}"
+            item["doc_type"] = hit.get("doc_type")
+            item["summary"] = hit.get("summary")
+            item["tags"] = list(hit.get("tags") or [])
+            item["taken_year"] = hit.get("taken_year")
+
+        if desensitizer is not None:
+            item = desensitizer.desensitize_payload(item)
+
+        enriched_hits.append(item)
+
+    return {
+        "query": q,
+        "hybrid_used": used_hybrid,
+        "total": len(enriched_hits),
+        "hits": enriched_hits,
+    }
+
+
+@router.get("/api/objects/{sha256}", dependencies=[Depends(require_auth)])
+def api_object_detail(
+    sha256: str,
+    svc: ServicesDep,
+) -> dict[str, Any]:
+    obj = svc.store.get_object(sha256)
+    if obj is None:
+        raise HTTPException(status_code=404, detail=f"Object not found: {sha256}")
+
+    core = svc.as_core_services()
+    ptier = PrivacyTier(int(obj["privacy_tier"]))
+    locations: list[dict[str, Any]] = []
+    restore_commands: list[dict[str, str]] = []
+    seen_vols: set[str] = set()
+
+    for loc in svc.store.list_locations_for_sha256(sha256, active_only=False):
+        vol = svc.store.get_volume(str(loc["volume_id"]))
+        vol_tier = str(vol["tier"]) if vol is not None else "unknown"
+        vol_status = str(vol["status"]) if vol is not None else "unknown"
+        locations.append(
+            {
+                "id": loc.get("id"),
+                "volume_id": str(loc["volume_id"]),
+                "volume_tier": vol_tier,
+                "volume_status": vol_status,
+                "container_path": str(loc["container_path"] or ""),
+                "rel_path": str(loc["rel_path"]),
+                "data_offset": loc.get("data_offset"),
+                "data_size": loc.get("data_size"),
+                "codec": str(loc.get("codec") or "none"),
+                "batch_id": loc.get("batch_id"),
+                "mtime": iso_format(loc.get("mtime")),
+                "verified_at": iso_format(loc.get("verified_at")),
+                "state": str(loc["state"]),
+            }
+        )
+        if loc["state"] == "active" and str(loc["volume_id"]) not in seen_vols:
+            vid = str(loc["volume_id"])
+            seen_vols.add(vid)
+            restore_commands.append(
+                {
+                    "volume_id": vid,
+                    "tier": vol_tier,
+                    "command": f"amberctl restore {sha256} --volume {vid} --out ./restored",
+                }
+            )
+
+    relations = [
+        {
+            "source_sha256": str(r["source_sha256"]),
+            "derived_sha256": str(r["derived_sha256"]),
+            "relation_type": str(r["relation_type"]),
+            "params": dict(r.get("params") or {}),
+            "created_at": iso_format(r.get("created_at")),
+        }
+        for r in svc.store.list_relations(sha256)
+    ]
+
+    artifacts: list[dict[str, Any]] = []
+    enrichments: list[dict[str, Any]] = []
+    has_embedding = False
+
+    if ptier > PrivacyTier.TIER0_BLACKLIST or core.can_expose_tier0_on_web():
+        for art in svc.store.list_artifacts(sha256):
+            atype = str(art["artifact_type"])
+            artifacts.append(
+                {
+                    "artifact_type": atype,
+                    "size_bytes": int(art["size_bytes"]),
+                    "meta": dict(art.get("meta") or {}),
+                    "url": f"/api/artifacts/{sha256}/{atype}",
+                    "created_at": iso_format(art.get("created_at")),
+                }
+            )
+        for enr in svc.store.list_enrichments(sha256):
+            enrichments.append(
+                {
+                    "plugin_name": str(enr["plugin_name"]),
+                    "plugin_version": int(enr["plugin_version"]),
+                    "model_id": enr.get("model_id"),
+                    "payload": dict(enr.get("payload") or {}),
+                    "extracted_at": iso_format(enr.get("extracted_at")),
+                }
+            )
+        has_embedding = len(svc.store.list_embeddings(sha256)) > 0
+
+    payload_out: dict[str, Any] = {
+        "object": {
+            "sha256": sha256,
+            "size_bytes": int(obj["size_bytes"]),
+            "mime_type": str(obj["mime_type"]),
+            "privacy_tier": int(ptier),
+            "privacy_tier_name": ptier.name,
+            "first_seen_at": iso_format(obj.get("first_seen_at")),
+            "local_sensitive_visible": core.can_expose_tier0_on_web(),
+        },
+        "locations": locations,
+        "relations": relations,
+        "artifacts": artifacts,
+        "enrichments": enrichments,
+        "has_embedding": has_embedding,
+        "restore_commands": restore_commands,
+    }
+    if core.must_desensitize_web():
+        payload_out = build_desensitizer(
+            privacy_config=svc.config.privacy
+        ).desensitize_payload(payload_out)
+    return payload_out
+
+
+@router.get("/api/artifacts/{sha256}/{artifact_type}", dependencies=[Depends(require_auth)])
+def api_artifact_file(
+    sha256: str,
+    artifact_type: str,
+    svc: ServicesDep,
+) -> FileResponse:
+    obj = svc.store.get_object(sha256)
+    if obj is None:
+        raise HTTPException(status_code=404, detail="Object not found")
+
+    core = svc.as_core_services()
+    is_tier0 = PrivacyTier(int(obj["privacy_tier"])) == PrivacyTier.TIER0_BLACKLIST
+    if is_tier0 and not core.can_expose_tier0_on_web():
+        raise HTTPException(
+            status_code=403,
+            detail="Artifacts are strictly forbidden for Tier 0 blacklisted objects.",
+        )
+
+    matching = [
+        a for a in svc.store.list_artifacts(sha256) if str(a["artifact_type"]) == artifact_type
+    ]
+    if not matching:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+
+    root = svc.config.paths.artifacts_root.resolve()
+    target = (root / str(matching[0]["rel_path"])).resolve()
+    if root not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Artifact file unavailable on disk")
+
+    media_type = None
+    if target.suffix.lower() == ".webp":
+        media_type = "image/webp"
+    elif target.suffix.lower() == ".opus":
+        media_type = "audio/ogg"
+    elif target.suffix.lower() in {".jpg", ".jpeg"}:
+        media_type = "image/jpeg"
+
+    cache_ctrl = "no-store" if is_tier0 else "private, max-age=3600"
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={"Cache-Control": cache_ctrl},
+    )

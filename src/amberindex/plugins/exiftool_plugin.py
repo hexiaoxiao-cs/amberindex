@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+from amberindex.config import AmberindexConfig, EndpointLocality
 from amberindex.plugins.base import ExtractionContext, ExtractionResult, mime_matches
 from amberindex.policy import PrivacyTier
 
@@ -48,7 +49,16 @@ class ExifToolPlugin:
     version: int = 1
     stage: Literal[1, 2] = 1
     min_privacy_tier: int = int(PrivacyTier.TIER1_METADATA_ONLY)
+    depends_on: tuple[str, ...] = ()
     mime_prefixes: tuple[str, ...] = ("image/", "video/", "audio/", "application/pdf")
+
+    def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
+        return "local"
+
+    def to_search_fields(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("taken_year") is not None:
+            return {"taken_year": int(payload["taken_year"])}
+        return {}
 
     def __init__(
         self,

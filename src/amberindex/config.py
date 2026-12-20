@@ -8,6 +8,7 @@ from __future__ import annotations
 import ipaddress
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -17,6 +18,18 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 EndpointLocality = Literal["local", "remote"]
 DesensitizerEngine = Literal["auto", "presidio", "presidio_http", "regex"]
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointDescriptor:
+    """Uniform metadata describing any configured AmberIndex processor or network endpoint."""
+
+    key: str
+    name: str
+    target: str
+    locality: EndpointLocality
+    requires_tier2: bool = False
+    is_notification: bool = False
 
 DEFAULT_PRESIDIO_ENTITIES: tuple[str, ...] = (
     "PERSON",
@@ -348,6 +361,80 @@ class AmberindexConfig(BaseModel):
     privacy: PrivacyRuntimeConfig = Field(default_factory=PrivacyRuntimeConfig)
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
     web: WebConfig = Field(default_factory=WebConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _support_ai_alias(cls, data: Any) -> Any:
+        # Allow users to configure generic `ai:` section as an alias for `qwen4:`
+        if isinstance(data, dict) and "ai" in data and "qwen4" not in data:
+            copied = dict(data)
+            copied["qwen4"] = copied.pop("ai")
+            return copied
+        return data
+
+    @property
+    def ai(self) -> Qwen4Config:
+        """Generic OpenAI-compatible AI endpoint alias for `qwen4`."""
+        return self.qwen4
+
+    def iter_endpoints(self) -> tuple[EndpointDescriptor, ...]:
+        """Enumerate all configured processors/endpoints uniformly for policy & UI reporting."""
+        endpoints: list[EndpointDescriptor] = [
+            EndpointDescriptor(
+                key="exiftool",
+                name="ExifTool",
+                target="local subprocess",
+                locality="local",
+            ),
+            EndpointDescriptor(
+                key="proxy",
+                name="Proxy Generator",
+                target="local Pillow/FFmpeg",
+                locality="local",
+            ),
+            EndpointDescriptor(
+                key="tika",
+                name="Apache Tika",
+                target=self.tika.url,
+                locality=self.tika.locality,
+            ),
+            EndpointDescriptor(
+                key="qwen4",
+                name="Qwen 4 AI / Embeddings",
+                target=self.qwen4.base_url,
+                locality=self.qwen4.locality,
+                requires_tier2=True,
+            ),
+            EndpointDescriptor(
+                key="meilisearch",
+                name="Meilisearch",
+                target=self.meilisearch.url,
+                locality=self.meilisearch.locality,
+            ),
+            EndpointDescriptor(
+                key="ntfy",
+                name="ntfy Notifications",
+                target=self.ntfy.url,
+                locality=self.ntfy.locality,
+                is_notification=True,
+            ),
+            EndpointDescriptor(
+                key="web",
+                name="Web UI",
+                target=f"http://{self.web.host}:{self.web.port}",
+                locality=self.web.locality,
+            ),
+        ]
+        if self.immich.api_url:
+            endpoints.append(
+                EndpointDescriptor(
+                    key="immich",
+                    name="Immich API",
+                    target=self.immich.api_url,
+                    locality=self.immich.locality,
+                )
+            )
+        return tuple(endpoints)
 
     @field_validator("paths", mode="before")
     @classmethod

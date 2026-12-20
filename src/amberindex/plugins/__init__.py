@@ -1,4 +1,4 @@
-"""Plug-and-play Stage 1 (deterministic) and Stage 2 (local AI) extractor plugins."""
+"""Plug-and-play Stage 1 and Stage 2 extractor plugins and default registry builder."""
 
 from amberindex.plugins.base import (
     ArtifactOutput,
@@ -6,12 +6,39 @@ from amberindex.plugins.base import (
     ExtractionResult,
     ExtractorPlugin,
     PluginRegistry,
+    immich_search_fields,
 )
+from amberindex.plugins.exiftool_plugin import ExifToolPlugin
+from amberindex.plugins.proxy_plugin import ProxyPlugin
+from amberindex.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4UnderstandPlugin
+from amberindex.plugins.tika_plugin import TikaPlugin
+
+
+def build_default_registry(*, discover_entry_points: bool = False) -> PluginRegistry:
+    """Build a `PluginRegistry` populated with all built-in extractors and search mappers."""
+    registry = PluginRegistry()
+    registry.register(ExifToolPlugin())
+    registry.register(TikaPlugin())
+    registry.register(ProxyPlugin())
+    registry.register(Qwen4UnderstandPlugin())
+    registry.register(Qwen4EmbedderPlugin())
+    registry.register_search_mapper("immich", immich_search_fields)
+    if discover_entry_points:
+        registry.discover_entry_points()
+    return registry
+
 
 __all__ = [
     "ArtifactOutput",
+    "ExifToolPlugin",
     "ExtractionContext",
     "ExtractionResult",
     "ExtractorPlugin",
     "PluginRegistry",
+    "ProxyPlugin",
+    "Qwen4EmbedderPlugin",
+    "Qwen4UnderstandPlugin",
+    "TikaPlugin",
+    "build_default_registry",
+    "immich_search_fields",
 ]

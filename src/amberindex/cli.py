@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
-import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -16,13 +15,13 @@ from rich.table import Table
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
-from amberindex.desensitize import build_desensitizer, get_desensitizer_status
+from amberindex.desensitize import get_desensitizer_status
 from amberindex.immich import ImmichBackupManager
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.packer import stage_path
 from amberindex.policy import PrivacyPolicy, load_policy
-from amberindex.projector import MeilisearchAdapter, MeilisearchProjector, SearchIndexClient
-from amberindex.scanner import Scanner
+from amberindex.projector import MeilisearchAdapter, SearchIndexClient
+from amberindex.services import AmberindexServices
 from amberindex.tape.agent import TapeAgent, TapeWatcher
 from amberindex.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
 from amberindex.tape.driver import DiskUsage, RealLtoDriver, TapeDriver, get_filesystem_usage
@@ -34,6 +33,7 @@ from amberindex.tape.watermark import (
     WatermarkMonitor,
     query_bareos_uncopied_jobs,
 )
+from amberindex.targets import RemovableDiskTarget
 
 app = typer.Typer(
     name="amberctl",
@@ -47,10 +47,18 @@ policy_app = typer.Typer(help="Privacy policy diagnostics (Strict Default-Deny).
 immich_app = typer.Typer(
     help="Read-only Immich library backup, DB freshness checks & album/people metadata sync."
 )
+source_app = typer.Typer(
+    help="Plug-and-play backup sources (nas-hot, immich, and custom BackupSource plugins)."
+)
+target_app = typer.Typer(
+    help="Storage-agnostic cold archive targets (removable cold disks, LTFS tapes, etc.)."
+)
 
 app.add_typer(tape_app, name="tape")
 app.add_typer(policy_app, name="policy")
 app.add_typer(immich_app, name="immich")
+app.add_typer(source_app, name="source")
+app.add_typer(target_app, name="target")
 
 console = Console()
 
@@ -70,6 +78,18 @@ class CliRuntime:
     bacula_provider: Callable[[], BaculaUncopiedSummary] | None = None
     embed_query_fn: Callable[[str], list[float]] | None = None
     _db: Database | None = None
+
+    def as_core_services(self) -> AmberindexServices:
+        return AmberindexServices(
+            config=self.config,
+            policy=self.policy,
+            store=self.store,
+            search_client=self.search_client,
+            notifier=self.notifier,
+            volume_roots=self.volume_roots,
+            usage_provider=self.usage_provider,
+            embed_query_fn=self.embed_query_fn,
+        )
 
     def close(self) -> None:
         if self._db is not None:
@@ -139,29 +159,6 @@ def _format_bytes(num_bytes: int | None) -> str:
             return f"{val:.2f} {unit}"
         val /= 1024.0
     return f"{num_bytes} B"
-
-
-def _embed_query_via_qwen4(cfg: AmberindexConfig, query: str) -> list[float] | None:
-    try:
-        q_text = query
-        if cfg.qwen4.locality == "remote" and cfg.privacy.desensitize_remote_requests:
-            q_text = build_desensitizer(privacy_config=cfg.privacy).desensitize_text(q_text)
-        url = cfg.qwen4.base_url.rstrip("/") + "/embeddings"
-        headers = {
-            "Authorization": f"Bearer {cfg.qwen4.api_key}",
-            "Content-Type": "application/json",
-        }
-        with httpx.Client(timeout=cfg.qwen4.timeout_seconds) as client:
-            resp = client.post(
-                url,
-                json={"model": cfg.qwen4.embedding_model, "input": q_text},
-                headers=headers,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return [float(x) for x in data["data"][0]["embedding"]]
-    except Exception:
-        return None
 
 
 @app.command()
@@ -292,15 +289,7 @@ def scan(
             scan_root = rt.volume_roots.get(vol_id, rt.config.paths.nas_hot_root)
 
         tier = "staging" if vol_id == "STAGING" else "hot"
-        scanner = Scanner(
-            rt.store,
-            rt.policy,
-            artifacts_root=rt.config.paths.artifacts_root,
-            chunk_size=rt.config.worker.scanner_chunk_bytes,
-            allow_sensitive_on_local=rt.config.privacy.allow_sensitive_on_local,
-            tika_locality=rt.config.tika.locality,
-            remote_tier0_policy=rt.config.privacy.remote_tier0_policy,
-        )
+        scanner = rt.as_core_services().build_scanner()
         stats = scanner.scan_volume(volume_id=vol_id, root_dir=scan_root, tier=tier)
         console.print(
             f"[green]Scan complete ({vol_id}):[/green] "
@@ -381,36 +370,10 @@ def search(
         if doc_type:
             filters["doc_type"] = doc_type
 
-        query_vec: list[float] | None = None
-        if hybrid:
-            if rt.embed_query_fn is not None:
-                q_embed = query
-                if (
-                    rt.config.qwen4.locality == "remote"
-                    and rt.config.privacy.desensitize_remote_requests
-                ):
-                    q_embed = build_desensitizer(
-                        privacy_config=rt.config.privacy
-                    ).desensitize_text(q_embed)
-                query_vec = rt.embed_query_fn(q_embed)
-            else:
-                query_vec = _embed_query_via_qwen4(rt.config, query)
-
-        search_query = query
-        if (
-            rt.config.meilisearch.locality == "remote"
-            and rt.config.privacy.desensitize_remote_requests
-        ):
-            search_query = build_desensitizer(
-                privacy_config=rt.config.privacy
-            ).desensitize_text(search_query)
-
-        hits = rt.search_client.search(
-            rt.config.meilisearch.index_name,
-            search_query,
+        hits, _used_hybrid = rt.as_core_services().search_raw(
+            query,
             filters=filters or None,
-            vector=query_vec,
-            hybrid=hybrid and query_vec is not None,
+            hybrid=hybrid,
             limit=limit,
         )
 
@@ -760,18 +723,17 @@ def policy_check(
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Dry-run `policy.yaml` against a path and print resulting Privacy Tier (0/1/2)."""
-    cfg_for_endpoints: AmberindexConfig | None = None
-    pol_for_endpoints: PrivacyPolicy
+    ep_decisions: dict[str, dict[str, Any]] | None = None
+    d_status: dict[str, Any] | None = None
     if policy_file is not None:
-        pol_for_endpoints = load_policy(policy_file)
-        decision = pol_for_endpoints.classify(path, mime_type=mime, is_dir=is_dir)
+        pol = load_policy(policy_file)
+        decision = pol.classify(path, mime_type=mime, is_dir=is_dir)
     else:
         with _get_runtime(config) as rt:
-            cfg_for_endpoints = rt.config
-            pol_for_endpoints = rt.policy
-            decision = rt.policy.classify(
-                path, mime_type=mime, root=rt.config.paths.nas_hot_root, is_dir=is_dir
+            decision, ep_decisions = rt.as_core_services().evaluate_policy(
+                path, mime_type=mime, is_dir=is_dir
             )
+            d_status = get_desensitizer_status(rt.config.privacy)
     console.print(f"[bold]Path:[/bold] {decision.normalized_path}")
     console.print(f"[bold]Privacy Tier:[/bold] Tier {int(decision.tier)} ({decision.tier.name})")
     console.print(f"[bold]Matched Rule:[/bold] {decision.matched_rule} ({decision.rule_kind})")
@@ -781,9 +743,7 @@ def policy_check(
         f"Stage2_AI={decision.allows_stage2_ai} "
         f"MeiliContent={decision.allows_meilisearch_content}"
     )
-    if cfg_for_endpoints is not None:
-        priv = cfg_for_endpoints.privacy
-        d_status = get_desensitizer_status(priv)
+    if ep_decisions is not None and d_status is not None:
         console.print(
             f"[bold]Desensitizer Engine:[/bold] {d_status['active_engine']} "
             f"(configured={d_status['configured_engine']}) — {d_status['note']}"
@@ -794,29 +754,13 @@ def policy_check(
         ep_table.add_column("Allowed")
         ep_table.add_column("Desensitize")
         ep_table.add_column("Reason")
-        endpoints: list[tuple[str, str, bool]] = [
-            ("exiftool/proxy", "local", False),
-            ("tika", cfg_for_endpoints.tika.locality, False),
-            ("qwen4", cfg_for_endpoints.qwen4.locality, True),
-            ("meilisearch", cfg_for_endpoints.meilisearch.locality, False),
-            ("web", cfg_for_endpoints.web.locality, False),
-        ]
-        for ep_name, ep_loc, req_t2 in endpoints:
-            loc_lit = "remote" if ep_loc == "remote" else "local"
-            ep_dec = pol_for_endpoints.evaluate_endpoint(
-                decision.tier,
-                locality=loc_lit,
-                requires_tier2=req_t2,
-                allow_sensitive_on_local=priv.allow_sensitive_on_local,
-                desensitize_remote_requests=priv.desensitize_remote_requests,
-                remote_tier0_policy=priv.remote_tier0_policy,
-            )
+        for ep_key, info in ep_decisions.items():
             ep_table.add_row(
-                ep_name,
-                loc_lit.upper(),
-                "yes" if ep_dec.allowed else "no",
-                "yes" if ep_dec.must_desensitize else "no",
-                ep_dec.reason,
+                ep_key,
+                str(info["locality"]).upper(),
+                "yes" if info["allowed"] else "no",
+                "yes" if info["must_desensitize"] else "no",
+                str(info["reason"]),
             )
         console.print(ep_table)
 
@@ -830,19 +774,7 @@ def reindex(
 ) -> None:
     """Rebuild Meilisearch `archive_files` index completely from PostgreSQL SoT."""
     with _get_runtime(config) as rt:
-        projector = MeilisearchProjector(
-            rt.store,
-            rt.search_client,
-            index_name=rt.config.meilisearch.index_name,
-            embedding_dimensions=rt.config.meilisearch.embedding_dimensions,
-            locality=rt.config.meilisearch.locality,
-            allow_sensitive_on_local=rt.config.privacy.allow_sensitive_on_local,
-            desensitize_remote_requests=rt.config.privacy.desensitize_remote_requests,
-            remote_tier0_policy=rt.config.privacy.remote_tier0_policy,
-            custom_redact_patterns=rt.config.privacy.custom_redact_patterns,
-            privacy_config=rt.config.privacy,
-        )
-        count = projector.reindex_all(full=full)
+        count = rt.as_core_services().reindex(full=full)
         console.print(
             f"[green]Reindexed {count} document(s)[/green] into "
             f"`{rt.config.meilisearch.index_name}` (full={full})."
@@ -898,6 +830,147 @@ def watermark(
             f"Watermark level=[bold]{wm_status.level}[/bold] ({wm_status.usage_percent:.1f}%) "
             f"circuit_breaker={wm_status.circuit_breaker_active} "
             f"evicted={list(eviction.evicted_batches)}"
+        )
+
+
+@source_app.command("list")
+def source_list(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """List all registered BackupSource plugins and their 3-2-1 cold coverage."""
+    with _get_runtime(config) as rt:
+        reg = rt.as_core_services().build_source_registry()
+        table = Table(title="Registered Backup Sources")
+        table.add_column("Name")
+        table.add_column("Kind")
+        table.add_column("Volume")
+        table.add_column("Root")
+        table.add_column("Exists")
+        table.add_column("Files")
+        table.add_column("2x Cold")
+        for src in reg.list_sources():
+            insp = src.inspect()
+            table.add_row(
+                insp.name,
+                insp.kind,
+                insp.volume_id,
+                str(insp.root_path),
+                "yes" if insp.exists else "no",
+                f"{insp.included_files} ({_format_bytes(insp.included_bytes)})",
+                f"{insp.dual_copy_verified}/{insp.total_tracked_files} ({insp.dual_copy_percent}%)",
+            )
+        console.print(table)
+
+
+@source_app.command("status")
+def source_status(
+    name: Annotated[str, typer.Argument(help="Registered source name (e.g. nas-hot, immich)")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Inspect a registered BackupSource."""
+    with _get_runtime(config) as rt:
+        src = rt.as_core_services().build_source_registry().get(name)
+        insp = src.inspect()
+        console.print(
+            f"[bold]Source:[/bold] {insp.name} ({insp.kind}) -> volume={insp.volume_id} "
+            f"root={insp.root_path} ({'exists' if insp.exists else 'MISSING'})"
+        )
+        console.print(
+            f"[bold]Files:[/bold] {insp.included_files} ({_format_bytes(insp.included_bytes)}) | "
+            f"Skipped Caches: {_format_bytes(insp.excluded_cache_bytes)} | "
+            f"2x Cold: {insp.dual_copy_verified}/{insp.total_tracked_files} "
+            f"({insp.dual_copy_percent}%)"
+        )
+        for w in insp.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {w}")
+
+
+@source_app.command("scan")
+def source_scan(
+    name: Annotated[str, typer.Argument(help="Registered source name (e.g. nas-hot, immich)")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Run incremental read-only scan for any registered BackupSource."""
+    with _get_runtime(config) as rt:
+        src = rt.as_core_services().build_source_registry().get(name)
+        stats = src.scan()
+        console.print(
+            f"[green]Source scan complete ({src.name} -> {stats.volume_id}):[/green] "
+            f"scanned={stats.scanned_files} new={stats.new_objects} "
+            f"cache_hits={stats.cache_hits} tier0={stats.tier0_files}"
+        )
+
+
+@source_app.command("backup")
+def source_backup(
+    name: Annotated[str, typer.Argument(help="Registered source name (e.g. nas-hot, immich)")],
+    pair: Annotated[str | None, typer.Option("--pair", help="Target cold pair ID")] = None,
+    pack_small: Annotated[
+        bool, typer.Option("--pack-small/--no-pack-small", help="Pack small files into .tar")
+    ] = True,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Stage a registered BackupSource into a Dual-Copy cold archival batch."""
+    with _get_runtime(config) as rt:
+        src = rt.as_core_services().build_source_registry().get(name)
+        res = src.stage_backup(pair_id=pair, pack_small=pack_small)
+        console.print(
+            f"[green]Staged source {src.name} -> {res.batch_id}[/green] "
+            f"(pair={res.pair_id}, bundles={len(res.bundles)}, loose={len(res.loose_files)}, "
+            f"size={_format_bytes(res.total_bytes)})"
+        )
+
+
+@target_app.command("init-disk")
+def target_init_disk(
+    volume_id: Annotated[str, typer.Argument(help="Cold disk volume ID, e.g. DISK-001B")],
+    pair: Annotated[str, typer.Option("--pair", help="Archive pair ID, e.g. ARC-001")],
+    mount: Annotated[Path, typer.Option("--mount", help="Mounted offline disk directory")],
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing disk marker")] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Initialize a mounted removable USB/SATA HDD as a cold `ArchiveTarget` volume."""
+    with _get_runtime(config) as rt:
+        target = RemovableDiskTarget(
+            volume_id=volume_id,
+            pair_id=pair,
+            mountpoint=mount,
+            store=rt.store,
+            config=rt.config,
+            notifier=rt.notifier,
+            usage_provider=rt.usage_provider,
+        )
+        vol = target.init_volume(force=force)
+        console.print(
+            f"[green]Initialized cold disk volume {vol['volume_id']}[/green] "
+            f"(pair={vol['pair_id']}, mount={mount})"
+        )
+
+
+@target_app.command("flush-disk")
+def target_flush_disk(
+    volume_id: Annotated[str, typer.Argument(help="Registered cold disk volume ID")],
+    pair: Annotated[str, typer.Option("--pair", help="Archive pair ID, e.g. ARC-001")],
+    mount: Annotated[Path, typer.Option("--mount", help="Mounted offline disk directory")],
+    slot: Annotated[str, typer.Option("--slot", help="Copy slot: A or B")] = "B",
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Flush verified staging batches to a removable cold disk and export self-healing manifest."""
+    with _get_runtime(config) as rt:
+        target = RemovableDiskTarget(
+            volume_id=volume_id,
+            pair_id=pair,
+            mountpoint=mount,
+            store=rt.store,
+            config=rt.config,
+            notifier=rt.notifier,
+            usage_provider=rt.usage_provider,
+        )
+        res = target.flush_pending_batches(copy_slot=slot)
+        console.print(
+            f"[green]Flushed {len(res.batches_written)} batch(es) to {res.volume_id}[/green] "
+            f"(slot={res.copy_slot}, written={_format_bytes(res.bytes_written)}, "
+            f"evicted={', '.join(res.evicted_batches) or 'none'})"
         )
 
 

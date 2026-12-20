@@ -10,6 +10,7 @@ from typing import Literal
 
 from PIL import Image, ImageOps
 
+from amberindex.config import AmberindexConfig, EndpointLocality
 from amberindex.plugins.base import (
     ArtifactOutput,
     ExtractionContext,
@@ -41,7 +42,11 @@ class ProxyPlugin:
     version: int = 1
     stage: Literal[1, 2] = 1
     min_privacy_tier: int = int(PrivacyTier.TIER1_METADATA_ONLY)
+    depends_on: tuple[str, ...] = ()
     mime_prefixes: tuple[str, ...] = ("image/", "video/", "application/pdf")
+
+    def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
+        return "local"
 
     def __init__(
         self,

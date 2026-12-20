@@ -1,0 +1,204 @@
+"""Storage-agnostic `ArchiveTarget` Protocol, shared verified batch flusher, and registry.
+
+Decouples cold archival (batch streaming, page-cache-bypassed SHA-256 readback, catalog checks,
+self-healing manifests, and Dual-Copy Eviction Lock) from physical media mechanics so LTO-9 LTFS
+tapes, offline USB/SATA cold disks, and future S3/object targets share one verified core.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+from typing import Any, Protocol
+
+from amberindex.catalog import CatalogStore
+from amberindex.packer import validate_safe_batch_id
+from amberindex.policy import normalize_rel_path
+from amberindex.scanner import compute_sha256
+from amberindex.tape.driver import DiskUsage
+
+
+@dataclass(frozen=True, slots=True)
+class TargetFlushResult:
+    """Outcome of flushing pending staging batches to any cold `ArchiveTarget`."""
+
+    volume_id: str
+    pair_id: str
+    copy_slot: str
+    driver_name: str
+    batches_written: tuple[str, ...] = field(default_factory=tuple)
+    bytes_written: int = 0
+    evicted_batches: tuple[str, ...] = field(default_factory=tuple)
+    manifest_sha256: str | None = None
+
+
+class ArchiveTarget(Protocol):
+    """Plug-and-play cold archive media contract (LTFS tape, removable disk, S3, etc.)."""
+
+    volume_id: str
+    pair_id: str
+    driver_name: str
+
+    def capacity_usage(self) -> DiskUsage: ...
+
+    def flush_pending_batches(self, *, copy_slot: str) -> TargetFlushResult: ...
+
+    def restore_root(self) -> Path: ...
+
+
+def drop_page_cache(path: Path) -> None:
+    """Flush file buffers and advise OS kernel to evict page cache before readback."""
+    try:
+        with path.open("rb") as fh:
+            os.fsync(fh.fileno())
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def write_and_verify_batch_to_directory(
+    *,
+    store: CatalogStore,
+    staging_root: Path,
+    batch_id: str,
+    volume_id: str,
+    copy_slot: str,
+    target_mountpoint: Path,
+) -> int:
+    """Sequentially copy a staged batch to any POSIX-mounted cold target (LTFS or HDD),
+    drop OS page cache, readback-verify every SHA-256, cross-check against catalog locations,
+    and record verified cold locations in PostgreSQL SoT.
+    """
+    validate_safe_batch_id(batch_id)
+    staging_batches_root = (staging_root / "batches").resolve()
+    staging_batch_dir = (staging_batches_root / batch_id).resolve()
+    if (
+        not staging_batch_dir.is_relative_to(staging_batches_root)
+        or staging_batch_dir == staging_batches_root
+        or not staging_batch_dir.is_dir()
+    ):
+        raise FileNotFoundError(f"Staging batch directory missing: {staging_batch_dir}")
+
+    staging_locs = store.list_locations_for_batch(
+        batch_id, volume_id="STAGING", active_only=True
+    )
+    if not staging_locs:
+        raise RuntimeError(
+            f"Refusing to flush batch {batch_id!r}: no active STAGING locations in catalog."
+        )
+
+    target_batch_dir = target_mountpoint / "batches" / batch_id
+    target_batch_dir.mkdir(parents=True, exist_ok=True)
+
+    # Collect physical files in staging batch (both `.tar` bundles and loose files)
+    files_to_copy: list[tuple[Path, Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(staging_batch_dir):
+        dirnames[:] = sorted(dirnames)
+        for fname in sorted(filenames):
+            src = Path(dirpath) / fname
+            if not src.is_symlink() and src.is_file():
+                rel_under_batch = src.relative_to(staging_batch_dir)
+                target_rel = normalize_rel_path(Path("batches") / batch_id / rel_under_batch)
+                files_to_copy.append((src, target_batch_dir / rel_under_batch, target_rel))
+
+    # 1. Sequential stream write to cold target
+    written_bytes = 0
+    expected_hashes: list[tuple[Path, str, str]] = []
+    for src, dst, target_rel in files_to_copy:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        expected_sha = compute_sha256(src)
+        shutil.copyfile(src, dst)
+        drop_page_cache(dst)
+        written_bytes += dst.stat().st_size
+        expected_hashes.append((dst, expected_sha, target_rel))
+
+    # 2. Post-write readback SHA-256 verification directly from mounted cold target
+    verified_sha_by_rel: dict[str, str] = {}
+    for dst, expected_sha, target_rel in expected_hashes:
+        actual_sha = compute_sha256(dst)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"Cold target readback SHA-256 mismatch for {dst}: "
+                f"expected={expected_sha}, got={actual_sha}"
+            )
+        verified_sha_by_rel[target_rel] = actual_sha
+
+    # 3. Cross-check EVERY catalog location in `staging_locs` against verified physical files
+    for loc in staging_locs:
+        phys_rel = normalize_rel_path(
+            str(loc["container_path"]) if loc["container_path"] else str(loc["rel_path"])
+        )
+        if phys_rel not in verified_sha_by_rel:
+            raise RuntimeError(
+                f"Staging catalog integrity mismatch in {batch_id!r}: physical file "
+                f"{phys_rel!r} was not written/verified on volume {volume_id!r}."
+            )
+        if not loc["container_path"] and verified_sha_by_rel[phys_rel] != str(loc["sha256"]):
+            raise RuntimeError(
+                f"Loose file SHA-256 mismatch for {phys_rel!r} in {batch_id!r}: "
+                f"catalog={loc['sha256']}, target={verified_sha_by_rel[phys_rel]}"
+            )
+
+    # 4. Record verified cold locations in PostgreSQL SoT (preserving tar data_offset!)
+    verified_ts = datetime.now(UTC)
+    for loc in staging_locs:
+        store.upsert_location(
+            sha256=str(loc["sha256"]),
+            volume_id=volume_id,
+            container_path=str(loc["container_path"] or ""),
+            rel_path=str(loc["rel_path"]),
+            data_offset=loc["data_offset"],
+            data_size=loc["data_size"],
+            codec=str(loc["codec"] or "none"),
+            mtime=loc["mtime"],
+            batch_id=batch_id,
+            verified_at=verified_ts,
+            state="active",
+        )
+        store.enqueue_job(sha256=str(loc["sha256"]), stage=3, plugin_name="projector")
+
+    store.record_batch_copy_verified(
+        batch_id=batch_id,
+        copy_slot=copy_slot,
+        volume_id=volume_id,
+        verified_at=verified_ts,
+    )
+    return written_bytes
+
+
+class TargetRegistry:
+    """Registry managing pluggable cold `ArchiveTarget` drivers."""
+
+    def __init__(self) -> None:
+        self._targets: dict[str, ArchiveTarget] = {}
+
+    def register(self, target: ArchiveTarget) -> None:
+        self._targets[target.volume_id] = target
+
+    def get(self, volume_id: str) -> ArchiveTarget:
+        if volume_id not in self._targets:
+            raise KeyError(f"ArchiveTarget {volume_id!r} is not registered.")
+        return self._targets[volume_id]
+
+    def list_targets(self) -> list[ArchiveTarget]:
+        return [self._targets[k] for k in sorted(self._targets.keys())]
+
+    def discover_entry_points(
+        self,
+        *,
+        group: str = "amberindex.targets",
+        factory_kwargs: dict[str, Any] | None = None,
+    ) -> int:
+        loaded = 0
+        kwargs = factory_kwargs or {}
+        for ep in importlib_metadata.entry_points(group=group):
+            obj = ep.load()
+            target = obj(**kwargs) if callable(obj) else obj
+            self.register(target)
+            loaded += 1
+        return loaded
