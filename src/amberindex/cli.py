@@ -16,7 +16,7 @@ from rich.table import Table
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
-from amberindex.desensitize import build_desensitizer
+from amberindex.desensitize import build_desensitizer, get_desensitizer_status
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.packer import stage_path
 from amberindex.policy import PrivacyPolicy, load_policy
@@ -111,6 +111,7 @@ def _get_runtime(config_path: Path | None = None):
             cfg.ntfy,
             desensitize_remote=cfg.privacy.desensitize_remote_requests,
             custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+            privacy_config=cfg.privacy,
         ),
         volume_roots={
             "NAS-HOT": cfg.paths.nas_hot_root,
@@ -139,7 +140,7 @@ def _embed_query_via_qwen4(cfg: AmberindexConfig, query: str) -> list[float] | N
     try:
         q_text = query
         if cfg.qwen4.locality == "remote" and cfg.privacy.desensitize_remote_requests:
-            q_text = build_desensitizer(cfg.privacy.custom_redact_patterns).desensitize_text(q_text)
+            q_text = build_desensitizer(privacy_config=cfg.privacy).desensitize_text(q_text)
         url = cfg.qwen4.base_url.rstrip("/") + "/embeddings"
         headers = {
             "Authorization": f"Bearer {cfg.qwen4.api_key}",
@@ -384,7 +385,7 @@ def search(
                     and rt.config.privacy.desensitize_remote_requests
                 ):
                     q_embed = build_desensitizer(
-                        rt.config.privacy.custom_redact_patterns
+                        privacy_config=rt.config.privacy
                     ).desensitize_text(q_embed)
                 query_vec = rt.embed_query_fn(q_embed)
             else:
@@ -396,7 +397,7 @@ def search(
             and rt.config.privacy.desensitize_remote_requests
         ):
             search_query = build_desensitizer(
-                rt.config.privacy.custom_redact_patterns
+                privacy_config=rt.config.privacy
             ).desensitize_text(search_query)
 
         hits = rt.search_client.search(
@@ -769,6 +770,11 @@ def policy_check(
     )
     if cfg_for_endpoints is not None:
         priv = cfg_for_endpoints.privacy
+        d_status = get_desensitizer_status(priv)
+        console.print(
+            f"[bold]Desensitizer Engine:[/bold] {d_status['active_engine']} "
+            f"(configured={d_status['configured_engine']}) — {d_status['note']}"
+        )
         ep_table = Table(title="Locality-Aware Endpoint Decisions")
         ep_table.add_column("Endpoint")
         ep_table.add_column("Locality")
@@ -821,6 +827,7 @@ def reindex(
             desensitize_remote_requests=rt.config.privacy.desensitize_remote_requests,
             remote_tier0_policy=rt.config.privacy.remote_tier0_policy,
             custom_redact_patterns=rt.config.privacy.custom_redact_patterns,
+            privacy_config=rt.config.privacy,
         )
         count = projector.reindex_all(full=full)
         console.print(

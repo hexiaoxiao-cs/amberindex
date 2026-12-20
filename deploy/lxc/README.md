@@ -63,7 +63,16 @@ Then:
      /opt/amberindex/.venv/bin/amberctl migrate
    systemctl enable --now meilisearch apache-tika ntfy \
      amberindex-worker-stage1 amberindex-worker-stage2-ai \
-     amberindex-projector amberindex-pg-backup.timer
+     amberindex-projector amberindex-web amberindex-pg-backup.timer
+   ```
+
+4. *(Optional)* Enable **Microsoft Presidio** NER desensitization (for `locality: remote` endpoints):
+   ```bash
+   sudo -u amberindex bash -c 'cd /opt/amberindex && uv sync --no-dev --extra presidio \
+     && uv pip install --python .venv/bin/python \
+       https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl \
+       https://github.com/explosion/spacy-models/releases/download/zh_core_web_sm-3.8.0/zh_core_web_sm-3.8.0-py3-none-any.whl'
+   systemctl restart amberindex-worker-stage1 amberindex-projector amberindex-web
    ```
 
 > **Zero-Egress AI Lockdown:** `amberindex-worker-stage2-ai.service` already enforces

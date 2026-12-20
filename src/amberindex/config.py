@@ -16,6 +16,25 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 EndpointLocality = Literal["local", "remote"]
+DesensitizerEngine = Literal["auto", "presidio", "presidio_http", "regex"]
+
+DEFAULT_PRESIDIO_ENTITIES: tuple[str, ...] = (
+    "PERSON",
+    "LOCATION",
+    "EMAIL_ADDRESS",
+    "PHONE_NUMBER",
+    "CREDIT_CARD",
+    "IBAN_CODE",
+    "US_SSN",
+    "US_PASSPORT",
+    "US_DRIVER_LICENSE",
+    "US_BANK_NUMBER",
+    "US_ITIN",
+    "MEDICAL_LICENSE",
+    "CRYPTO",
+    "IP_ADDRESS",
+    "NRP",
+)
 
 DEFAULT_CONFIG_SEARCH_PATHS: tuple[Path, ...] = (
     Path("amberindex.yaml"),
@@ -221,6 +240,31 @@ class WorkerConfig(BaseModel):
     scanner_chunk_bytes: int = Field(default=4 * 1024 * 1024, ge=4096)
 
 
+class PresidioConfig(BaseModel):
+    """Microsoft Presidio NER + contextual PII anonymizer settings."""
+
+    languages: list[str] = Field(default_factory=lambda: ["en"])
+    spacy_models: dict[str, str] = Field(
+        default_factory=lambda: {"en": "en_core_web_sm"}
+    )
+    score_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    entities: list[str] = Field(default_factory=lambda: list(DEFAULT_PRESIDIO_ENTITIES))
+    # Only used when `desensitizer_engine == "presidio_http"` (MUST be local/private URL!)
+    analyzer_url: str = "http://127.0.0.1:3000"
+    anonymizer_url: str | None = None
+    timeout_seconds: float = Field(default=15.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_local_presidio_urls(self) -> PresidioConfig:
+        # A PII desensitizer microservice receives raw PII and MUST remain local/private.
+        _validate_endpoint_locality("privacy.presidio.analyzer_url", self.analyzer_url, "local")
+        if self.anonymizer_url:
+            _validate_endpoint_locality(
+                "privacy.presidio.anonymizer_url", self.anonymizer_url, "local"
+            )
+        return self
+
+
 class PrivacyRuntimeConfig(BaseModel):
     """Locality-aware privacy rules governing local vs. remote endpoint transit."""
 
@@ -233,6 +277,13 @@ class PrivacyRuntimeConfig(BaseModel):
     #   - 'block': never send Tier 0 files or metadata to remote endpoints (default, safest)
     #   - 'desensitize_text_only': send strictly redacted text/metadata only (never media/files)
     remote_tier0_policy: Literal["block", "desensitize_text_only"] = "block"
+    # Desensitization engine:
+    #   - 'auto': use Microsoft Presidio if installed (+ secret/path layer), else regex fallback
+    #   - 'presidio': require local in-process Microsoft Presidio (fail-closed if missing)
+    #   - 'presidio_http': call local Presidio REST microservice (fail-closed if unreachable)
+    #   - 'regex': built-in zero-RAM deterministic regex/Luhn redactor only
+    desensitizer_engine: DesensitizerEngine = "auto"
+    presidio: PresidioConfig = Field(default_factory=PresidioConfig)
     custom_redact_patterns: list[str] = Field(default_factory=list)
 
 

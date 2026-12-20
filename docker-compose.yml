@@ -172,6 +172,18 @@ services:
     networks:
       - amberindex_net
 
+  # Optional local Microsoft Presidio NER microservice for `privacy.desensitizer_engine: presidio_http`
+  # Attached ONLY to `amberindex_ai_internal` (`internal: true`) — zero internet egress.
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:latest
+    profiles: ["presidio"]
+    restart: unless-stopped
+    ports:
+      - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${PRESIDIO_PORT:-3000}:3000"
+    networks:
+      - amberindex_ai_internal
+      - amberindex_net
+
 networks:
   amberindex_net:
     driver: bridge

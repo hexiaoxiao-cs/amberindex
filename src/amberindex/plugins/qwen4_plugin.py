@@ -136,7 +136,7 @@ class Qwen4UnderstandPlugin:
             return ExtractionResult(skipped=True, skip_reason=decision.reason)
 
         desensitizer = (
-            build_desensitizer(priv.custom_redact_patterns) if decision.must_desensitize else None
+            build_desensitizer(privacy_config=priv) if decision.must_desensitize else None
         )
         user_content: list[dict[str, Any]] = [
             {"type": "text", "text": _build_metadata_prompt(ctx, desensitizer=desensitizer)},
@@ -269,7 +269,7 @@ class Qwen4EmbedderPlugin:
 
         card = build_semantic_card(ctx)
         if decision.must_desensitize:
-            card = build_desensitizer(priv.custom_redact_patterns).desensitize_text(card)
+            card = build_desensitizer(privacy_config=priv).desensitize_text(card)
         url = ctx.config.qwen4.base_url.rstrip("/") + "/embeddings"
         headers = {
             "Authorization": f"Bearer {ctx.config.qwen4.api_key}",

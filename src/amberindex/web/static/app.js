@@ -602,12 +602,26 @@
         })
         .join("");
 
+      const des = data.desensitizer || {};
+      const engCls =
+        des.active_engine === "presidio" || des.active_engine === "presidio_http"
+          ? "pill-ok"
+          : "pill-amber";
+      const engLabel =
+        des.active_engine === "presidio"
+          ? "Microsoft Presidio (local NER)"
+          : des.active_engine === "presidio_http"
+            ? "Microsoft Presidio (HTTP)"
+            : "Built-in Regex";
+
       el.innerHTML = `
         <div class="badge-row" style="margin-bottom:12px;">
+          <span class="pill ${engCls}">Engine: ${escapeHtml(engLabel)}</span>
           <span class="pill ${priv.allow_sensitive_on_local ? "pill-ok" : "pill-danger"}">allow_sensitive_on_local: ${priv.allow_sensitive_on_local}</span>
           <span class="pill ${priv.desensitize_remote_requests ? "pill-ok" : "pill-danger"}">desensitize_remote_requests: ${priv.desensitize_remote_requests}</span>
           <span class="pill pill-sky">remote_tier0_policy: ${escapeHtml(priv.remote_tier0_policy)}</span>
         </div>
+        ${des.note ? `<div class="muted small" style="margin-bottom:10px;">${escapeHtml(des.note)}</div>` : ""}
         <div class="table-wrap">
           <table>
             <thead><tr><th>Service / Processor</th><th>Target</th><th>Locality</th><th>Outbound Redaction</th><th>Tier 0 Policy</th></tr></thead>
@@ -629,9 +643,13 @@
       const badges = Object.entries(res.redaction_counts)
         .map(([k, n]) => `<span class="pill pill-amber">${escapeHtml(k)}: ${n}</span>`)
         .join("");
+      const engTag = res.active_engine
+        ? `<span class="pill pill-sky">Engine: ${escapeHtml(res.active_engine)}${res.loaded_languages?.length ? ` (${escapeHtml(res.loaded_languages.join(", "))})` : ""}</span>`
+        : "";
       out.innerHTML = `
         <div class="policy-verdict">
           <div class="badge-row" style="margin-bottom:10px;">
+            ${engTag}
             <span class="pill pill-ok">Total Redactions: ${res.total_redactions}</span>
             ${badges}
           </div>

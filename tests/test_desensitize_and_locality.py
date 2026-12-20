@@ -19,10 +19,17 @@ from amberindex.config import (
     AmberindexConfig,
     MeilisearchConfig,
     NtfyConfig,
+    PresidioConfig,
+    PrivacyRuntimeConfig,
     Qwen4Config,
     TikaConfig,
 )
-from amberindex.desensitize import DesensitizationReport, Desensitizer
+from amberindex.desensitize import (
+    DesensitizationReport,
+    Desensitizer,
+    build_desensitizer,
+    get_desensitizer_status,
+)
 from amberindex.notify import NtfyNotifier
 from amberindex.plugins.base import PluginRegistry
 from amberindex.plugins.exiftool_plugin import ExifToolPlugin
@@ -648,3 +655,174 @@ def test_cli_remote_search_and_policy_check_locality_matrix(tmp_path: Path) -> N
         assert "Locality-Aware Endpoint Decisions" in r_pol.stdout
         assert "REMOTE" in r_pol.stdout
         assert "LOCAL" in r_pol.stdout
+
+
+# ---------------------------------------------------------------------------
+# 5. Microsoft Presidio integration (in-process NER + HTTP microservice)
+# ---------------------------------------------------------------------------
+
+
+def test_presidio_config_rejects_public_analyzer_or_anonymizer_urls() -> None:
+    """A Presidio service receives raw PII and MUST stay on a local/private host."""
+    with pytest.raises(ValidationError, match="privacy.presidio.analyzer_url"):
+        PresidioConfig(analyzer_url="https://presidio.cloud-vendor.example")
+
+    with pytest.raises(ValidationError, match="privacy.presidio.anonymizer_url"):
+        PresidioConfig(
+            analyzer_url="http://127.0.0.1:3000",
+            anonymizer_url="https://anon.cloud-vendor.example",
+        )
+
+    ok = PresidioConfig(
+        analyzer_url="http://presidio-analyzer:3000",
+        anonymizer_url="http://192.168.1.55:3001",
+    )
+    assert ok.analyzer_url == "http://presidio-analyzer:3000"
+
+
+def test_presidio_http_analyzer_only_and_fail_closed_behavior() -> None:
+    """`presidio_http` calls local REST `/analyze`, protects SHA-256, and fails closed."""
+    calls: list[dict[str, Any]] = []
+
+    def _analyzer_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append({"url": str(req.url), "body": body})
+        text = str(body["text"])
+        results: list[dict[str, Any]] = []
+        for needle, ent in (("John Smith", "PERSON"), ("Seattle", "LOCATION")):
+            idx = text.find(needle)
+            if idx != -1:
+                results.append(
+                    {"entity_type": ent, "start": idx, "end": idx + len(needle), "score": 0.85}
+                )
+        # Also simulate Presidio mistakenly flagging a 64-hex SHA-256 -> MUST be ignored!
+        sha_idx = text.find("a" * 64)
+        if sha_idx != -1:
+            results.append(
+                {"entity_type": "CRYPTO", "start": sha_idx, "end": sha_idx + 64, "score": 0.9}
+            )
+        return httpx.Response(200, json=results)
+
+    priv = PrivacyRuntimeConfig(
+        desensitizer_engine="presidio_http",
+        presidio=PresidioConfig(analyzer_url="http://127.0.0.1:3000", anonymizer_url=None),
+    )
+    des = build_desensitizer(
+        privacy_config=priv,
+        http_client=httpx.Client(transport=httpx.MockTransport(_analyzer_handler)),
+    )
+    assert des.active_engine == "presidio_http"
+
+    sha_id = "a" * 64
+    report = DesensitizationReport()
+    sample = f"Patient John Smith in Seattle, SSN 123-45-6789, id={sha_id}"
+    out = des.desensitize_text(sample, report=report)
+
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://127.0.0.1:3000/analyze"
+    assert "John Smith" not in out
+    assert "Seattle" not in out
+    assert "123-45-6789" not in out
+    assert "[REDACTED_PERSON]" in out
+    assert "[REDACTED_LOCATION]" in out
+    assert "[REDACTED_SSN]" in out
+    # SHA-256 digest MUST remain intact!
+    assert sha_id in out
+    assert report.counts["presidio:PERSON"] == 1
+    assert report.counts["presidio:LOCATION"] == 1
+
+    # Fail-closed check: if Presidio HTTP returns 503, MUST raise RuntimeError (never leak!)
+    failing_des = build_desensitizer(
+        privacy_config=priv,
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(503, text="down"))
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Presidio HTTP desensitization failed"):
+        failing_des.desensitize_text("Sensitive text for John Smith")
+
+
+def test_presidio_http_with_anonymizer_endpoint() -> None:
+    """When `anonymizer_url` is configured, both `/analyze` and `/anonymize` are invoked."""
+    endpoints_hit: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        endpoints_hit.append(str(req.url))
+        body = json.loads(req.content.decode("utf-8"))
+        if str(req.url).endswith("/analyze"):
+            idx = body["text"].find("Jane Doe")
+            return httpx.Response(
+                200,
+                json=[{"entity_type": "PERSON", "start": idx, "end": idx + 8, "score": 0.9}],
+            )
+        if str(req.url).endswith("/anonymize"):
+            return httpx.Response(
+                200,
+                json={
+                    "text": body["text"].replace("Jane Doe", "[REDACTED_PERSON]"),
+                    "items": [{"entity_type": "PERSON", "start": 0, "end": 17}],
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {req.url}")
+
+    priv = PrivacyRuntimeConfig(
+        desensitizer_engine="presidio_http",
+        presidio=PresidioConfig(
+            analyzer_url="http://127.0.0.1:3000",
+            anonymizer_url="http://127.0.0.1:3001",
+        ),
+    )
+    des = build_desensitizer(
+        privacy_config=priv,
+        http_client=httpx.Client(transport=httpx.MockTransport(_handler)),
+    )
+    out = des.desensitize_text("Invoice for Jane Doe")
+    assert out == "Invoice for [REDACTED_PERSON]"
+    assert endpoints_hit == ["http://127.0.0.1:3000/analyze", "http://127.0.0.1:3001/anonymize"]
+
+
+def test_presidio_in_process_ner_en_and_zh_when_installed() -> None:
+    """Live Microsoft Presidio NER test (auto-skips only if optional extra is not installed)."""
+    status = get_desensitizer_status(PrivacyRuntimeConfig(desensitizer_engine="auto"))
+    if status["active_engine"] != "presidio":
+        pytest.skip("Optional Microsoft Presidio extra / spaCy model not installed in this env.")
+
+    priv = PrivacyRuntimeConfig(desensitizer_engine="presidio")
+    des = build_desensitizer(privacy_config=priv)
+    assert des.active_engine == "presidio"
+
+    sha_id = "f" * 64
+    report = DesensitizationReport()
+    en_text = (
+        f"Patient John Smith lives in Seattle on 2026-04-12. "
+        f"SSN 123-45-6789, key sk-proj1234567890abcdefghij1234, sha={sha_id}"
+    )
+    en_out = des.desensitize_text(en_text, report=report)
+    assert "John Smith" not in en_out
+    assert "Seattle" not in en_out
+    assert "123-45-6789" not in en_out
+    assert "sk-proj1234567890abcdefghij1234" not in en_out
+    assert "[REDACTED_PERSON]" in en_out
+    assert "[REDACTED_LOCATION]" in en_out
+    # Archive date & SHA-256 MUST stay intact!
+    assert "2026-04-12" in en_out
+    assert sha_id in en_out
+    assert report.counts.get("presidio:PERSON", 0) >= 1
+
+    # If Chinese spaCy model is also installed, verify CJK NER + CJK-adjacent structured PII
+    if "zh" in des.loaded_languages:
+        zh_text = (
+            "患者张伟住在北京市朝阳区，邮箱zhangwei@example.com，"
+            "手机13812345678，身份证11010519900307123X。"
+        )
+        zh_out = des.desensitize_text(zh_text)
+        assert "张伟" not in zh_out
+        assert "北京市" not in zh_out
+        assert "zhangwei@example.com" not in zh_out
+        assert "13812345678" not in zh_out
+        assert "11010519900307123X" not in zh_out
+        # CJK label preceding ASCII email MUST NOT be swallowed!
+        assert "邮箱[REDACTED_EMAIL]" in zh_out
+        assert "手机[REDACTED_PHONE]" in zh_out
+        assert "身份证[REDACTED_NATIONAL_ID]" in zh_out
+

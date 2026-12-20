@@ -202,13 +202,13 @@
 
       <div class="section-header">
         <h2>Remote Outbound Desensitization Sandbox</h2>
-        <span class="muted small">Preview automatic PII &amp; secret redaction applied to every `locality: remote` endpoint</span>
+        <span class="muted small">Microsoft Presidio NER + deterministic secret/PII scrubber applied to every `locality: remote` endpoint</span>
       </div>
       <div class="card">
         <form id="desensitize-form" class="policy-form">
           <div class="field">
-            <label for="desensitize-input">Sample Text (SSN, ID, email, phone, API key, password)</label>
-            <textarea id="desensitize-input" rows="4" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:10px;font-family:var(--font-mono);font-size:12px;">Tax return for alice@example.com, SSN 123-45-6789, phone 555-867-5309, API key sk-proj-abcdefghijklmnopqrstuvwx, password=MySuperSecret123</textarea>
+            <label for="desensitize-input">Sample Text (names, addresses, SSN, ID, email, phone, API key, password)</label>
+            <textarea id="desensitize-input" rows="4" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:10px;font-family:var(--font-mono);font-size:12px;">Patient John Smith lives in Seattle. Email alice@example.com, SSN 123-45-6789, phone 555-867-5309, API key sk-proj-abcdefghijklmnopqrstuvwx, password=MySuperSecret123. 患者张伟住在北京市朝阳区，手机13812345678。</textarea>
           </div>
           <div style="margin-top:10px;">
             <button type="submit" class="btn btn-primary btn-sm">Preview Remote Redaction</button>

@@ -25,7 +25,11 @@ from pydantic import BaseModel
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
-from amberindex.desensitize import DesensitizationReport, build_desensitizer
+from amberindex.desensitize import (
+    DesensitizationReport,
+    build_desensitizer,
+    get_desensitizer_status,
+)
 from amberindex.notify import Notifier, NtfyNotifier
 from amberindex.policy import PrivacyPolicy, PrivacyTier, load_policy
 from amberindex.projector import MeilisearchAdapter, MeilisearchProjector, SearchIndexClient
@@ -151,6 +155,7 @@ def create_app(
                 cfg.ntfy,
                 desensitize_remote=cfg.privacy.desensitize_remote_requests,
                 custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+                privacy_config=cfg.privacy,
             ),
             volume_roots={
                 "NAS-HOT": cfg.paths.nas_hot_root,
@@ -335,7 +340,7 @@ def create_app(
         q_text = query
         if svc.config.qwen4.locality == "remote" and svc.config.privacy.desensitize_remote_requests:
             q_text = build_desensitizer(
-                svc.config.privacy.custom_redact_patterns
+                privacy_config=svc.config.privacy
             ).desensitize_text(q_text)
         if svc.embed_query_fn is not None:
             return svc.embed_query_fn(q_text)
@@ -374,7 +379,7 @@ def create_app(
             and svc.config.privacy.desensitize_remote_requests
         ):
             search_q = build_desensitizer(
-                svc.config.privacy.custom_redact_patterns
+                privacy_config=svc.config.privacy
             ).desensitize_text(q)
 
         hits = svc.search_client.search(
@@ -388,7 +393,7 @@ def create_app(
 
         allow_tier0 = _can_expose_tier0(svc)
         desensitizer = (
-            build_desensitizer(svc.config.privacy.custom_redact_patterns)
+            build_desensitizer(privacy_config=svc.config.privacy)
             if _must_desensitize_web(svc)
             else None
         )
@@ -562,7 +567,7 @@ def create_app(
         }
         if _must_desensitize_web(svc):
             payload_out = build_desensitizer(
-                svc.config.privacy.custom_redact_patterns
+                privacy_config=svc.config.privacy
             ).desensitize_payload(payload_out)
         return payload_out
 
@@ -754,6 +759,7 @@ def create_app(
                 "remote_tier0_policy": priv.remote_tier0_policy,
                 "custom_redact_patterns_count": len(priv.custom_redact_patterns),
             },
+            "desensitizer": get_desensitizer_status(priv),
             "endpoints": endpoints,
         }
 
@@ -761,10 +767,15 @@ def create_app(
     def api_privacy_desensitize(req: DesensitizePreviewRequest) -> dict[str, Any]:
         svc = _svc()
         report = DesensitizationReport()
-        desensitizer = build_desensitizer(svc.config.privacy.custom_redact_patterns)
-        redacted = desensitizer.desensitize_text(req.text, report=report)
+        try:
+            desensitizer = build_desensitizer(privacy_config=svc.config.privacy)
+            redacted = desensitizer.desensitize_text(req.text, report=report)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {
             "original_length": len(req.text),
+            "active_engine": desensitizer.active_engine,
+            "loaded_languages": list(desensitizer.loaded_languages),
             "desensitized_text": redacted,
             "redaction_counts": dict(report.counts),
             "total_redactions": report.total_redactions,
@@ -885,6 +896,7 @@ def create_app(
             desensitize_remote_requests=cfg.privacy.desensitize_remote_requests,
             remote_tier0_policy=cfg.privacy.remote_tier0_policy,
             custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+            privacy_config=cfg.privacy,
         )
         count = projector.reindex_all(full=True)
         return {"index_name": cfg.meilisearch.index_name, "reindexed": count}

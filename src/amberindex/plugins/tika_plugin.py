@@ -74,7 +74,7 @@ class TikaPlugin:
 
         data = ctx.source_path.read_bytes()
         desensitizer = (
-            build_desensitizer(priv_cfg.custom_redact_patterns)
+            build_desensitizer(privacy_config=priv_cfg)
             if decision.must_desensitize
             else None
         )

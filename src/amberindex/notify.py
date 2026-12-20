@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 
 import httpx
 
-from amberindex.config import NtfyConfig
+from amberindex.config import NtfyConfig, PrivacyRuntimeConfig
 from amberindex.desensitize import build_desensitizer
 
 Priority = Literal["min", "low", "default", "high", "urgent"]
@@ -44,12 +44,15 @@ class NtfyNotifier:
         timeout_seconds: float = 10.0,
         desensitize_remote: bool = True,
         custom_redact_patterns: Sequence[str] = (),
+        privacy_config: PrivacyRuntimeConfig | None = None,
     ) -> None:
         self.config = config
         self._http_client = http_client
         self._timeout = timeout_seconds
         self._desensitize_remote = desensitize_remote
-        self._desensitizer = build_desensitizer(custom_redact_patterns)
+        self._desensitizer = build_desensitizer(
+            custom_redact_patterns, privacy_config=privacy_config
+        )
 
     def send(
         self,

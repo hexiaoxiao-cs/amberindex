@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
-from amberindex.config import EndpointLocality, load_config
+from amberindex.config import EndpointLocality, PrivacyRuntimeConfig, load_config
 from amberindex.db import Database
 from amberindex.desensitize import build_desensitizer
 from amberindex.policy import PrivacyTier, sanitize_search_document
@@ -301,6 +301,7 @@ class MeilisearchProjector:
         desensitize_remote_requests: bool = True,
         remote_tier0_policy: str = "block",
         custom_redact_patterns: Sequence[str] = (),
+        privacy_config: PrivacyRuntimeConfig | None = None,
     ) -> None:
         self.store = store
         self.search_client = search_client
@@ -310,7 +311,9 @@ class MeilisearchProjector:
         self.allow_sensitive_on_local = allow_sensitive_on_local
         self.desensitize_remote_requests = desensitize_remote_requests
         self.remote_tier0_policy = remote_tier0_policy
-        self._desensitizer = build_desensitizer(custom_redact_patterns)
+        self._desensitizer = build_desensitizer(
+            custom_redact_patterns, privacy_config=privacy_config
+        )
 
     def configure_index(self) -> None:
         self.search_client.ensure_index(
@@ -519,6 +522,7 @@ def _main() -> None:
             desensitize_remote_requests=cfg.privacy.desensitize_remote_requests,
             remote_tier0_policy=cfg.privacy.remote_tier0_policy,
             custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+            privacy_config=cfg.privacy,
         )
         projector.configure_index()
         if args.reindex_full:

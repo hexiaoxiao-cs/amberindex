@@ -95,6 +95,22 @@ privacy:
   desensitize_remote_requests: true
   # How `locality: remote` endpoints handle Tier 0 files: 'block' | 'desensitize_text_only'
   remote_tier0_policy: block
+  # Desensitization engine:
+  #   - 'auto': Microsoft Presidio NER (if installed via `uv sync --extra presidio`) + secret/path layer, else regex
+  #   - 'presidio': require local in-process Microsoft Presidio (fail-closed if missing)
+  #   - 'presidio_http': call local Microsoft Presidio REST service (fail-closed if unreachable)
+  #   - 'regex': built-in zero-RAM deterministic regex + Luhn redactor only
+  desensitizer_engine: auto
+  presidio:
+    # Add "zh" + `zh: zh_core_web_sm` for Chinese NER support alongside English
+    languages: ["en"]
+    spacy_models:
+      en: en_core_web_sm
+    score_threshold: 0.45
+    # Used only when desensitizer_engine == 'presidio_http' (must be local/private URL)
+    analyzer_url: http://127.0.0.1:3000
+    anonymizer_url: null
+    timeout_seconds: 15.0
   custom_redact_patterns: []
 
 web:
