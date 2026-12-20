@@ -4,9 +4,9 @@
 privacy policy diagnostics, source inspection/scanning, migrations, and the Web UI.
 
 Optional packages register extra commands via `[project.entry-points."amberindex.cli"]`:
-- `amberindex-connectors`: `immich`, `bareos`
+- `amberindex-connectors`: `immich`, `bareos`, `remote` (`list`, `verify`)
 - `amberindex-archiver`: `stage`, `restore`, `abort`, `watermark`, `tape`, `target`, `optical`,
-  `remote`
+  `remote` (`sync`)
 """
 
 from __future__ import annotations
@@ -706,6 +706,37 @@ def web(
         port=bind_port,
         log_level="info",
     )
+
+
+def get_or_create_subapp(
+    root_app: typer.Typer,
+    name: str,
+    *,
+    help: str = "",
+) -> typer.Typer:
+    """Return an existing Typer subapp attached under `name`, or create & attach a new one.
+
+    Allows multiple entry-point plugins (e.g., `amberindex-connectors` adding read-only
+    `remote list`/`verify` and `amberindex-archiver` adding active `remote sync`) to compose
+    cleanly onto the same command group regardless of entry-point load order.
+    """
+    for group in root_app.registered_groups:
+        if group.name == name and group.typer_instance is not None:
+            if help and not group.typer_instance.info.help:
+                group.typer_instance.info.help = help
+            return group.typer_instance
+    sub = typer.Typer(help=help, no_args_is_help=True)
+    root_app.add_typer(sub, name=name)
+    return sub
+
+
+def subapp_has_command(subapp: typer.Typer, command_name: str) -> bool:
+    """Return True if `command_name` is already registered on `subapp`."""
+    for cmd in subapp.registered_commands:
+        registered = cmd.name or (cmd.callback.__name__ if cmd.callback else "")
+        if registered == command_name:
+            return True
+    return False
 
 
 def load_cli_plugins(root_app: typer.Typer = app, *, group: str = "amberindex.cli") -> list[str]:

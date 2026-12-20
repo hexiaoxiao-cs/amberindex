@@ -120,8 +120,8 @@ AmberIndex is organized as a single-repo **`uv` Workspace** with three cleanly s
 | Package | Role & Responsibility | Install Command |
 | --- | --- | --- |
 | **`amberindex-core`** | Strictly read-only Universal Search & Catalog Brain: PostgreSQL 17 + `pgvector` SoT, fast `os.scandir()` + parallel SHA-256 scanner, Stage 1/2 plugin workers, Microsoft Presidio desensitization, 3-2-1-1-0 `ProtectionProfiles` compliance radar, Meilisearch projector, FastAPI Web UI & core `amberctl`. **Zero storage-writing code.** | `uv sync --no-dev --package amberindex-core` |
-| **`amberindex-connectors`** | Strictly read-only external catalog & source connectors: **Immich** library/DB/API sync + **Bareos** PostgreSQL catalog SHA-256 → physical tape volume sync. Auto-registers via `amberindex.sources` & `amberindex.cli` entry points. | `uv sync --no-dev --package amberindex-connectors [--extra presidio]` |
-| **`amberindex-archiver`** | Cold media hardware & mover executors: uncompressed PAX `.tar` packer, O(1) `lseek` elevator restore, LTO-9 LTFS `stenc` automation, removable cold HDDs, Blu-ray/M-DISC WORM (`par2` + UDF 2.50 ISO), offsite/remote NAS `rclone` verification/sync. Auto-registers via `amberindex.cli`. | `uv sync --no-dev --package amberindex-archiver` |
+| **`amberindex-connectors`** | Strictly read-only external catalog & source observers: **Immich** library/DB/API sync, **Bareos** PostgreSQL catalog SHA-256 → physical tape volume sync, and **Offsite / China Remote NAS** read-only SHA-256 verification (`remote list` / `remote verify`). Auto-registers via `amberindex.sources` & `amberindex.cli` entry points. | `uv sync --no-dev --package amberindex-connectors [--extra presidio]` |
+| **`amberindex-archiver`** | Active cold media hardware & mover executors: uncompressed PAX `.tar` packer, O(1) `lseek` elevator restore, LTO-9 LTFS `stenc` automation, removable cold HDDs, Blu-ray/M-DISC WORM (`par2` + UDF 2.50 ISO), and active offsite NAS `rclone_push` (`remote sync`). Auto-registers via `amberindex.cli`. | `uv sync --no-dev --package amberindex-archiver` |
 
 ---
 
@@ -131,7 +131,7 @@ AmberIndex is structured around five clean `Protocol` / `entry_points` contracts
 
 | Extension Point | Package | `entry_points` Group | Built-in Implementations |
 | --- | --- | --- | --- |
-| **CLI Command Plugins** | `amberindex.cli` | `amberindex.cli` | `amberindex-connectors` (`immich`, `bareos`), `amberindex-archiver` (`stage`, `restore`, `tape`, `target`, `optical`, `remote`) |
+| **CLI Command Plugins** | `amberindex.cli` | `amberindex.cli` | `amberindex-connectors` (`immich`, `bareos`, `remote list/verify`), `amberindex-archiver` (`stage`, `restore`, `tape`, `target`, `optical`, `remote sync`) |
 | **Metadata / AI Extractors** | `amberindex.plugins` | `amberindex.plugins` | `ExifToolPlugin`, `TikaPlugin`, `ProxyPlugin`, `Qwen4UnderstandPlugin`, `EmbedderPlugin` |
 | **Backup Sources** | `amberindex.sources` | `amberindex.sources` | `PosixDirectorySource` (`nas-hot`, multi-NAS `nas_volumes`), `ImmichSource` (`immich`) |
 | **Cold Archive Targets** | `amberindex.targets` | `amberindex.targets` | `LtfsTapeTarget`, `RemovableDiskTarget`, `OpticalDiscTarget` (Blu-ray WORM), `RemoteNasTarget` (offsite/China NAS) |
@@ -259,9 +259,12 @@ amberctl immich backup --pair ARC-001 [--pg-dump]       # Stage Immich originals
 
 amberctl bareos sync [--min-job-id N]                   # Read-only Bareos catalog SHA-256 -> physical tape sync
 amberctl bareos status                                  # List synced Bareos volumes & tracked file counts
+
+amberctl remote list                                    # List configured offsite / China remote NAS targets
+amberctl remote verify CN-NAS [--manifest SHA256SUMS]   # Strictly read-only SHA-256 / rclone hashsum verification
 ```
 
-### Cold Archiving, Blu-ray WORM, Offsite NAS, LTO-9 & O(1) Restore (`amberindex-archiver`)
+### Cold Archiving, Blu-ray WORM, Offsite Push, LTO-9 & O(1) Restore (`amberindex-archiver`)
 ```bash
 amberctl stage /mnt/nas_hot/photos --pair ARC-001       # Read-only copy & pack small files into .tar batch
 amberctl restore <sha256...> --out ./restored           # Elevator-sorted O(1) seek restore + SHA-256 verify
@@ -275,9 +278,7 @@ amberctl optical plan BD-001 --media mdisc-25g --par2 10
 amberctl optical build BD-001 --out-iso /mnt/tape_staging/BD-001.iso --geo-zone home
 amberctl optical verify BD-001 --mount /mnt/bluray
 
-# Offsite / China remote NAS read-only hashsum verification & policy-driven rclone push
-amberctl remote list
-amberctl remote verify CN-NAS [--manifest SHA256SUMS]
+# Active policy-driven rclone push to offsite/China remote NAS (requires mode: rclone_push)
 amberctl remote sync CN-NAS --source-volume NAS-HOT --dry-run
 
 # LTO-9 LTFS & Bareos / Bacula coexistence
@@ -392,11 +393,12 @@ amberindex/
 │   │       ├── plugins/                 # Self-describing ExtractorPlugin registry (ExifTool/Tika/Proxy/AI)
 │   │       ├── sources/                 # BackupSource registry (`nas-hot`, `nas_volumes`, entry points)
 │   │       └── web/                     # FastAPI app factory, CSRF/auth deps, modular routes & SPA UI
-│   ├── amberindex-connectors/           # Strictly read-only external connectors
+│   ├── amberindex-connectors/           # Strictly read-only external connectors & observers
 │   │   └── src/amberindex/
 │   │       ├── immich.py                # Read-only Immich library, DB freshness & album/people API sync
 │   │       ├── bareos_sync.py           # Read-only Bareos catalog SHA-256 -> physical tape volume sync
-│   │       └── connectors/              # `ImmichSource` (`amberindex.sources`) & `immich`/`bareos` CLI
+│   │       ├── remote_nas_observer.py   # Read-only offsite/China NAS SHA256SUMS / rclone hashsum verifier
+│   │       └── connectors/              # `ImmichSource` (`amberindex.sources`) & `immich`/`bareos`/`remote` CLI
 │   └── amberindex-archiver/             # Cold media hardware & mover executors
 │       └── src/amberindex/
 │           ├── packer.py                # Uncompressed PAX .tar bundler recording O(1) `offset_data`

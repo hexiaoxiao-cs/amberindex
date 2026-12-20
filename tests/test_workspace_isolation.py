@@ -38,6 +38,7 @@ _ARCHIVER_PREFIXES = (
 _CONNECTOR_PREFIXES = (
     "amberindex.immich",
     "amberindex.bareos_sync",
+    "amberindex.remote_nas_observer",
     "amberindex.connectors",
 )
 
@@ -275,13 +276,16 @@ for forbidden in ("amberindex.packer", "amberindex.tape", "amberindex.targets"):
 
 from amberindex.bareos_sync import BareosCatalogSyncer, decode_bareos_sha256, encode_bareos_sha256
 from amberindex.catalog import InMemoryCatalogStore
-from amberindex.config import AmberindexConfig
+from amberindex.cli import app as cli_app
+from amberindex.config import AmberindexConfig, RemoteNasConfig
 from amberindex.immich import ImmichBackupManager
 from amberindex.notify import RecordingNotifier
 from amberindex.policy import load_policy
 from amberindex.projector import InMemorySearchIndexClient
+from amberindex.remote_nas_observer import RemoteNasObserver
 from amberindex.sources import build_default_source_registry
 from amberindex.web.app import WebServices, create_app
+from typer.testing import CliRunner
 
 sha = "a" * 64
 assert decode_bareos_sha256(encode_bareos_sha256(sha)) == sha
@@ -311,6 +315,23 @@ assert insp.exists is True
 # Bareos syncer class imports cleanly
 assert BareosCatalogSyncer is not None
 
+# RemoteNasObserver is strictly read-only (no push_missing_files) and reconciles SHA256SUMS
+assert not hasattr(RemoteNasObserver, "push_missing_files")
+store.upsert_object(sha256=sha, size_bytes=123, mime_type="image/jpeg", privacy_tier=2)
+cn_cfg = RemoteNasConfig(volume_id="CN-NAS", geo_zone="offsite_cn", label="China Home NAS")
+obs = RemoteNasObserver(remote_cfg=cn_cfg, store=store)
+v_res = obs.verify_manifest_text(f"{{sha}}  photos/trip.jpg\\n")
+assert v_res.matched_objects == 1
+assert v_res.geo_zone == "offsite_cn"
+
+# CLI on Search LXC exposes `remote list` & `remote verify`, NEVER `remote sync`!
+cli_res = CliRunner().invoke(cli_app, ["remote", "--help"])
+assert cli_res.exit_code == 0, cli_res.output
+assert "list" in cli_res.output and "verify" in cli_res.output
+assert "sync" not in cli_res.output
+sync_res = CliRunner().invoke(cli_app, ["remote", "sync", "--help"])
+assert sync_res.exit_code != 0
+
 web_svc = WebServices(
     config=cfg, policy=policy, store=store, search_client=meili, notifier=notifier,
 )
@@ -327,3 +348,15 @@ print("SEARCH_LXC_PROFILE_OK")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SEARCH_LXC_PROFILE_OK" in proc.stdout
+
+
+def test_full_workspace_composes_remote_list_verify_and_sync_cleanly() -> None:
+    """When both `connectors` and `archiver` are installed, `remote` composes all 3 subcommands."""
+    from typer.testing import CliRunner
+
+    from amberindex.cli import app as cli_app
+
+    res = CliRunner().invoke(cli_app, ["remote", "--help"])
+    assert res.exit_code == 0, res.output
+    for cmd in ("list", "verify", "sync"):
+        assert cmd in res.output

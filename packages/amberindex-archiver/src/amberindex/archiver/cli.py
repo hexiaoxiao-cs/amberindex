@@ -13,7 +13,14 @@ from typing import Annotated
 import typer
 from rich.table import Table
 
-from amberindex.cli import CliRuntime, console, format_bytes, get_runtime
+from amberindex.cli import (
+    CliRuntime,
+    console,
+    format_bytes,
+    get_or_create_subapp,
+    get_runtime,
+    subapp_has_command,
+)
 from amberindex.packer import stage_path
 from amberindex.storage_guard import assert_not_readonly_storage, collect_readonly_storage_roots
 from amberindex.tape.agent import TapeAgent, TapeWatcher
@@ -32,9 +39,6 @@ target_app = typer.Typer(
 )
 optical_app = typer.Typer(
     help="Blu-ray / M-DISC WORM optical disc bin-packing, PAR2/UDF ISO build & verification."
-)
-remote_app = typer.Typer(
-    help="Offsite / China remote NAS read-only hashsum verification & rclone policy sync."
 )
 
 
@@ -507,7 +511,6 @@ def optical_verify(
         )
 
 
-@remote_app.command("list")
 def remote_list(
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
@@ -532,7 +535,6 @@ def remote_list(
         console.print(tbl)
 
 
-@remote_app.command("verify")
 def remote_verify(
     volume_id: Annotated[str, typer.Argument(help="Remote NAS volume_id, e.g. CN-NAS")],
     manifest: Annotated[
@@ -566,7 +568,6 @@ def remote_verify(
         )
 
 
-@remote_app.command("sync")
 def remote_sync(
     volume_id: Annotated[str, typer.Argument(help="Remote NAS volume_id, e.g. CN-NAS")],
     source_volume: Annotated[str, typer.Option("--source-volume")] = "NAS-HOT",
@@ -606,4 +607,15 @@ def register_cli(root_app: typer.Typer) -> None:
     root_app.add_typer(tape_app, name="tape")
     root_app.add_typer(target_app, name="target")
     root_app.add_typer(optical_app, name="optical")
-    root_app.add_typer(remote_app, name="remote")
+
+    remote_app = get_or_create_subapp(
+        root_app,
+        "remote",
+        help="Offsite / China remote NAS read-only hashsum verification & rclone policy sync.",
+    )
+    if not subapp_has_command(remote_app, "list"):
+        remote_app.command("list")(remote_list)
+    if not subapp_has_command(remote_app, "verify"):
+        remote_app.command("verify")(remote_verify)
+    if not subapp_has_command(remote_app, "sync"):
+        remote_app.command("sync")(remote_sync)

@@ -9,8 +9,15 @@ import typer
 from rich.table import Table
 
 from amberindex.bareos_sync import BareosCatalogSyncer
-from amberindex.cli import console, format_bytes, get_runtime
+from amberindex.cli import (
+    console,
+    format_bytes,
+    get_or_create_subapp,
+    get_runtime,
+    subapp_has_command,
+)
 from amberindex.immich import ImmichBackupManager
+from amberindex.remote_nas_observer import RemoteNasObserver
 
 immich_app = typer.Typer(
     help="Read-only Immich library backup, DB freshness checks & album/people metadata sync."
@@ -187,7 +194,67 @@ def immich_backup(
         )
 
 
+def remote_list(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """List configured offsite / China remote NAS targets."""
+    with get_runtime(config) as rt:
+        tbl = Table(title="Configured Offsite Remote NAS Targets")
+        tbl.add_column("Volume ID")
+        tbl.add_column("Label")
+        tbl.add_column("Geo Zone")
+        tbl.add_column("Mode")
+        tbl.add_column("Remote")
+        tbl.add_column("Encrypted")
+        for rc in rt.config.remote_targets:
+            tbl.add_row(
+                rc.volume_id,
+                rc.label,
+                rc.geo_zone,
+                rc.mode,
+                rc.rclone_remote or "-",
+                "yes" if rc.encrypted_transport else "no",
+            )
+        console.print(tbl)
+
+
+def remote_verify(
+    volume_id: Annotated[str, typer.Argument(help="Remote NAS volume_id, e.g. CN-NAS")],
+    manifest: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="Optional local SHA256SUMS file fetched from remote NAS"),
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only SHA-256 verification of files present on an offsite/China remote NAS."""
+    with get_runtime(config) as rt:
+        matches = [r for r in rt.config.remote_targets if r.volume_id == volume_id]
+        if not matches:
+            console.print(f"[red]Unknown remote target:[/red] {volume_id}")
+            raise typer.Exit(code=1)
+        observer = RemoteNasObserver(remote_cfg=matches[0], store=rt.store)
+        res = (
+            observer.verify_manifest_text(manifest.read_text(encoding="utf-8"))
+            if manifest is not None
+            else observer.verify_via_rclone_hashsum()
+        )
+        console.print(
+            f"[green]Verified remote target {res.volume_id} ({res.geo_zone}):[/green] "
+            f"matched={res.matched_objects} unmatched={res.unmatched_remote_files} "
+            f"evicted={res.evicted_vanished_locations}"
+        )
+
+
 def register_cli(root_app: typer.Typer) -> None:
-    """Entry-point hook (`amberindex.cli`) registering connector subcommands."""
+    """Entry-point hook (`amberindex.cli`) registering read-only connector subcommands."""
     root_app.add_typer(immich_app, name="immich")
     root_app.add_typer(bareos_app, name="bareos")
+    remote_app = get_or_create_subapp(
+        root_app,
+        "remote",
+        help="Offsite / China remote NAS read-only SHA-256 verification.",
+    )
+    if not subapp_has_command(remote_app, "list"):
+        remote_app.command("list")(remote_list)
+    if not subapp_has_command(remote_app, "verify"):
+        remote_app.command("verify")(remote_verify)
