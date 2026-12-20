@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import threading
+import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from amberindex.compliance import ComplianceEvaluator
+from amberindex.fs_utils import query_bareos_uncopied_jobs
 from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.web.deps import (
     ScanActionRequest,
@@ -19,6 +24,18 @@ from amberindex.web.deps import (
 )
 
 router = APIRouter(tags=["operations"])
+
+_COMPLIANCE_CACHE_TTL_SECONDS = 15.0
+_COMPLIANCE_CACHE_LOCK = threading.Lock()
+_COMPLIANCE_CACHE: dict[
+    tuple[int, int], tuple[float, weakref.ref[Any], weakref.ref[Any], dict[str, Any]]
+] = {}
+
+
+def invalidate_compliance_cache() -> None:
+    """Clear the short-lived Dashboard compliance response cache after state mutations."""
+    with _COMPLIANCE_CACHE_LOCK:
+        _COMPLIANCE_CACHE.clear()
 
 
 @router.get("/api/health", dependencies=[Depends(require_auth)])
@@ -35,18 +52,24 @@ def api_health(svc: ServicesDep) -> dict[str, Any]:
             pg_ok = False
             pg_err = type(exc).__name__
 
-    meili = probe_http(svc.config.meilisearch.url.rstrip("/") + "/health")
-    tika = probe_http(svc.config.tika.url.rstrip("/") + "/tika")
-    ntfy = (
-        probe_http(svc.config.ntfy.url.rstrip("/") + "/v1/health")
-        if svc.config.ntfy.enabled
-        else {"ok": True, "disabled": True}
-    )
+    probe_urls: dict[str, str] = {
+        "meilisearch": svc.config.meilisearch.url.rstrip("/") + "/health",
+        "tika": svc.config.tika.url.rstrip("/") + "/tika",
+    }
+    if svc.config.ntfy.enabled:
+        probe_urls["ntfy"] = svc.config.ntfy.url.rstrip("/") + "/v1/health"
+
+    results: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=len(probe_urls)) as pool:
+        futs = {name: pool.submit(probe_http, url) for name, url in probe_urls.items()}
+        for name, fut in futs.items():
+            results[name] = fut.result()
+
     return {
         "postgres": {"ok": pg_ok, **({"error": pg_err} if pg_err else {})},
-        "meilisearch": meili,
-        "tika": tika,
-        "ntfy": ntfy,
+        "meilisearch": results["meilisearch"],
+        "tika": results["tika"],
+        "ntfy": results.get("ntfy", {"ok": True, "disabled": True}),
     }
 
 
@@ -107,28 +130,19 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
             "oldest_job_age_days": round(b.oldest_job_age_days, 2),
         }
     elif cfg.database.track1_catalog_dsn:
-        query_fn = None
         try:
-            from amberindex.bareos_sync import query_bareos_uncopied_jobs as query_fn
-        except ModuleNotFoundError:
-            try:
-                from amberindex.tape.watermark import query_bareos_uncopied_jobs as query_fn
-            except ModuleNotFoundError:
-                query_fn = None
-        if query_fn is not None:
-            try:
-                b = query_fn(
-                    cfg.database.track1_catalog_dsn,
-                    disk_pool=cfg.tape.track1_disk_pool,
-                )
-                bareos_info = {
-                    "engine": cfg.tape.track1_engine,
-                    "job_count": b.job_count,
-                    "total_bytes": b.total_bytes,
-                    "oldest_job_age_days": round(b.oldest_job_age_days, 2),
-                }
-            except Exception as exc:
-                bareos_info = {"engine": cfg.tape.track1_engine, "error": type(exc).__name__}
+            b = query_bareos_uncopied_jobs(
+                cfg.database.track1_catalog_dsn,
+                disk_pool=cfg.tape.track1_disk_pool,
+            )
+            bareos_info = {
+                "engine": cfg.tape.track1_engine,
+                "job_count": b.job_count,
+                "total_bytes": b.total_bytes,
+                "oldest_job_age_days": round(b.oldest_job_age_days, 2),
+            }
+        except Exception as exc:
+            bareos_info = {"engine": cfg.tape.track1_engine, "error": type(exc).__name__}
 
     return {
         "app_title": cfg.web.title,
@@ -148,9 +162,37 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
 
 
 @router.get("/api/compliance", dependencies=[Depends(require_auth)])
-def api_compliance(svc: ServicesDep) -> dict[str, Any]:
+def api_compliance(
+    svc: ServicesDep,
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
     """Evaluate 3-2-1-1-0 Protection Profiles across NAS, Blu-ray, Offsite NAS, LTO & Bareos."""
-    return ComplianceEvaluator(svc.store, svc.policy).evaluate().to_dict(include_objects=True)
+    key = (id(svc.store), id(svc.policy))
+    now = time.monotonic()
+    if not refresh:
+        with _COMPLIANCE_CACHE_LOCK:
+            cached = _COMPLIANCE_CACHE.get(key)
+            if (
+                cached is not None
+                and now - cached[0] < _COMPLIANCE_CACHE_TTL_SECONDS
+                and cached[1]() is svc.store
+                and cached[2]() is svc.policy
+            ):
+                return cached[3]
+
+    payload = (
+        ComplianceEvaluator(svc.store, svc.policy)
+        .evaluate(include_all_objects=False, sample_limit=100)
+        .to_dict(include_objects=True)
+    )
+    with _COMPLIANCE_CACHE_LOCK:
+        _COMPLIANCE_CACHE[key] = (
+            now,
+            weakref.ref(svc.store),
+            weakref.ref(svc.policy),
+            payload,
+        )
+    return payload
 
 
 @router.get("/api/volumes", dependencies=[Depends(require_auth)])
@@ -244,6 +286,7 @@ def api_action_scan(
         root_dir=root_dir,
         tier="staging" if vol_id == "STAGING" else "hot",
     )
+    invalidate_compliance_cache()
     return {
         "volume_id": stats.volume_id,
         "scanned_files": stats.scanned_files,
@@ -281,6 +324,7 @@ def api_action_evict(svc: ServicesDep) -> dict[str, Any]:
     except RuntimeError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
     res = engine.evict_eligible_batches()
+    invalidate_compliance_cache()
     return {
         "evicted_batches": list(res.evicted_batches),
         "blocked_batches": dict(res.blocked_batches),
@@ -307,6 +351,7 @@ def api_action_bareos_sync(svc: ServicesDep) -> dict[str, Any]:
             ),
         )
     res = BareosCatalogSyncer(svc.store, svc.config, svc.policy).sync()
+    invalidate_compliance_cache()
     return {
         "rows_scanned": res.rows_scanned,
         "matched_by_sha256": res.matched_by_sha256,

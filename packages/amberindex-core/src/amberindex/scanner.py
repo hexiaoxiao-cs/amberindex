@@ -55,21 +55,13 @@ def compute_sha256(file_path: Path, *, chunk_size: int = DEFAULT_CHUNK_BYTES) ->
     return digest.hexdigest()
 
 
-def detect_mime_type(file_path: Path) -> str:
-    """Detect MIME type via extension lookup with lightweight magic-byte fallback."""
-    guessed, _ = mimetypes.guess_type(file_path.name)
+def _detect_mime_from_name_and_head(file_name: str, head: bytes) -> str:
+    """Detect MIME type from filename extension with lightweight magic-byte fallback."""
+    guessed, _ = mimetypes.guess_type(file_name)
     if guessed:
         return guessed
-
-    try:
-        with file_path.open("rb") as fh:
-            head = fh.read(512)
-    except OSError:
-        return "application/octet-stream"
-
     if not head:
         return "application/octet-stream"
-
     if head.startswith(b"RIFF") and len(head) >= 12 and head[8:12] == b"WEBP":
         return "image/webp"
     if len(head) >= 12 and head[4:8] == b"ftyp":
@@ -77,19 +69,86 @@ def detect_mime_type(file_path: Path) -> str:
         if brand in {b"heic", b"heix", b"mif1", b"msf1"}:
             return "image/heic"
         return "video/mp4"
-
     for sig, mime in _MAGIC_SIGNATURES:
         if head.startswith(sig):
             return mime
-
     if b"\x00" not in head:
         try:
             head.decode("utf-8")
             return "text/plain"
         except UnicodeDecodeError:
             pass
-
     return "application/octet-stream"
+
+
+def compute_sha256_and_mime(
+    file_path: Path, *, chunk_size: int = DEFAULT_CHUNK_BYTES
+) -> tuple[str, str]:
+    """Compute SHA-256 + MIME type in a SINGLE `open()` syscall (zero double-open on NFS/SMB)."""
+    digest = hashlib.sha256()
+    head = b""
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            if not head:
+                head = chunk[:512]
+            digest.update(chunk)
+    return digest.hexdigest(), _detect_mime_from_name_and_head(file_path.name, head)
+
+
+def detect_mime_type(file_path: Path) -> str:
+    """Detect MIME type via extension lookup with lightweight magic-byte fallback."""
+    guessed, _ = mimetypes.guess_type(file_path.name)
+    if guessed:
+        return guessed
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return "application/octet-stream"
+    return _detect_mime_from_name_and_head(file_path.name, head)
+
+
+def select_stage1_plugins_for_object(
+    policy: PrivacyPolicy,
+    *,
+    privacy_tier: PrivacyTier,
+    size_bytes: int,
+    stage1_plugins: Sequence[str] = DEFAULT_STAGE1_PLUGINS,
+    allow_sensitive_on_local: bool = False,
+    tika_locality: str = "local",
+    remote_tier0_policy: str = "block",
+    registry: PluginRegistry | None = None,
+    config: AmberindexConfig | None = None,
+) -> list[str]:
+    """Return allowed Stage 1 plugin names for an object under locality & size guards."""
+    if privacy_tier == PrivacyTier.TIER0_BLACKLIST and not allow_sensitive_on_local:
+        return []
+    rt0 = (
+        "desensitize_text_only"
+        if remote_tier0_policy == "desensitize_text_only"
+        else "block"
+    )
+    max_tika_bytes = policy.config.tier2_ai_allowlist.max_file_size_mb_for_tika * 1024 * 1024
+    allowed: list[str] = []
+    for plugin_name in stage1_plugins:
+        if registry is not None and config is not None:
+            ep_loc = registry.plugin_locality(plugin_name, config)
+        elif plugin_name == "tika":
+            ep_loc = "remote" if tika_locality == "remote" else "local"
+        else:
+            ep_loc = "local"
+        decision = policy.evaluate_endpoint(
+            privacy_tier,
+            locality=ep_loc,
+            allow_sensitive_on_local=allow_sensitive_on_local,
+            remote_tier0_policy=rt0,
+        )
+        if not decision.allowed:
+            continue
+        if plugin_name == "tika" and max_tika_bytes > 0 and size_bytes > max_tika_bytes:
+            continue
+        allowed.append(plugin_name)
+    return allowed
 
 
 @dataclass(slots=True)
@@ -180,39 +239,20 @@ class Scanner:
         privacy_tier: PrivacyTier,
         size_bytes: int,
     ) -> int:
-        if privacy_tier == PrivacyTier.TIER0_BLACKLIST and not self.allow_sensitive_on_local:
-            return 0
-
-        enqueued = 0
-        rt0 = (
-            "desensitize_text_only"
-            if self.remote_tier0_policy == "desensitize_text_only"
-            else "block"
+        plugins = select_stage1_plugins_for_object(
+            self.policy,
+            privacy_tier=privacy_tier,
+            size_bytes=size_bytes,
+            stage1_plugins=self.stage1_plugins,
+            allow_sensitive_on_local=self.allow_sensitive_on_local,
+            tika_locality=self.tika_locality,
+            remote_tier0_policy=self.remote_tier0_policy,
+            registry=self.registry,
+            config=self.config,
         )
-        for plugin_name in self.stage1_plugins:
-            if self.registry is not None and self.config is not None:
-                ep_loc = self.registry.plugin_locality(plugin_name, self.config)
-            elif plugin_name == "tika":
-                ep_loc = "remote" if self.tika_locality == "remote" else "local"
-            else:
-                ep_loc = "local"
-
-            decision = self.policy.evaluate_endpoint(
-                privacy_tier,
-                locality=ep_loc,
-                allow_sensitive_on_local=self.allow_sensitive_on_local,
-                remote_tier0_policy=rt0,
-            )
-            if not decision.allowed:
-                continue
-            if plugin_name == "tika":
-                max_bytes = (
-                    self.policy.config.tier2_ai_allowlist.max_file_size_mb_for_tika * 1024 * 1024
-                )
-                if max_bytes > 0 and size_bytes > max_bytes:
-                    continue
-            job_id = self.store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name)
-            if job_id is not None:
+        enqueued = 0
+        for plugin_name in plugins:
+            if self.store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name) is not None:
                 enqueued += 1
         return enqueued
 
@@ -267,10 +307,99 @@ class Scanner:
         yield from _walk_dir(root, "", True)
 
     def _hash_one_file(self, full_path: Path) -> tuple[str, str]:
-        """Compute streaming SHA-256 + MIME type (releases Python GIL during I/O & OpenSSL)."""
-        sha256 = compute_sha256(full_path, chunk_size=self.chunk_size)
-        mime_type = detect_mime_type(full_path)
-        return sha256, mime_type
+        """Compute streaming SHA-256 + MIME type in one open() (releases GIL in OpenSSL C)."""
+        return compute_sha256_and_mime(full_path, chunk_size=self.chunk_size)
+
+    def _flush_hash_chunk(
+        self,
+        chunk: list[tuple[Path, str, os.stat_result, dict[str, Any] | None]],
+        *,
+        volume_id: str,
+        root: Path,
+        batch_id: str | None,
+        purge_existing: bool,
+        stats: ScanStats,
+        pool: ThreadPoolExecutor | None,
+    ) -> None:
+        if not chunk:
+            return
+        if pool is not None and len(chunk) > 1:
+            hashed_results = list(pool.map(lambda item: self._hash_one_file(item[0]), chunk))
+        else:
+            hashed_results = [self._hash_one_file(item[0]) for item in chunk]
+
+        jobs_to_enqueue: list[tuple[str, int, str]] = []
+        for (_full_path, rel_path, st, cached), (sha256, mime_type) in zip(
+            chunk, hashed_results, strict=True
+        ):
+            mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+            stats.hashed_files += 1
+            decision = self.policy.classify(rel_path, mime_type=mime_type)
+            if decision.tier == PrivacyTier.TIER0_BLACKLIST:
+                stats.tier0_files += 1
+
+            if cached is not None and str(cached["sha256"]) != sha256:
+                stats.modified_files += 1
+
+            upsert_res = self.store.upsert_object(
+                sha256=sha256,
+                size_bytes=int(st.st_size),
+                mime_type=mime_type,
+                privacy_tier=decision.tier,
+                purge_existing_tier0=purge_existing,
+            )
+            if upsert_res.downgraded_to_tier0:
+                stats.tier0_downgrades += 1
+                _unlink_purged_artifacts(
+                    self.artifacts_root,
+                    upsert_res.purged_artifact_paths,
+                    readonly_roots=self.readonly_roots + ((volume_id, root),),
+                )
+
+            self.store.upsert_location(
+                sha256=sha256,
+                volume_id=volume_id,
+                rel_path=rel_path,
+                container_path="",
+                data_offset=None,
+                data_size=int(st.st_size),
+                codec="none",
+                mtime=mtime_dt,
+                batch_id=batch_id,
+                state="active",
+            )
+            self.store.upsert_stat_cache(
+                volume_id=volume_id,
+                rel_path=rel_path,
+                inode=int(st.st_ino),
+                size_bytes=int(st.st_size),
+                mtime_ns=int(st.st_mtime_ns),
+                sha256=sha256,
+            )
+
+            if upsert_res.is_new:
+                stats.new_objects += 1
+                stage1_plugins = select_stage1_plugins_for_object(
+                    self.policy,
+                    privacy_tier=upsert_res.effective_tier,
+                    size_bytes=int(st.st_size),
+                    stage1_plugins=self.stage1_plugins,
+                    allow_sensitive_on_local=self.allow_sensitive_on_local,
+                    tika_locality=self.tika_locality,
+                    remote_tier0_policy=self.remote_tier0_policy,
+                    registry=self.registry,
+                    config=self.config,
+                )
+                for pname in stage1_plugins:
+                    jobs_to_enqueue.append((sha256, 1, pname))
+                    stats.enqueued_stage1_jobs += 1
+                jobs_to_enqueue.append((sha256, 3, "projector"))
+            else:
+                stats.reused_objects += 1
+                jobs_to_enqueue.append((sha256, 3, "projector"))
+
+        if jobs_to_enqueue:
+            self.store.enqueue_jobs_batch(jobs_to_enqueue)
 
     def scan_volume(
         self,
@@ -321,136 +450,92 @@ class Scanner:
             )
 
         stats = ScanStats(volume_id=volume_id)
-        stat_cache_map = self.store.get_stat_cache_map(volume_id)
+        # Single SQL JOIN preload avoids unbounded `ANY(%s)` array on 1M+ file volumes
+        stat_cache_map = self.store.get_stat_cache_with_objects(volume_id)
         previous_paths = set(stat_cache_map.keys())
-        cached_objects = self.store.get_objects_bulk(
-            list({str(row["sha256"]) for row in stat_cache_map.values()})
-        )
 
         seen_paths: set[str] = set()
         excluded_names = {"_catalog", *exclude_dir_names}
         allowed_top = set(include_top_dirs) if include_top_dirs is not None else None
         purge_existing = not self.allow_sensitive_on_local
-        to_hash: list[tuple[Path, str, os.stat_result, dict[str, Any] | None]] = []
+        pending_chunk: list[tuple[Path, str, os.stat_result, dict[str, Any] | None]] = []
+        chunk_limit = 256
 
-        for full_path, rel_path, st in self._iter_scandir_files(
-            root, excluded_names=excluded_names, allowed_top=allowed_top
-        ):
-            seen_paths.add(rel_path)
-            stats.scanned_files += 1
-            cached = stat_cache_map.get(rel_path)
-
-            if (
-                cached is not None
-                and int(cached["inode"]) == int(st.st_ino)
-                and int(cached["size_bytes"]) == int(st.st_size)
-                and int(cached["mtime_ns"]) == int(st.st_mtime_ns)
+        pool = (
+            ThreadPoolExecutor(max_workers=self.hash_workers) if self.hash_workers > 1 else None
+        )
+        try:
+            for full_path, rel_path, st in self._iter_scandir_files(
+                root, excluded_names=excluded_names, allowed_top=allowed_top
             ):
-                stats.cache_hits += 1
-                sha256 = str(cached["sha256"])
-                obj = cached_objects.get(sha256)
-                mime_type = str(obj["mime_type"]) if obj else detect_mime_type(full_path)
-                decision = self.policy.classify(rel_path, mime_type=mime_type)
-                if decision.tier == PrivacyTier.TIER0_BLACKLIST:
-                    stats.tier0_files += 1
-                # Zero-SQL fast path: skip DB write if object already exists at <= tier
-                needs_tier_update = (
-                    obj is None
-                    or int(decision.tier) < int(obj["privacy_tier"])
-                    or (decision.tier == PrivacyTier.TIER0_BLACKLIST and purge_existing)
-                )
-                if needs_tier_update:
-                    upsert_res = self.store.upsert_object(
-                        sha256=sha256,
-                        size_bytes=int(st.st_size),
-                        mime_type=mime_type,
-                        privacy_tier=decision.tier,
-                        purge_existing_tier0=purge_existing,
+                seen_paths.add(rel_path)
+                stats.scanned_files += 1
+                cached = stat_cache_map.get(rel_path)
+
+                if (
+                    cached is not None
+                    and int(cached["inode"]) == int(st.st_ino)
+                    and int(cached["size_bytes"]) == int(st.st_size)
+                    and int(cached["mtime_ns"]) == int(st.st_mtime_ns)
+                ):
+                    stats.cache_hits += 1
+                    sha256 = str(cached["sha256"])
+                    cached_mime = cached.get("mime_type")
+                    cached_tier = cached.get("privacy_tier")
+                    mime_type = str(cached_mime) if cached_mime else detect_mime_type(full_path)
+                    decision = self.policy.classify(rel_path, mime_type=mime_type)
+                    if decision.tier == PrivacyTier.TIER0_BLACKLIST:
+                        stats.tier0_files += 1
+                    needs_tier_update = (
+                        cached_tier is None
+                        or int(decision.tier) < int(cached_tier)
+                        or (decision.tier == PrivacyTier.TIER0_BLACKLIST and purge_existing)
                     )
-                    if obj is not None:
-                        obj["privacy_tier"] = int(upsert_res.effective_tier)
-                    if upsert_res.downgraded_to_tier0:
-                        stats.tier0_downgrades += 1
-                        _unlink_purged_artifacts(
-                            self.artifacts_root,
-                            upsert_res.purged_artifact_paths,
-                            readonly_roots=self.readonly_roots + ((volume_id, root),),
+                    if needs_tier_update:
+                        upsert_res = self.store.upsert_object(
+                            sha256=sha256,
+                            size_bytes=int(st.st_size),
+                            mime_type=mime_type,
+                            privacy_tier=decision.tier,
+                            purge_existing_tier0=purge_existing,
                         )
-                        self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
-                continue
+                        cached["privacy_tier"] = int(upsert_res.effective_tier)
+                        if upsert_res.downgraded_to_tier0:
+                            stats.tier0_downgrades += 1
+                            _unlink_purged_artifacts(
+                                self.artifacts_root,
+                                upsert_res.purged_artifact_paths,
+                                readonly_roots=self.readonly_roots + ((volume_id, root),),
+                            )
+                            self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+                    continue
 
-            to_hash.append((full_path, rel_path, st, cached))
+                pending_chunk.append((full_path, rel_path, st, cached))
+                if len(pending_chunk) >= chunk_limit:
+                    self._flush_hash_chunk(
+                        pending_chunk,
+                        volume_id=volume_id,
+                        root=root,
+                        batch_id=batch_id,
+                        purge_existing=purge_existing,
+                        stats=stats,
+                        pool=pool,
+                    )
+                    pending_chunk.clear()
 
-        # Compute streaming SHA-256 + MIME for new/modified/moved files (parallel when >1 file)
-        if len(to_hash) > 1 and self.hash_workers > 1:
-            workers = min(self.hash_workers, len(to_hash))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                hashed_results = list(
-                    pool.map(lambda item: self._hash_one_file(item[0]), to_hash)
+            if pending_chunk:
+                self._flush_hash_chunk(
+                    pending_chunk,
+                    volume_id=volume_id,
+                    root=root,
+                    batch_id=batch_id,
+                    purge_existing=purge_existing,
+                    stats=stats,
+                    pool=pool,
                 )
-        else:
-            hashed_results = [self._hash_one_file(item[0]) for item in to_hash]
-
-        for (_full_path, rel_path, st, cached), (sha256, mime_type) in zip(
-            to_hash, hashed_results, strict=True
-        ):
-            mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
-            stats.hashed_files += 1
-            decision = self.policy.classify(rel_path, mime_type=mime_type)
-            if decision.tier == PrivacyTier.TIER0_BLACKLIST:
-                stats.tier0_files += 1
-
-            if cached is not None and str(cached["sha256"]) != sha256:
-                stats.modified_files += 1
-
-            upsert_res = self.store.upsert_object(
-                sha256=sha256,
-                size_bytes=int(st.st_size),
-                mime_type=mime_type,
-                privacy_tier=decision.tier,
-                purge_existing_tier0=purge_existing,
-            )
-            if upsert_res.downgraded_to_tier0:
-                stats.tier0_downgrades += 1
-                _unlink_purged_artifacts(
-                    self.artifacts_root,
-                    upsert_res.purged_artifact_paths,
-                    readonly_roots=self.readonly_roots + ((volume_id, root),),
-                )
-
-            self.store.upsert_location(
-                sha256=sha256,
-                volume_id=volume_id,
-                rel_path=rel_path,
-                container_path="",
-                data_offset=None,
-                data_size=int(st.st_size),
-                codec="none",
-                mtime=mtime_dt,
-                batch_id=batch_id,
-                state="active",
-            )
-            self.store.upsert_stat_cache(
-                volume_id=volume_id,
-                rel_path=rel_path,
-                inode=int(st.st_ino),
-                size_bytes=int(st.st_size),
-                mtime_ns=int(st.st_mtime_ns),
-                sha256=sha256,
-            )
-
-            if upsert_res.is_new:
-                stats.new_objects += 1
-                stats.enqueued_stage1_jobs += self._enqueue_stage1_for_object(
-                    sha256=sha256,
-                    privacy_tier=upsert_res.effective_tier,
-                    size_bytes=int(st.st_size),
-                )
-                self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
-            else:
-                # Existing content moved/renamed/duplicated: ZERO Stage 1/2 re-extraction!
-                stats.reused_objects += 1
-                self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         if mark_missing_deleted:
             # Disconnected NFS/SMB mount safeguard: if a populated volume suddenly appears
@@ -467,6 +552,7 @@ class Scanner:
                     "Verify the NAS/NFS/SMB mount is online before retrying "
                     "(or pass allow_empty_wipe=True if deletion was intentional)."
                 )
+            vanished_projector_jobs: list[tuple[str, int, str]] = []
             for missing_rel_path in sorted(previous_paths - seen_paths):
                 self.store.mark_location_state(
                     volume_id=volume_id,
@@ -475,6 +561,11 @@ class Scanner:
                     state="deleted",
                 )
                 self.store.delete_stat_cache(volume_id, missing_rel_path)
+                missing_row = stat_cache_map.get(missing_rel_path)
+                if missing_row is not None and missing_row.get("sha256"):
+                    vanished_projector_jobs.append((str(missing_row["sha256"]), 3, "projector"))
                 stats.vanished_files += 1
+            if vanished_projector_jobs:
+                self.store.enqueue_jobs_batch(vanished_projector_jobs)
 
         return stats

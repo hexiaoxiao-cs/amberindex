@@ -145,6 +145,7 @@ class TapeAgent:
         volume_id: str,
         copy_slot: str,
         mountpoint: Path,
+        verified_hashes_out: dict[str, str] | None = None,
     ) -> int:
         """Sequentially copy staged batch files to LTFS, readback-verify SHA-256, & update DB."""
         return write_and_verify_batch_to_directory(
@@ -155,6 +156,7 @@ class TapeAgent:
             copy_slot=copy_slot,
             target_mountpoint=mountpoint,
             config=self.config,
+            verified_hashes_out=verified_hashes_out,
         )
 
     def handle_tape_insertion(self) -> TapeAgentResult:
@@ -364,6 +366,7 @@ class TapeAgent:
                 # Stream-write & readback-verify each pending batch
                 written_ids: list[str] = []
                 total_written = 0
+                session_verified_hashes: dict[str, str] = {}
                 for batch in pending_batches:
                     bid = str(batch["batch_id"])
                     total_written += self._write_and_verify_batch_to_ltfs(
@@ -371,15 +374,20 @@ class TapeAgent:
                         volume_id=volume_id,
                         copy_slot=copy_slot,
                         mountpoint=mountpoint,
+                        verified_hashes_out=session_verified_hashes,
                     )
                     written_ids.append(bid)
 
                 post_usage = self.driver.get_mount_usage(mountpoint)
                 self.store.update_volume_used_bytes(volume_id, post_usage.used_bytes)
 
-                # Export self-healing catalog manifest + SHA256SUMS BEFORE unmounting (Invariant 7)
+                # Export self-healing catalog manifest + incremental SHA256SUMS BEFORE unmounting
+                # (zero re-read of historical multi-TB batches on LTFS tape!)
                 export_tape_manifest(
-                    self.store, volume_id=volume_id, ltfs_mountpoint=mountpoint
+                    self.store,
+                    volume_id=volume_id,
+                    ltfs_mountpoint=mountpoint,
+                    verified_batch_hashes=session_verified_hashes,
                 )
 
                 # Unmount LTFS & eject (`--ckod` clears AES key on demount)

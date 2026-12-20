@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import ssl
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -177,6 +178,33 @@ class Qwen4UnderstandPlugin:
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
+        self._owned_client: httpx.Client | None = None
+        self._owned_client_key: tuple[str | None, float, bool] | None = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self, cfg: Qwen4Config) -> httpx.Client:
+        if self._http_client is not None:
+            return self._http_client
+        key = (
+            str(cfg.ca_cert_file) if cfg.ca_cert_file is not None else None,
+            float(cfg.timeout_seconds),
+            bool(cfg.trust_env),
+        )
+        with self._client_lock:
+            if self._owned_client is not None and self._owned_client_key == key:
+                return self._owned_client
+            if self._owned_client is not None:
+                self._owned_client.close()
+            self._owned_client = build_ai_http_client(cfg, for_embeddings=False)
+            self._owned_client_key = key
+            return self._owned_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._owned_client is not None:
+                self._owned_client.close()
+                self._owned_client = None
+                self._owned_client_key = None
 
     def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
         return config.ai.locality
@@ -258,16 +286,13 @@ class Qwen4UnderstandPlugin:
             "Content-Type": "application/json",
         }
 
-        if self._http_client is not None:
-            resp = self._http_client.post(
-                url,
-                json=body,
-                headers=headers,
-                timeout=ctx.config.qwen4.timeout_seconds,
-            )
-        else:
-            with build_ai_http_client(ctx.config.qwen4) as client:
-                resp = client.post(url, json=body, headers=headers)
+        client = self._get_client(ctx.config.qwen4)
+        resp = client.post(
+            url,
+            json=body,
+            headers=headers,
+            timeout=ctx.config.qwen4.timeout_seconds,
+        )
         resp.raise_for_status()
 
         data = resp.json()
@@ -335,6 +360,34 @@ class Qwen4EmbedderPlugin:
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
+        self._owned_client: httpx.Client | None = None
+        self._owned_client_key: tuple[str | None, float, bool] | None = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self, cfg: Qwen4Config) -> httpx.Client:
+        if self._http_client is not None:
+            return self._http_client
+        ca_path = cfg.embedding_ca_cert_file or cfg.ca_cert_file
+        key = (
+            str(ca_path) if ca_path is not None else None,
+            float(cfg.timeout_seconds),
+            bool(cfg.trust_env),
+        )
+        with self._client_lock:
+            if self._owned_client is not None and self._owned_client_key == key:
+                return self._owned_client
+            if self._owned_client is not None:
+                self._owned_client.close()
+            self._owned_client = build_ai_http_client(cfg, for_embeddings=True)
+            self._owned_client_key = key
+            return self._owned_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._owned_client is not None:
+                self._owned_client.close()
+                self._owned_client = None
+                self._owned_client_key = None
 
     def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
         return config.ai.locality
@@ -373,16 +426,13 @@ class Qwen4EmbedderPlugin:
             "input": card,
         }
 
-        if self._http_client is not None:
-            resp = self._http_client.post(
-                url,
-                json=body,
-                headers=headers,
-                timeout=ai_cfg.timeout_seconds,
-            )
-        else:
-            with build_ai_http_client(ai_cfg, for_embeddings=True) as client:
-                resp = client.post(url, json=body, headers=headers)
+        client = self._get_client(ai_cfg)
+        resp = client.post(
+            url,
+            json=body,
+            headers=headers,
+            timeout=ai_cfg.timeout_seconds,
+        )
         if resp.status_code in {404, 501}:
             return ExtractionResult(
                 skipped=True,

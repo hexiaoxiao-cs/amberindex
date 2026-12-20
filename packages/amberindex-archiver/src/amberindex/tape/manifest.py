@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -98,13 +99,36 @@ def _parse_optional_datetime(value: Any) -> datetime | None:
     return None
 
 
+def _load_existing_sha256sums(sums_path: Path) -> dict[str, str]:
+    """Parse an existing `_catalog/SHA256SUMS` file into `{normalized_rel_path: sha256}`."""
+    entries: dict[str, str] = {}
+    if not sums_path.is_file():
+        return entries
+    for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            continue
+        digest, rel = parts
+        entries[normalize_rel_path(rel)] = digest
+    return entries
+
+
 def export_tape_manifest(
     store: CatalogStore,
     *,
     volume_id: str,
     ltfs_mountpoint: str | Path,
+    verified_batch_hashes: Mapping[str, str] | None = None,
 ) -> ManifestExportResult:
-    """Export `<mount>/_catalog/<volume_id>.manifest.jsonl.zst` and `_catalog/SHA256SUMS`."""
+    """Export `<mount>/_catalog/<volume_id>.manifest.jsonl.zst` and `_catalog/SHA256SUMS`.
+
+    When `verified_batch_hashes` is supplied (normal flush path), merges newly verified batch
+    digests into any existing `_catalog/SHA256SUMS` incrementally — avoiding an O(tape_size)
+    multi-terabyte re-read of previously written batches on LTFS tape!
+    """
     _validate_safe_volume_id(volume_id)
     mount = Path(ltfs_mountpoint).resolve()
     catalog_dir = mount / "_catalog"
@@ -113,6 +137,7 @@ def export_tape_manifest(
     slice_data = store.export_volume_catalog_slice(volume_id)
     manifest_filename = f"{volume_id}.manifest.jsonl.zst"
     manifest_path = catalog_dir / manifest_filename
+    manifest_rel = f"_catalog/{manifest_filename}"
 
     counts = {
         "objects": len(slice_data["objects"]),
@@ -147,22 +172,31 @@ def export_tape_manifest(
                 zfh.write((line + "\n").encode("utf-8"))
 
     # Build `_catalog/SHA256SUMS` covering the manifest and all batch files on tape.
-    checksum_entries: list[tuple[str, str]] = []
     manifest_sha = compute_sha256(manifest_path)
-    checksum_entries.append((manifest_sha, f"_catalog/{manifest_filename}"))
-
-    batches_dir = mount / "batches"
-    if batches_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(batches_dir):
-            dirnames[:] = sorted(dirnames)
-            for fname in sorted(filenames):
-                fpath = Path(dirpath) / fname
-                if not fpath.is_file():
-                    continue
-                rel = normalize_rel_path(fpath.relative_to(mount))
-                checksum_entries.append((compute_sha256(fpath), rel))
-
     sha256sums_path = catalog_dir / "SHA256SUMS"
+    checksum_entries: list[tuple[str, str]] = [(manifest_sha, manifest_rel)]
+
+    if verified_batch_hashes is not None:
+        # Incremental O(1) merge: preserve previously verified batch digests without
+        # re-reading multi-TB historical batches from sequential LTO tape.
+        merged = _load_existing_sha256sums(sha256sums_path)
+        merged.pop(manifest_rel, None)
+        for rel, digest in verified_batch_hashes.items():
+            merged[normalize_rel_path(rel)] = str(digest)
+        for rel in sorted(merged.keys()):
+            checksum_entries.append((merged[rel], rel))
+    else:
+        batches_dir = mount / "batches"
+        if batches_dir.is_dir():
+            for dirpath, dirnames, filenames in os.walk(batches_dir):
+                dirnames[:] = sorted(dirnames)
+                for fname in sorted(filenames):
+                    fpath = Path(dirpath) / fname
+                    if not fpath.is_file():
+                        continue
+                    rel = normalize_rel_path(fpath.relative_to(mount))
+                    checksum_entries.append((compute_sha256(fpath), rel))
+
     with sha256sums_path.open("w", encoding="utf-8") as fh:
         for digest, rel in checksum_entries:
             fh.write(f"{digest}  {rel}\n")
@@ -408,10 +442,12 @@ def import_tape_manifest(
         )
         locations_imported += 1
 
+    enrichment_shas = sorted({str(r["sha256"]) for r in enrichment_rows})
+    objs_for_enr = store.get_objects_bulk(enrichment_shas) if enrichment_shas else {}
     enrichments_imported = 0
     for row in enrichment_rows:
         sha = str(row["sha256"])
-        obj = store.get_object(sha)
+        obj = objs_for_enr.get(sha)
         if obj is None or PrivacyTier(int(obj["privacy_tier"])) == PrivacyTier.TIER0_BLACKLIST:
             continue
         store.upsert_enrichment(
@@ -427,12 +463,17 @@ def import_tape_manifest(
         )
         enrichments_imported += 1
 
+    rel_shas = sorted(
+        {str(r["source_sha256"]) for r in relation_rows}
+        | {str(r["derived_sha256"]) for r in relation_rows}
+    )
+    objs_for_rel = store.get_objects_bulk(rel_shas) if rel_shas else {}
     relations_imported = 0
     relations_skipped = 0
     for row in relation_rows:
         src_sha = str(row["source_sha256"])
         dst_sha = str(row["derived_sha256"])
-        if store.get_object(src_sha) is None or store.get_object(dst_sha) is None:
+        if src_sha not in objs_for_rel or dst_sha not in objs_for_rel:
             relations_skipped += 1
             continue
         store.upsert_relation(
@@ -443,8 +484,10 @@ def import_tape_manifest(
         )
         relations_imported += 1
 
-    for sha in sorted(imported_shas):
-        store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+    if imported_shas:
+        store.enqueue_jobs_batch(
+            [(sha, 3, "projector") for sha in sorted(imported_shas)]
+        )
 
     return ManifestImportResult(
         volume_id=resolved_vol_id,

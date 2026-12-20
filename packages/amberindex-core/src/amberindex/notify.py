@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
@@ -48,12 +49,28 @@ class NtfyNotifier:
     ) -> None:
         self.config = config
         self._http_client = http_client
+        self._owned_client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
         self._timeout = timeout_seconds
         self._desensitize_remote = desensitize_remote
         self._custom_redact_patterns = tuple(custom_redact_patterns)
         self._privacy_config = privacy_config
         # Lazy-initialized ONLY if `config.locality == "remote"` so local CLI/workers stay light
         self._desensitizer = None
+
+    def _get_client(self) -> httpx.Client:
+        if self._http_client is not None:
+            return self._http_client
+        with self._client_lock:
+            if self._owned_client is None:
+                self._owned_client = httpx.Client(timeout=self._timeout)
+            return self._owned_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._owned_client is not None:
+                self._owned_client.close()
+                self._owned_client = None
 
     def _get_desensitizer(self):
         if self._desensitizer is None:
@@ -96,13 +113,13 @@ class NtfyNotifier:
         if self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
 
-        if self._http_client is not None:
-            resp = self._http_client.post(
-                url, content=out_message.encode("utf-8"), headers=headers, timeout=self._timeout
-            )
-        else:
-            with httpx.Client(timeout=self._timeout) as client:
-                resp = client.post(url, content=out_message.encode("utf-8"), headers=headers)
+        client = self._get_client()
+        resp = client.post(
+            url,
+            content=out_message.encode("utf-8"),
+            headers=headers,
+            timeout=self._timeout,
+        )
         resp.raise_for_status()
 
 

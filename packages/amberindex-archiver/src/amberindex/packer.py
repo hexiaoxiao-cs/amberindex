@@ -18,12 +18,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from amberindex.catalog import CatalogStore
+from amberindex.fs_utils import copy_and_hash
 from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
 from amberindex.scanner import (
     DEFAULT_CHUNK_BYTES,
     DEFAULT_STAGE1_PLUGINS,
-    compute_sha256,
     detect_mime_type,
+    select_stage1_plugins_for_object,
 )
 from amberindex.storage_guard import (
     ReadOnlyStorageViolation,
@@ -114,6 +115,32 @@ class _HashingReader:
         return self._hasher.hexdigest()
 
 
+class _HashingWriter:
+    """File-like writer computing `.tar` SHA-256 in-flight (zero post-write re-read)."""
+
+    def __init__(self, raw_fh: object) -> None:
+        self._raw = raw_fh
+        self._hasher = hashlib.sha256()
+        self.bytes_written = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        n: int = self._raw.write(data)  # type: ignore[attr-defined]
+        if n:
+            self._hasher.update(memoryview(data)[:n])
+            self.bytes_written += n
+        return n
+
+    def tell(self) -> int:
+        return self.bytes_written
+
+    def flush(self) -> None:
+        self._raw.flush()  # type: ignore[attr-defined]
+
+    @property
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+
 class TarPacker:
     """Packs files into uncompressed PAX `.tar` bundles while recording exact `offset_data`."""
 
@@ -179,7 +206,14 @@ class TarPacker:
             safe_tree_lines: list[str] = []
             readme_excerpt = ""
 
-            with tarfile.open(tar_abs_path, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            with (
+                tar_abs_path.open("wb") as raw_tar_fh,
+                tarfile.open(
+                    fileobj=(tar_writer := _HashingWriter(raw_tar_fh)),  # type: ignore[arg-type]
+                    mode="w",
+                    format=tarfile.PAX_FORMAT,
+                ) as tf,
+            ):
                 for src_path, rel_path, st in group:
                     mime_type = detect_mime_type(src_path)
                     decision = self.policy.classify(rel_path, mime_type=mime_type)
@@ -241,8 +275,8 @@ class TarPacker:
                                     encoding="utf-8", errors="ignore"
                                 )[:2000]
 
-            bundle_sha = compute_sha256(tar_abs_path, chunk_size=self.chunk_size)
-            bundle_size = tar_abs_path.stat().st_size
+            bundle_sha = tar_writer.hexdigest
+            bundle_size = tar_writer.bytes_written
 
             summary_parts: list[str] = []
             if safe_tree_lines:
@@ -419,6 +453,7 @@ def stage_path(
     bundles: list[PackedBundle] = []
     loose_files: list[StagedLooseFile] = []
     total_bytes = 0
+    pending_jobs: list[tuple[str, int, str]] = []
 
     def _register_staged_object(
         *,
@@ -433,38 +468,18 @@ def stage_path(
             mime_type=mime_type,
             privacy_tier=privacy_tier,
         )
-        if res.is_new and (
-            res.effective_tier >= PrivacyTier.TIER1_METADATA_ONLY or allow_sensitive_on_local
-        ):
-            tika_loc = "remote" if tika_locality == "remote" else "local"
-            rt0 = (
-                "desensitize_text_only"
-                if remote_tier0_policy == "desensitize_text_only"
-                else "block"
-            )
-            max_tika_bytes = (
-                policy.config.tier2_ai_allowlist.max_file_size_mb_for_tika * 1024 * 1024
-            )
-            for plugin_name in stage1_plugins:
-                if plugin_name == "tika":
-                    dec = policy.evaluate_endpoint(
-                        res.effective_tier,
-                        locality=tika_loc,
-                        allow_sensitive_on_local=allow_sensitive_on_local,
-                        remote_tier0_policy=rt0,
-                    )
-                    if not dec.allowed or (max_tika_bytes > 0 and size_bytes > max_tika_bytes):
-                        continue
-                elif plugin_name in {"exiftool", "proxy"}:
-                    dec = policy.evaluate_endpoint(
-                        res.effective_tier,
-                        locality="local",
-                        allow_sensitive_on_local=allow_sensitive_on_local,
-                    )
-                    if not dec.allowed:
-                        continue
-                store.enqueue_job(sha256=sha256, stage=1, plugin_name=plugin_name)
-        store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+        if res.is_new:
+            for plugin_name in select_stage1_plugins_for_object(
+                policy=policy,
+                privacy_tier=res.effective_tier,
+                size_bytes=size_bytes,
+                stage1_plugins=stage1_plugins,
+                allow_sensitive_on_local=allow_sensitive_on_local,
+                tika_locality=tika_locality,
+                remote_tier0_policy=remote_tier0_policy,
+            ):
+                pending_jobs.append((sha256, 1, plugin_name))
+        pending_jobs.append((sha256, 3, "projector"))
 
     # 1. Pack small files into uncompressed `.tar` bundle(s) recording `offset_data`.
     if small_files:
@@ -497,21 +512,22 @@ def stage_path(
                     state="active",
                 )
 
-    # 2. Copy large / unpacked loose files into staging batch directory.
+    # 2. Copy large / unpacked loose files into staging batch directory (single-pass hash!).
     for src_file, rel_path in large_files:
         staged_rel = f"batches/{resolved_batch_id}/loose/{rel_path}"
         dest = stg_root / staged_rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_file, dest)
+        file_sha, file_size = copy_and_hash(src_file, dest)
+        with contextlib.suppress(OSError):
+            shutil.copystat(src_file, dest)
         st = dest.stat()
-        file_sha = compute_sha256(dest)
         mime_type = detect_mime_type(dest)
         decision = policy.classify(rel_path, mime_type=mime_type)
         mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
 
         _register_staged_object(
             sha256=file_sha,
-            size_bytes=int(st.st_size),
+            size_bytes=file_size,
             mime_type=mime_type,
             privacy_tier=decision.tier,
         )
@@ -521,24 +537,27 @@ def stage_path(
             container_path="",
             rel_path=staged_rel,
             data_offset=None,
-            data_size=int(st.st_size),
+            data_size=file_size,
             codec="none",
             mtime=mtime_dt,
             batch_id=resolved_batch_id,
             state="active",
         )
-        total_bytes += int(st.st_size)
+        total_bytes += file_size
         loose_files.append(
             StagedLooseFile(
                 sha256=file_sha,
                 rel_path=staged_rel,
                 staged_abs_path=dest,
-                size_bytes=int(st.st_size),
+                size_bytes=file_size,
                 mtime=mtime_dt,
                 mime_type=mime_type,
                 privacy_tier=decision.tier,
             )
         )
+
+    if pending_jobs:
+        store.enqueue_jobs_batch(pending_jobs)
 
     stage1_done = not store.has_incomplete_stage1_jobs_for_batch(resolved_batch_id)
     store.create_staging_batch(

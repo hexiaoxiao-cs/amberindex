@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
+import signal
+import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +46,25 @@ class Worker:
         if volume_roots:
             for vol_id, root in volume_roots.items():
                 self.volume_roots[vol_id] = Path(root)
+        self._vol_cache_lock = threading.Lock()
+        self._vol_cache: dict[str, dict[str, Any]] = {}
+        self._vol_cache_ts: float = 0.0
+
+    def _get_volume_cached(self, volume_id: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._vol_cache_lock:
+            if now - self._vol_cache_ts > 30.0 or volume_id not in self._vol_cache:
+                self._vol_cache = {str(v["volume_id"]): v for v in self.store.list_volumes()}
+                self._vol_cache_ts = now
+            return self._vol_cache.get(volume_id)
+
+    def close(self) -> None:
+        """Cleanly terminate persistent plugin resources (e.g., ExifTool subprocess, HTTP pools)."""
+        for plugin in self.registry.all_plugins():
+            close_fn = getattr(plugin, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
 
     def _resolve_online_source(self, sha256: str) -> tuple[str, Path | None]:
         """Locate an online (`hot` or `staging`) loose file on disk (NEVER on cold LTFS tape)."""
@@ -50,7 +72,7 @@ class Worker:
         first_rel = str(locs[0]["rel_path"]) if locs else ""
 
         for loc in locs:
-            vol = self.store.get_volume(str(loc["volume_id"]))
+            vol = self._get_volume_cached(str(loc["volume_id"]))
             if vol is None or vol["tier"] not in {"hot", "staging"}:
                 continue
             if loc["container_path"]:
@@ -67,9 +89,11 @@ class Worker:
 
         return first_rel, None
 
-    def _build_context(self, sha256: str, stage: Literal[1, 2]) -> ExtractionContext:
-        obj = self.store.get_object(sha256)
-        if obj is None:
+    def _build_context(
+        self, sha256: str, stage: Literal[1, 2], *, obj: dict[str, Any] | None = None
+    ) -> ExtractionContext:
+        resolved_obj = obj if obj is not None else self.store.get_object(sha256)
+        if resolved_obj is None:
             raise KeyError(f"Object sha256={sha256} not found in catalog.")
 
         rel_path, online_source = self._resolve_online_source(sha256)
@@ -92,9 +116,9 @@ class Worker:
         return ExtractionContext(
             sha256=sha256,
             rel_path=rel_path,
-            mime_type=str(obj["mime_type"]),
-            size_bytes=int(obj["size_bytes"]),
-            privacy_tier=PrivacyTier(obj["privacy_tier"]),
+            mime_type=str(resolved_obj["mime_type"]),
+            size_bytes=int(resolved_obj["size_bytes"]),
+            privacy_tier=PrivacyTier(resolved_obj["privacy_tier"]),
             artifacts_root=self.config.paths.artifacts_root,
             config=self.config,
             policy=self.policy,
@@ -130,11 +154,21 @@ class Worker:
             remote_tier0_policy=priv.remote_tier0_policy,
         ).allowed
 
-    def _advance_dag(self, sha256: str, stage: Literal[1, 2], plugin_name: str) -> None:
-        obj = self.store.get_object(sha256)
-        if obj is None:
-            return
-        tier = PrivacyTier(obj["privacy_tier"])
+    def _advance_dag(
+        self,
+        sha256: str,
+        stage: Literal[1, 2],
+        plugin_name: str,
+        *,
+        privacy_tier: PrivacyTier | None = None,
+    ) -> None:
+        if privacy_tier is not None:
+            tier = privacy_tier
+        else:
+            obj = self.store.get_object(sha256)
+            if obj is None:
+                return
+            tier = PrivacyTier(obj["privacy_tier"])
 
         if stage == 1:
             if not self.store.has_incomplete_stage1_jobs_for_sha256(sha256):
@@ -205,15 +239,15 @@ class Worker:
             )
             if not decision.allowed:
                 self.store.complete_job(job_id, status="skipped")
-                self._advance_dag(sha256, stage, plugin_name)
+                self._advance_dag(sha256, stage, plugin_name, privacy_tier=tier)
                 return True
 
-            ctx = self._build_context(sha256, stage=stage)
+            ctx = self._build_context(sha256, stage=stage, obj=obj)
             result = plugin.run(ctx)
 
             if result.skipped:
                 self.store.complete_job(job_id, status="skipped")
-                self._advance_dag(sha256, stage, plugin_name)
+                self._advance_dag(sha256, stage, plugin_name, privacy_tier=tier)
                 return True
 
             # Persist artifacts
@@ -248,7 +282,7 @@ class Worker:
                 )
 
             self.store.complete_job(job_id, status="done")
-            self._advance_dag(sha256, stage, plugin_name)
+            self._advance_dag(sha256, stage, plugin_name, privacy_tier=tier)
             return True
 
         except Exception as exc:
@@ -263,7 +297,7 @@ class Worker:
         max_jobs: int | None = None,
         concurrency: int = 1,
     ) -> int:
-        """Process currently pending jobs for `stage` (optionally with bounded concurrency)."""
+        """Process currently pending jobs for `stage` with independent non-blocking worker loops."""
         if concurrency <= 1:
             processed = 0
             while max_jobs is None or processed < max_jobs:
@@ -272,36 +306,57 @@ class Worker:
                 processed += 1
             return processed
 
-        # Concurrent I/O execution via SKIP LOCKED (each thread claims its own exclusive job)
-        processed = 0
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            while max_jobs is None or processed < max_jobs:
-                batch_n = (
-                    concurrency if max_jobs is None else min(concurrency, max_jobs - processed)
-                )
-                futures = [pool.submit(self.run_once, stage) for _ in range(batch_n)]
-                ran = sum(1 for fut in futures if fut.result())
-                processed += ran
-                if ran == 0:
-                    break
-        return processed
+        # Independent worker loops eliminate straggler head-of-line blocking when one job is slow.
+        counter_lock = threading.Lock()
+        claimed_slots = [0]
+        processed = [0]
 
-    def run_forever(self, stage: Literal[1, 2], *, concurrency: int | None = None) -> None:
-        """Continuously poll PostgreSQL SKIP LOCKED queue for `stage`."""
-        workers = concurrency if concurrency is not None else self.config.worker.concurrency
-        logger.info("Starting AmberIndex Stage %d worker (concurrency=%d)...", stage, workers)
-        if workers <= 1:
+        def _drain_loop() -> None:
             while True:
+                if max_jobs is not None:
+                    with counter_lock:
+                        if claimed_slots[0] >= max_jobs:
+                            return
+                        claimed_slots[0] += 1
                 if not self.run_once(stage):
-                    time.sleep(self.config.worker.poll_interval_seconds)
+                    return
+                with counter_lock:
+                    processed[0] += 1
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futs = [pool.submit(_drain_loop) for _ in range(concurrency)]
+            for fut in futs:
+                fut.result()
+        return processed[0]
+
+    def run_forever(
+        self,
+        stage: Literal[1, 2],
+        *,
+        concurrency: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Continuously poll PostgreSQL SKIP LOCKED queue with independent worker threads."""
+        workers = max(1, concurrency if concurrency is not None else self.config.worker.concurrency)
+        poll_s = self.config.worker.poll_interval_seconds
+        logger.info("Starting AmberIndex Stage %d worker (concurrency=%d)...", stage, workers)
+
+        def _loop() -> None:
+            while stop_event is None or not stop_event.is_set():
+                if not self.run_once(stage):
+                    if stop_event is not None:
+                        stop_event.wait(poll_s)
+                    else:
+                        time.sleep(poll_s)
+
+        if workers <= 1:
+            _loop()
             return
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            while True:
-                futures = [pool.submit(self.run_once, stage) for _ in range(workers)]
-                ran = sum(1 for fut in futures if fut.result())
-                if ran == 0:
-                    time.sleep(self.config.worker.poll_interval_seconds)
+            futs = [pool.submit(_loop) for _ in range(workers)]
+            for fut in futs:
+                fut.result()
 
 
 def _main() -> None:
@@ -318,15 +373,27 @@ def _main() -> None:
     policy = load_policy(cfg.paths.policy_file)
     registry = build_default_registry()
 
+    stop_event = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        logger.info("Shutdown signal received; finishing in-flight jobs cleanly...")
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
     with Database.from_config(cfg.database) as db:
         store = PostgresCatalogStore(db)
         worker = Worker(store, registry, cfg, policy)
         stage: Literal[1, 2] = 1 if args.stage == 1 else 2
-        if args.once:
-            count = worker.drain_stage(stage)
-            logger.info("Drained %d Stage %d jobs.", count, stage)
-        else:
-            worker.run_forever(stage)
+        try:
+            if args.once:
+                count = worker.drain_stage(stage, concurrency=cfg.worker.concurrency)
+                logger.info("Drained %d Stage %d jobs.", count, stage)
+            else:
+                worker.run_forever(stage, stop_event=stop_event)
+        finally:
+            worker.close()
 
 
 if __name__ == "__main__":

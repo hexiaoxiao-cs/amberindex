@@ -32,7 +32,10 @@ from psycopg.rows import dict_row
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
-from amberindex.fs_utils import BaculaUncopiedSummary
+from amberindex.fs_utils import (
+    query_bacula_uncopied_jobs,
+    query_bareos_uncopied_jobs,
+)
 from amberindex.location_fmt import (
     format_bareos_container_path,
     format_bareos_restore_command,
@@ -157,54 +160,13 @@ def decode_bareos_lstat(lstat: str | None) -> BareosLStat:
     )
 
 
-def query_bareos_uncopied_jobs(
-    catalog_dsn: str,
-    *,
-    disk_pool: str | None = None,
-) -> BaculaUncopiedSummary:
-    """Query Bareos/Bacula PostgreSQL Catalog read-only for uncopied DiskPool backup jobs."""
-    with psycopg.connect(
-        catalog_dsn,
-        row_factory=dict_row,
-        options="-c default_transaction_read_only=on",
-    ) as conn:
-        conn.read_only = True
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT
-                    COUNT(*) AS job_count,
-                    COALESCE(SUM(j.jobbytes), 0) AS total_bytes,
-                    EXTRACT(EPOCH FROM (now() - MIN(j.endtime))) / 86400.0 AS oldest_age_days
-                FROM job j
-                JOIN pool p ON p.poolid = j.poolid
-                WHERE j.type = 'B'
-                  AND j.jobstatus IN ('T', 'W')
-                  AND (%(disk_pool)s::text IS NULL OR p.name = %(disk_pool)s)
-                  AND j.jobid NOT IN (
-                      SELECT priorjobid FROM job WHERE priorjobid IS NOT NULL AND priorjobid > 0
-                  )
-                """,
-                {"disk_pool": disk_pool},
-            )
-            row = cur.fetchone()
-            if not row:
-                return BaculaUncopiedSummary()
-            return BaculaUncopiedSummary(
-                job_count=int(row["job_count"] or 0),
-                total_bytes=int(row["total_bytes"] or 0),
-                oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
-            )
-
-
-query_bacula_uncopied_jobs = query_bareos_uncopied_jobs
-
-
-# Re-exported from `amberindex.location_fmt` for backward compatibility.
+# Re-exported from `amberindex.location_fmt` and `amberindex.fs_utils` for backward compatibility.
 __all_formatters__ = (
     format_bareos_container_path,
     parse_bareos_container_path,
     format_bareos_restore_command,
+    query_bareos_uncopied_jobs,
+    query_bacula_uncopied_jobs,
 )
 
 
@@ -457,19 +419,16 @@ class BareosCatalogSyncer:
         return normalize_rel_path(raw)
 
     def _build_existing_fallback_index(self) -> dict[tuple[str, int], str]:
-        """Build `(normalized_rel_path, size_bytes) -> sha256` index for non-SHA256 Bareos jobs."""
+        """Build `(normalized_rel_path, size_bytes) -> sha256` index in one bulk query.
+
+        Invoked LAZILY only if a Bareos row lacks a SHA-256 digest (`File.Md5` non-SHA256).
+        """
         fallback: dict[tuple[str, int], str] = {}
-        for vol in self.store.list_volumes():
-            if vol.get("driver") in {"bareos", "bacula"}:
+        for row in self.store.list_active_object_locations_for_compliance():
+            if row.get("driver") in {"bareos", "bacula"}:
                 continue
-            vid = str(vol["volume_id"])
-            for loc in self.store.list_locations_for_volume(vid, active_only=True):
-                sha = str(loc["sha256"])
-                obj = self.store.get_object(sha)
-                if obj is None:
-                    continue
-                rel = normalize_rel_path(str(loc["rel_path"]))
-                fallback[(rel, int(obj["size_bytes"]))] = sha
+            rel = normalize_rel_path(str(row["rel_path"]))
+            fallback[(rel, int(row["size_bytes"]))] = str(row["sha256"])
         return fallback
 
     def _evict_purged_bareos_volumes(
@@ -524,8 +483,10 @@ class BareosCatalogSyncer:
             limit=self.config.bareos.sync_batch_limit,
         )
         if not rows:
-            for sha in sorted(dirty_shas):
-                self.store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+            if dirty_shas:
+                self.store.enqueue_jobs_batch(
+                    [(sha, 3, "projector") for sha in sorted(dirty_shas)]
+                )
             return BareosSyncResult(
                 stale_volumes_evicted=tuple(evicted_vols),
                 projector_jobs_enqueued=len(dirty_shas),
@@ -536,7 +497,18 @@ class BareosCatalogSyncer:
         for row in rows:
             grouped[(row.job_id, row.file_index)].append(row)
 
-        fallback_index = self._build_existing_fallback_index()
+        # Pre-decode SHA-256 digests and bulk-check existence in ONE SQL round-trip
+        decoded_by_key: dict[tuple[int, int], str | None] = {}
+        unique_decoded_shas: set[str] = set()
+        for key, segments in grouped.items():
+            ordered_first = min(segments, key=lambda r: (r.vol_index, r.start_file))
+            sha = decode_bareos_sha256(ordered_first.md5)
+            decoded_by_key[key] = sha
+            if sha is not None:
+                unique_decoded_shas.add(sha)
+
+        known_shas: set[str] = set(self.store.get_objects_bulk(list(unique_decoded_shas)).keys())
+        fallback_index: dict[tuple[str, int], str] | None = None
         registered_vols: set[str] = set()
         matched_sha = 0
         matched_fallback = 0
@@ -545,16 +517,16 @@ class BareosCatalogSyncer:
         spanning_files = 0
         skipped_unmatched = 0
 
-        for (_job_id, _file_idx), segments in grouped.items():
+        for key, segments in grouped.items():
             # Deduplicate repeated media segments on the same volume while keeping VolIndex order
             ordered = sorted(segments, key=lambda r: (r.vol_index, r.start_file))
             first = ordered[0]
             lstat = decode_bareos_lstat(first.lstat)
             rel_norm = self._normalize_client_rel_path(first.client_name, first.full_path)
 
-            sha256 = decode_bareos_sha256(first.md5)
+            sha256 = decoded_by_key[key]
             if sha256 is not None:
-                if self.store.get_object(sha256) is None:
+                if sha256 not in known_shas:
                     if not self.config.bareos.index_offline_files:
                         skipped_unmatched += 1
                         continue
@@ -566,9 +538,12 @@ class BareosCatalogSyncer:
                         mime_type=mime,
                         privacy_tier=decision.tier,
                     )
+                    known_shas.add(sha256)
                     offline_created += 1
                 matched_sha += 1
             else:
+                if fallback_index is None:
+                    fallback_index = self._build_existing_fallback_index()
                 sha256 = fallback_index.get((rel_norm, lstat.st_size))
                 if sha256 is None:
                     skipped_unmatched += 1
@@ -642,8 +617,10 @@ class BareosCatalogSyncer:
                 locations_upserted += 1
                 dirty_shas.add(sha256)
 
-        for sha in sorted(dirty_shas):
-            self.store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+        if dirty_shas:
+            self.store.enqueue_jobs_batch(
+                [(sha, 3, "projector") for sha in sorted(dirty_shas)]
+            )
 
         return BareosSyncResult(
             rows_scanned=len(rows),

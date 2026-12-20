@@ -8,6 +8,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from amberindex.catalog.postgres_nodes import PostgresNodesMixin
 from amberindex.catalog.protocol import UpsertObjectResult, _utcnow
 from amberindex.db import (
     Database,
@@ -22,7 +23,7 @@ from amberindex.db import (
 from amberindex.policy import PrivacyTier
 
 
-class PostgresCatalogStore:
+class PostgresCatalogStore(PostgresNodesMixin):
     """Production PostgreSQL implementation of `CatalogStore`."""
 
     def __init__(self, db: Database) -> None:
@@ -876,6 +877,225 @@ class PostgresCatalogStore:
                 grouped[str(r["sha256"])].append(dict(r))
         return grouped
 
+    def list_enrichments_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        unique = list({str(s) for s in sha256s})
+        if not unique:
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in unique}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM enrichments
+                WHERE sha256 = ANY(%s)
+                ORDER BY sha256 ASC, plugin_name ASC, plugin_version DESC
+                """,
+                (unique,),
+            )
+            for r in cur.fetchall():
+                grouped[str(r["sha256"])].append(dict(r))
+        return grouped
+
+    def list_embeddings_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        unique = list({str(s) for s in sha256s})
+        if not unique:
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in unique}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT sha256, model_id, embedding::real[] AS embedding, created_at
+                FROM object_embeddings
+                WHERE sha256 = ANY(%s)
+                ORDER BY sha256 ASC, created_at DESC
+                """,
+                (unique,),
+            )
+            for r in cur.fetchall():
+                grouped[str(r["sha256"])].append(dict(r))
+        return grouped
+
+    def list_relations_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        unique = list({str(s) for s in sha256s})
+        if not unique:
+            return {}
+        wanted = set(unique)
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in unique}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM object_relations
+                WHERE source_sha256 = ANY(%s) OR derived_sha256 = ANY(%s)
+                ORDER BY created_at ASC
+                """,
+                (unique, unique),
+            )
+            for r in cur.fetchall():
+                row = dict(r)
+                src = str(row["source_sha256"])
+                drv = str(row["derived_sha256"])
+                if src in wanted:
+                    grouped[src].append(row)
+                if drv in wanted and drv != src:
+                    grouped[drv].append(row)
+        return grouped
+
+    def get_stat_cache_with_objects(self, volume_id: str) -> dict[str, dict[str, Any]]:
+        """Single JOIN preload of `stat_cache` + `objects` metadata (avoids huge `ANY(%s)`)."""
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    sc.rel_path,
+                    sc.inode,
+                    sc.size_bytes,
+                    sc.mtime_ns,
+                    sc.sha256,
+                    o.mime_type,
+                    o.privacy_tier
+                FROM stat_cache sc
+                LEFT JOIN objects o ON o.sha256 = sc.sha256
+                WHERE sc.volume_id = %s
+                """,
+                (volume_id,),
+            )
+            return {str(r["rel_path"]): dict(r) for r in cur.fetchall()}
+
+    def list_objects_after(
+        self, after_sha256: str | None = None, *, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        with self.db.connection() as conn, conn.cursor() as cur:
+            if after_sha256 is None:
+                cur.execute(
+                    "SELECT * FROM objects ORDER BY sha256 ASC LIMIT %s",
+                    (limit,),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM objects WHERE sha256 > %s ORDER BY sha256 ASC LIMIT %s",
+                    (after_sha256, limit),
+                )
+            return [dict(r) for r in cur.fetchall()]
+
+    def claim_jobs_batch(
+        self,
+        *,
+        stage: int,
+        plugin_names: Sequence[str] | None = None,
+        limit: int = 250,
+        lock_timeout_seconds: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim up to `limit` runnable jobs in ONE `FOR UPDATE SKIP LOCKED` query."""
+        plugin_filter = list(plugin_names) if plugin_names else None
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                WITH candidates AS (
+                    SELECT id
+                    FROM jobs
+                    WHERE stage = %(stage)s
+                      AND (
+                          status = 'pending'
+                          OR (
+                              status = 'running'
+                              AND locked_until IS NOT NULL
+                              AND locked_until < now()
+                              AND attempts < max_attempts
+                          )
+                      )
+                      AND (
+                          %(plugin_names)s::text[] IS NULL
+                          OR plugin_name = ANY(%(plugin_names)s::text[])
+                      )
+                    ORDER BY priority DESC, id ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %(limit)s
+                )
+                UPDATE jobs AS j
+                SET status = 'running',
+                    attempts = j.attempts + 1,
+                    locked_until = now() + make_interval(secs => %(lock_timeout)s),
+                    updated_at = now()
+                FROM candidates AS c
+                WHERE j.id = c.id
+                RETURNING j.*
+                """,
+                {
+                    "stage": stage,
+                    "plugin_names": plugin_filter,
+                    "limit": max(1, int(limit)),
+                    "lock_timeout": lock_timeout_seconds,
+                },
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def complete_jobs_batch(
+        self, job_ids: Sequence[int], *, status: str = "done"
+    ) -> None:
+        if status not in {"done", "skipped"}:
+            raise ValueError(
+                f"complete_jobs_batch status must be 'done' or 'skipped', got {status!r}"
+            )
+        ids = [int(i) for i in job_ids]
+        if not ids:
+            return
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE jobs
+                SET status = %s,
+                    locked_until = NULL,
+                    last_error = NULL,
+                    updated_at = now()
+                WHERE id = ANY(%s)
+                """,
+                (status, ids),
+            )
+
+    def enqueue_jobs_batch(
+        self, entries: Sequence[tuple[str, int, str]]
+    ) -> int:
+        """Idempotently enqueue many `(sha256, stage, plugin_name)` jobs in ONE transaction."""
+        if not entries:
+            return 0
+        deduped = list(dict.fromkeys((str(s), int(stg), str(p)) for s, stg, p in entries))
+        stage3 = [(s, stg, p) for s, stg, p in deduped if stg == 3]
+        other = [(s, stg, p) for s, stg, p in deduped if stg != 3]
+        count = 0
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            if other:
+                cur.executemany(
+                    """
+                    INSERT INTO jobs (sha256, stage, plugin_name)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (sha256, plugin_name) DO NOTHING
+                    """,
+                    other,
+                )
+                count += len(other)
+            if stage3:
+                cur.executemany(
+                    """
+                    INSERT INTO jobs (sha256, stage, plugin_name)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (sha256, plugin_name) DO UPDATE SET
+                        status = 'pending',
+                        attempts = 0,
+                        locked_until = NULL,
+                        last_error = NULL,
+                        updated_at = now()
+                    WHERE jobs.stage = 3 AND jobs.status <> 'running'
+                    """,
+                    stage3,
+                )
+                count += len(stage3)
+        return count
+
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]:
         with self.db.connection() as conn, conn.cursor() as cur:
             cur.execute(
@@ -898,282 +1118,5 @@ class PostgresCatalogStore:
                 """
             )
             return [dict(r) for r in cur.fetchall()]
-
-    # --- Multi-Node Archiver Registry & Pull-Based Task Queue ---
-    def upsert_archiver_node(
-        self,
-        *,
-        node_id: str,
-        display_name: str,
-        hostname: str = "",
-        capabilities: Sequence[str] = (),
-        geo_zone: str = "home",
-        cert_fingerprint: str | None = None,
-        cert_subject: str | None = None,
-        version: str = "",
-        meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        caps = sorted({str(c).strip() for c in capabilities if str(c).strip()})
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO archiver_nodes (
-                    node_id, display_name, hostname, capabilities, geo_zone,
-                    cert_fingerprint, cert_subject, status, version, meta, last_heartbeat_at
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'online', %s, %s, now())
-                ON CONFLICT (node_id) DO UPDATE SET
-                    display_name = CASE
-                        WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name
-                        ELSE archiver_nodes.display_name
-                    END,
-                    hostname = CASE
-                        WHEN EXCLUDED.hostname <> '' THEN EXCLUDED.hostname
-                        ELSE archiver_nodes.hostname
-                    END,
-                    capabilities = EXCLUDED.capabilities,
-                    geo_zone = EXCLUDED.geo_zone,
-                    cert_fingerprint = COALESCE(
-                        archiver_nodes.cert_fingerprint, EXCLUDED.cert_fingerprint
-                    ),
-                    cert_subject = COALESCE(EXCLUDED.cert_subject, archiver_nodes.cert_subject),
-                    status = CASE
-                        WHEN archiver_nodes.status = 'offline' THEN 'online'
-                        ELSE archiver_nodes.status
-                    END,
-                    version = CASE
-                        WHEN EXCLUDED.version <> '' THEN EXCLUDED.version
-                        ELSE archiver_nodes.version
-                    END,
-                    meta = archiver_nodes.meta || EXCLUDED.meta,
-                    last_heartbeat_at = now(),
-                    updated_at = now()
-                RETURNING *
-                """,
-                (
-                    node_id,
-                    display_name or node_id,
-                    hostname,
-                    caps,
-                    geo_zone or "home",
-                    cert_fingerprint,
-                    cert_subject,
-                    version,
-                    Jsonb(meta or {}),
-                ),
-            )
-            row = cur.fetchone()
-            assert row is not None
-            return dict(row)
-
-    def get_archiver_node(self, node_id: str) -> dict[str, Any] | None:
-        with self.db.connection() as conn, conn.cursor() as cur:
-            cur.execute("SELECT * FROM archiver_nodes WHERE node_id = %s", (node_id,))
-            row = cur.fetchone()
-            return dict(row) if row is not None else None
-
-    def list_archiver_nodes(self) -> list[dict[str, Any]]:
-        with self.db.connection() as conn, conn.cursor() as cur:
-            cur.execute("SELECT * FROM archiver_nodes ORDER BY node_id ASC")
-            return [dict(r) for r in cur.fetchall()]
-
-    def set_archiver_node_status(self, node_id: str, status: str) -> dict[str, Any]:
-        if status not in {"online", "draining", "offline", "revoked"}:
-            raise ValueError(f"Invalid archiver node status: {status!r}")
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE archiver_nodes
-                SET status = %s, updated_at = now()
-                WHERE node_id = %s
-                RETURNING *
-                """,
-                (status, node_id),
-            )
-            row = cur.fetchone()
-            if row is None:
-                raise KeyError(f"Archiver node not found: {node_id!r}")
-            return dict(row)
-
-    def enqueue_node_task(
-        self,
-        *,
-        task_type: str,
-        required_capability: str,
-        payload: dict[str, Any] | None = None,
-        target_node_id: str | None = None,
-        max_attempts: int = 3,
-    ) -> dict[str, Any]:
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO node_tasks (
-                    task_type, required_capability, target_node_id, payload, max_attempts
-                )
-                VALUES (%s, %s, %s, %s, %s)
-                RETURNING *
-                """,
-                (
-                    task_type,
-                    required_capability,
-                    target_node_id,
-                    Jsonb(payload or {}),
-                    max_attempts,
-                ),
-            )
-            row = cur.fetchone()
-            assert row is not None
-            return dict(row)
-
-    def get_node_task(self, task_id: int) -> dict[str, Any] | None:
-        with self.db.connection() as conn, conn.cursor() as cur:
-            cur.execute("SELECT * FROM node_tasks WHERE id = %s", (task_id,))
-            row = cur.fetchone()
-            return dict(row) if row is not None else None
-
-    def list_node_tasks(
-        self,
-        *,
-        status: str | None = None,
-        node_id: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if status is not None:
-            clauses.append("status = %s")
-            params.append(status)
-        if node_id is not None:
-            clauses.append("(target_node_id = %s OR claimed_by_node_id = %s)")
-            params.extend([node_id, node_id])
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
-        with self.db.connection() as conn, conn.cursor() as cur:
-            cur.execute(
-                f"SELECT * FROM node_tasks {where} ORDER BY id DESC LIMIT %s",
-                params,
-            )
-            return [dict(r) for r in cur.fetchall()]
-
-    def claim_next_node_task(
-        self,
-        *,
-        node_id: str,
-        capabilities: Sequence[str],
-        lock_timeout_seconds: int = 1800,
-    ) -> dict[str, Any] | None:
-        caps = [str(c) for c in capabilities if str(c)]
-        if not caps:
-            return None
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                WITH candidate AS (
-                    SELECT id
-                    FROM node_tasks
-                    WHERE required_capability = ANY(%(caps)s::text[])
-                      AND (target_node_id IS NULL OR target_node_id = %(node_id)s)
-                      AND (
-                          status = 'pending'
-                          OR (
-                              status = 'running'
-                              AND locked_until IS NOT NULL
-                              AND locked_until < now()
-                              AND attempts < max_attempts
-                          )
-                      )
-                    ORDER BY id ASC
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT 1
-                )
-                UPDATE node_tasks AS t
-                SET status = 'running',
-                    claimed_by_node_id = %(node_id)s,
-                    attempts = t.attempts + 1,
-                    locked_until = now() + make_interval(secs => %(lock_timeout)s),
-                    updated_at = now()
-                FROM candidate AS c
-                WHERE t.id = c.id
-                RETURNING t.*
-                """,
-                {
-                    "caps": caps,
-                    "node_id": node_id,
-                    "lock_timeout": lock_timeout_seconds,
-                },
-            )
-            row = cur.fetchone()
-            return dict(row) if row is not None else None
-
-    def complete_node_task(
-        self,
-        task_id: int,
-        *,
-        node_id: str,
-        result: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT claimed_by_node_id FROM node_tasks WHERE id = %s FOR UPDATE",
-                (task_id,),
-            )
-            owner = cur.fetchone()
-            if owner is None:
-                raise KeyError(f"Node task not found: {task_id}")
-            if owner["claimed_by_node_id"] != node_id:
-                raise PermissionError(
-                    f"Task {task_id} is owned by {owner['claimed_by_node_id']!r}, not {node_id!r}."
-                )
-            cur.execute(
-                """
-                UPDATE node_tasks
-                SET status = 'done',
-                    result = %s,
-                    error = NULL,
-                    locked_until = NULL,
-                    updated_at = now()
-                WHERE id = %s
-                RETURNING *
-                """,
-                (Jsonb(result or {}), task_id),
-            )
-            row = cur.fetchone()
-            assert row is not None
-            return dict(row)
-
-    def fail_node_task(
-        self,
-        task_id: int,
-        *,
-        node_id: str,
-        error_message: str,
-    ) -> dict[str, Any]:
-        with self.db.transaction() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT claimed_by_node_id FROM node_tasks WHERE id = %s FOR UPDATE",
-                (task_id,),
-            )
-            owner = cur.fetchone()
-            if owner is None:
-                raise KeyError(f"Node task not found: {task_id}")
-            if owner["claimed_by_node_id"] != node_id:
-                raise PermissionError(
-                    f"Task {task_id} is owned by {owner['claimed_by_node_id']!r}, not {node_id!r}."
-                )
-            cur.execute(
-                """
-                UPDATE node_tasks
-                SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
-                    error = %s,
-                    locked_until = NULL,
-                    updated_at = now()
-                WHERE id = %s
-                RETURNING *
-                """,
-                (error_message[:4000], task_id),
-            )
-            row = cur.fetchone()
-            assert row is not None
-            return dict(row)
 
 

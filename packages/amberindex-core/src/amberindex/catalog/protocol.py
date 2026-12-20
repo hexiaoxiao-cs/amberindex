@@ -266,6 +266,41 @@ class CatalogStore(Protocol):
         self, sha256s: Sequence[str]
     ) -> dict[str, list[dict[str, Any]]]: ...
 
+    def list_enrichments_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]: ...
+
+    def list_embeddings_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]: ...
+
+    def list_relations_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]: ...
+
+    def get_stat_cache_with_objects(self, volume_id: str) -> dict[str, dict[str, Any]]: ...
+
+    def list_objects_after(
+        self, after_sha256: str | None = None, *, limit: int = 500
+    ) -> list[dict[str, Any]]: ...
+
+    def claim_jobs_batch(
+        self,
+        *,
+        stage: int,
+        plugin_names: Sequence[str] | None = None,
+        limit: int = 250,
+        lock_timeout_seconds: int = 300,
+    ) -> list[dict[str, Any]]: ...
+
+    def complete_jobs_batch(
+        self, job_ids: Sequence[int], *, status: str = "done"
+    ) -> None: ...
+
+    def enqueue_jobs_batch(
+        self, entries: Sequence[tuple[str, int, str]]
+    ) -> int: ...
+
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]: ...
 
     # --- Multi-Node Archiver Registry & Pull-Based Task Queue ---

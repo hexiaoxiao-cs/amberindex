@@ -206,7 +206,14 @@ class ComplianceEvaluator:
         self.store = store
         self.policy = policy
 
-    def evaluate(self) -> ComplianceReport:
+    def evaluate(
+        self, *, include_all_objects: bool = True, sample_limit: int = 100
+    ) -> ComplianceReport:
+        """Evaluate 3-2-1-1-0 compliance across all active catalog objects.
+
+        Set `include_all_objects=False` for dashboard summary views so large catalogs do not
+        allocate per-object status tuples beyond `sample_limit` non-compliant examples.
+        """
         rows = self.store.list_active_object_locations_for_compliance()
         if not rows:
             empty_profiles = tuple(
@@ -234,8 +241,8 @@ class ComplianceEvaluator:
             by_sha[str(row["sha256"])].append(row)
 
         vol_topo_cache: dict[str, VolumeTopology] = {}
-        media_counts: dict[str, set[str]] = defaultdict(set)
-        geo_counts: dict[str, set[str]] = defaultdict(set)
+        media_counts: dict[str, int] = defaultdict(int)
+        geo_counts: dict[str, int] = defaultdict(int)
 
         profile_meta: dict[str, ProtectionProfileConfig] = {
             p.name: p for p in self.policy.config.protection_profiles
@@ -245,9 +252,12 @@ class ComplianceEvaluator:
         prof_missing_geo: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
         statuses: list[ObjectComplianceStatus] = []
+        total_objects = 0
+        total_ok = 0
 
         for sha in sorted(by_sha.keys()):
             obj_rows = by_sha[sha]
+            total_objects += 1
             size_bytes = int(obj_rows[0]["size_bytes"])
             privacy_tier = int(obj_rows[0]["privacy_tier"])
             paths = sorted({str(r["rel_path"]) for r in obj_rows if r.get("rel_path")})
@@ -285,10 +295,13 @@ class ComplianceEvaluator:
                 durable_vols.add(vid)
                 present_media.add(topo.media_class)
                 present_geo.add(topo.geo_zone)
-                media_counts[topo.media_class].add(sha)
-                geo_counts[topo.geo_zone].add(sha)
                 if topo.is_immutable_cold:
                     immutable_cold_vols.add(vid)
+
+            for m in present_media:
+                media_counts[m] += 1
+            for g in present_geo:
+                geo_counts[g] += 1
 
             missing_media = tuple(
                 m for m in prof.required_media_classes if m not in present_media
@@ -305,26 +318,29 @@ class ComplianceEvaluator:
                 and missing_cold == 0
                 and missing_distinct == 0
             )
+            if is_compliant:
+                total_ok += 1
 
-            statuses.append(
-                ObjectComplianceStatus(
-                    sha256=sha,
-                    size_bytes=size_bytes,
-                    privacy_tier=privacy_tier,
-                    primary_path=primary_path,
-                    profile_name=prof.name,
-                    compliant=is_compliant,
-                    total_copies=len(durable_vols),
-                    immutable_cold_copies=len(immutable_cold_vols),
-                    present_media_classes=tuple(sorted(present_media)),
-                    present_geo_zones=tuple(sorted(present_geo)),
-                    missing_media_classes=missing_media,
-                    missing_geo_zones=missing_geo,
-                    missing_total_copies=missing_total,
-                    missing_cold_copies=missing_cold,
-                    missing_distinct_media_classes=missing_distinct,
+            if include_all_objects or (not is_compliant and len(statuses) < sample_limit):
+                statuses.append(
+                    ObjectComplianceStatus(
+                        sha256=sha,
+                        size_bytes=size_bytes,
+                        privacy_tier=privacy_tier,
+                        primary_path=primary_path,
+                        profile_name=prof.name,
+                        compliant=is_compliant,
+                        total_copies=len(durable_vols),
+                        immutable_cold_copies=len(immutable_cold_vols),
+                        present_media_classes=tuple(sorted(present_media)),
+                        present_geo_zones=tuple(sorted(present_geo)),
+                        missing_media_classes=missing_media,
+                        missing_geo_zones=missing_geo,
+                        missing_total_copies=missing_total,
+                        missing_cold_copies=missing_cold,
+                        missing_distinct_media_classes=missing_distinct,
+                    )
                 )
-            )
 
             bucket = prof_totals[prof.name]
             bucket[0] += 1
@@ -357,13 +373,12 @@ class ComplianceEvaluator:
             for name in ordered_names
         )
 
-        total_ok = sum(1 for s in statuses if s.compliant)
         return ComplianceReport(
-            total_objects=len(statuses),
+            total_objects=total_objects,
             compliant_objects=total_ok,
-            non_compliant_objects=len(statuses) - total_ok,
+            non_compliant_objects=total_objects - total_ok,
             profiles=prof_summaries,
             objects=tuple(statuses),
-            by_media_class={k: len(v) for k, v in sorted(media_counts.items())},
-            by_geo_zone={k: len(v) for k, v in sorted(geo_counts.items())},
+            by_media_class=dict(sorted(media_counts.items())),
+            by_geo_zone=dict(sorted(geo_counts.items())),
         )

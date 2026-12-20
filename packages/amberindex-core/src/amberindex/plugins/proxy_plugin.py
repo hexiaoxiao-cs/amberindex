@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
@@ -73,67 +74,56 @@ class ProxyPlugin:
             if normalized.mode not in ("RGB", "RGBA"):
                 normalized = normalized.convert("RGB")
 
+            # Cascade in-place from 1024px -> 320px (avoids cloning a 48 MP bitmap twice!)
+            work_img = normalized.copy()
             for artifact_type, max_dim, quality in (
                 ("vlm_proxy_1024", 1024, 82),
                 ("thumb_webp", 320, 75),
             ):
-                copy_img = normalized.copy()
-                copy_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                work_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
                 fname = f"{artifact_type}.webp"
                 dest = out_dir / fname
-                copy_img.save(dest, format="WEBP", quality=quality, method=4)
+                work_img.save(dest, format="WEBP", quality=quality, method=4)
                 outputs.append(
                     ArtifactOutput(
                         artifact_type=artifact_type,
                         rel_path=_artifact_rel_path(ctx.sha256, fname),
                         size_bytes=dest.stat().st_size,
-                        meta={"width": copy_img.width, "height": copy_img.height, "format": "webp"},
+                        meta={"width": work_img.width, "height": work_img.height, "format": "webp"},
                     )
                 )
         return outputs
 
-    def _has_audio_stream(self, source_path: Path) -> bool:
+    def _probe_video_info(self, source_path: Path) -> tuple[float | None, bool]:
+        """Single-call JSON `ffprobe` returning `(duration_seconds, has_audio_stream)`."""
         if not shutil.which(self._ffprobe) and self._run_cmd is _default_run_cmd:
-            return False
+            return None, False
         try:
             proc = self._run_cmd(
                 [
                     self._ffprobe,
                     "-v",
                     "error",
-                    "-select_streams",
-                    "a",
-                    "-show_entries",
-                    "stream=index",
-                    "-of",
-                    "csv=p=0",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
                     str(source_path),
                 ]
             )
-            return bool(proc.stdout.strip())
-        except Exception:
-            return False
-
-    def _probe_duration_seconds(self, source_path: Path) -> float | None:
-        if not shutil.which(self._ffprobe) and self._run_cmd is _default_run_cmd:
-            return None
-        try:
-            proc = self._run_cmd(
-                [
-                    self._ffprobe,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    str(source_path),
-                ]
+            raw = (proc.stdout or "").strip()
+            if not raw:
+                return None, False
+            info = json.loads(raw)
+            dur_val = (info.get("format") or {}).get("duration")
+            duration = float(dur_val) if dur_val is not None and float(dur_val) > 0 else None
+            streams = info.get("streams") or []
+            has_audio = any(
+                isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams
             )
-            val = float(proc.stdout.strip())
-            return val if val > 0 else None
+            return duration, has_audio
         except Exception:
-            return None
+            return None, False
 
     def _generate_video_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
         assert ctx.source_path is not None
@@ -144,20 +134,24 @@ class ProxyPlugin:
         out_dir.mkdir(parents=True, exist_ok=True)
         outputs: list[ArtifactOutput] = []
 
-        duration = self._probe_duration_seconds(ctx.source_path)
-        sample_fps = max(0.1, min(9.0, 9.0 / duration)) if duration else 0.5
+        duration, has_audio = self._probe_video_info(ctx.source_path)
+        sample_fps = max(0.05, min(9.0, 9.0 / duration)) if duration else 0.5
 
         storyboard_name = "storyboard_3x3.webp"
         storyboard_path = out_dir / storyboard_name
-        # Force static `libwebp` (never `libwebp_anim`) so single-frame 3x3 tiles encode reliably.
-        self._run_cmd(
+        # Decode keyframes only (`-skip_frame nokey`) on clips >= 15s to avoid 100% CPU full-frame
+        # decoding on 4K60 H.265 videos (~100x faster storyboard extraction).
+        ffmpeg_cmd = [self._ffmpeg, "-y"]
+        if duration is not None and duration >= 15.0:
+            ffmpeg_cmd.extend(["-skip_frame", "nokey"])
+        ffmpeg_cmd.extend(
             [
-                self._ffmpeg,
-                "-y",
                 "-i",
                 str(ctx.source_path),
                 "-vf",
                 f"fps={sample_fps:.4f},scale=340:-2,tile=3x3:padding=2:margin=2",
+                "-vsync",
+                "vfr",
                 "-frames:v",
                 "1",
                 "-c:v",
@@ -167,6 +161,7 @@ class ProxyPlugin:
                 str(storyboard_path),
             ]
         )
+        self._run_cmd(ffmpeg_cmd)
         if storyboard_path.is_file():
             outputs.append(
                 ArtifactOutput(
@@ -177,7 +172,7 @@ class ProxyPlugin:
                 )
             )
 
-        if self._has_audio_stream(ctx.source_path):
+        if has_audio:
             audio_name = "audio_mono.opus"
             audio_path = out_dir / audio_name
             self._run_cmd(

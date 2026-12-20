@@ -6,11 +6,12 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
+from amberindex.catalog.memory_nodes import InMemoryNodesMixin
 from amberindex.catalog.protocol import UpsertObjectResult, _utcnow
 from amberindex.policy import PrivacyTier
 
 
-class InMemoryCatalogStore:
+class InMemoryCatalogStore(InMemoryNodesMixin):
     """In-memory `CatalogStore` enforcing identical PostgreSQL schema & AmberIndex invariants."""
 
     def __init__(self) -> None:
@@ -796,6 +797,109 @@ class InMemoryCatalogStore:
             grouped[sha].sort(key=lambda a: str(a["artifact_type"]))
         return grouped
 
+    def list_enrichments_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        wanted = {str(s) for s in sha256s}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in wanted}
+        for (sha, _pname, _ver), row in self.enrichments.items():
+            if sha in wanted:
+                grouped[sha].append(dict(row))
+        for sha in grouped:
+            grouped[sha].sort(
+                key=lambda e: (str(e["plugin_name"]), -int(e["plugin_version"]))
+            )
+        return grouped
+
+    def list_embeddings_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        wanted = {str(s) for s in sha256s}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in wanted}
+        for (sha, _mid), row in self.embeddings.items():
+            if sha in wanted:
+                grouped[sha].append(dict(row))
+        for sha in grouped:
+            grouped[sha].sort(key=lambda e: e["created_at"], reverse=True)
+        return grouped
+
+    def list_relations_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        wanted = {str(s) for s in sha256s}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in wanted}
+        for (src, drv, _rtype), row in self.relations.items():
+            if src in wanted:
+                grouped[src].append(dict(row))
+            if drv in wanted and drv != src:
+                grouped[drv].append(dict(row))
+        for sha in grouped:
+            grouped[sha].sort(key=lambda r: r["created_at"])
+        return grouped
+
+    def get_stat_cache_with_objects(self, volume_id: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for (vid, rel), sc in self.stat_cache.items():
+            if vid != volume_id:
+                continue
+            sha = str(sc["sha256"])
+            obj = self.objects.get(sha)
+            out[rel] = {
+                "rel_path": rel,
+                "inode": sc["inode"],
+                "size_bytes": sc["size_bytes"],
+                "mtime_ns": sc["mtime_ns"],
+                "sha256": sha,
+                "mime_type": obj["mime_type"] if obj is not None else None,
+                "privacy_tier": obj["privacy_tier"] if obj is not None else None,
+            }
+        return out
+
+    def list_objects_after(
+        self, after_sha256: str | None = None, *, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        keys = sorted(self.objects.keys())
+        if after_sha256 is not None:
+            keys = [k for k in keys if k > after_sha256]
+        return [dict(self.objects[k]) for k in keys[:limit]]
+
+    def claim_jobs_batch(
+        self,
+        *,
+        stage: int,
+        plugin_names: Sequence[str] | None = None,
+        limit: int = 250,
+        lock_timeout_seconds: int = 300,
+    ) -> list[dict[str, Any]]:
+        claimed: list[dict[str, Any]] = []
+        for _ in range(max(1, int(limit))):
+            job = self.claim_next_job(
+                stage=stage,
+                plugin_names=plugin_names,
+                lock_timeout_seconds=lock_timeout_seconds,
+            )
+            if job is None:
+                break
+            claimed.append(job)
+        return claimed
+
+    def complete_jobs_batch(
+        self, job_ids: Sequence[int], *, status: str = "done"
+    ) -> None:
+        for jid in job_ids:
+            self.complete_job(int(jid), status=status)
+
+    def enqueue_jobs_batch(
+        self, entries: Sequence[tuple[str, int, str]]
+    ) -> int:
+        count = 0
+        for sha, stage, plugin in dict.fromkeys(
+            (str(s), int(stg), str(p)) for s, stg, p in entries
+        ):
+            if self.enqueue_job(sha256=sha, stage=stage, plugin_name=plugin) is not None:
+                count += 1
+        return count
+
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for loc in self.locations.values():
@@ -821,206 +925,3 @@ class InMemoryCatalogStore:
             )
         out.sort(key=lambda r: (r["sha256"], r["volume_id"]))
         return out
-
-    # --- Multi-Node Archiver Registry & Pull-Based Task Queue ---
-    def upsert_archiver_node(
-        self,
-        *,
-        node_id: str,
-        display_name: str,
-        hostname: str = "",
-        capabilities: Sequence[str] = (),
-        geo_zone: str = "home",
-        cert_fingerprint: str | None = None,
-        cert_subject: str | None = None,
-        version: str = "",
-        meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        now = _utcnow()
-        caps = sorted({str(c).strip() for c in capabilities if str(c).strip()})
-        existing = self.archiver_nodes.get(node_id)
-        if existing is None:
-            row = {
-                "node_id": node_id,
-                "display_name": display_name or node_id,
-                "hostname": hostname,
-                "capabilities": caps,
-                "geo_zone": geo_zone or "home",
-                "cert_fingerprint": cert_fingerprint,
-                "cert_subject": cert_subject,
-                "status": "online",
-                "version": version,
-                "meta": dict(meta or {}),
-                "last_heartbeat_at": now,
-                "created_at": now,
-                "updated_at": now,
-            }
-            self.archiver_nodes[node_id] = row
-            return dict(row)
-
-        existing["display_name"] = display_name or existing["display_name"]
-        existing["hostname"] = hostname or existing["hostname"]
-        existing["capabilities"] = caps
-        existing["geo_zone"] = geo_zone or existing["geo_zone"]
-        if cert_fingerprint is not None and not existing.get("cert_fingerprint"):
-            existing["cert_fingerprint"] = cert_fingerprint
-        if cert_subject is not None:
-            existing["cert_subject"] = cert_subject
-        if version:
-            existing["version"] = version
-        if meta:
-            existing["meta"] = {**existing["meta"], **meta}
-        # Never allow a heartbeat to self-unrevoke or clear draining status
-        if existing["status"] == "offline":
-            existing["status"] = "online"
-        existing["last_heartbeat_at"] = now
-        existing["updated_at"] = now
-        return dict(existing)
-
-    def get_archiver_node(self, node_id: str) -> dict[str, Any] | None:
-        row = self.archiver_nodes.get(node_id)
-        return dict(row) if row is not None else None
-
-    def list_archiver_nodes(self) -> list[dict[str, Any]]:
-        return [dict(self.archiver_nodes[k]) for k in sorted(self.archiver_nodes.keys())]
-
-    def set_archiver_node_status(self, node_id: str, status: str) -> dict[str, Any]:
-        if status not in {"online", "draining", "offline", "revoked"}:
-            raise ValueError(f"Invalid archiver node status: {status!r}")
-        row = self.archiver_nodes.get(node_id)
-        if row is None:
-            raise KeyError(f"Archiver node not found: {node_id!r}")
-        row["status"] = status
-        row["updated_at"] = _utcnow()
-        return dict(row)
-
-    def enqueue_node_task(
-        self,
-        *,
-        task_type: str,
-        required_capability: str,
-        payload: dict[str, Any] | None = None,
-        target_node_id: str | None = None,
-        max_attempts: int = 3,
-    ) -> dict[str, Any]:
-        self._node_task_seq += 1
-        now = _utcnow()
-        row = {
-            "id": self._node_task_seq,
-            "task_type": task_type,
-            "required_capability": required_capability,
-            "target_node_id": target_node_id,
-            "claimed_by_node_id": None,
-            "payload": dict(payload or {}),
-            "status": "pending",
-            "result": None,
-            "error": None,
-            "attempts": 0,
-            "max_attempts": max_attempts,
-            "locked_until": None,
-            "created_at": now,
-            "updated_at": now,
-        }
-        self.node_tasks[self._node_task_seq] = row
-        return dict(row)
-
-    def get_node_task(self, task_id: int) -> dict[str, Any] | None:
-        row = self.node_tasks.get(task_id)
-        return dict(row) if row is not None else None
-
-    def list_node_tasks(
-        self,
-        *,
-        status: str | None = None,
-        node_id: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        rows = [
-            dict(t)
-            for t in self.node_tasks.values()
-            if (status is None or t["status"] == status)
-            and (
-                node_id is None
-                or t["target_node_id"] == node_id
-                or t["claimed_by_node_id"] == node_id
-            )
-        ]
-        rows.sort(key=lambda t: int(t["id"]), reverse=True)
-        return rows[:limit]
-
-    def claim_next_node_task(
-        self,
-        *,
-        node_id: str,
-        capabilities: Sequence[str],
-        lock_timeout_seconds: int = 1800,
-    ) -> dict[str, Any] | None:
-        cap_set = {str(c) for c in capabilities}
-        if not cap_set:
-            return None
-        now = _utcnow()
-        candidates = [
-            t
-            for t in self.node_tasks.values()
-            if t["required_capability"] in cap_set
-            and (t["target_node_id"] is None or t["target_node_id"] == node_id)
-            and (
-                t["status"] == "pending"
-                or (
-                    t["status"] == "running"
-                    and t["locked_until"] is not None
-                    and t["locked_until"] < now
-                    and t["attempts"] < t["max_attempts"]
-                )
-            )
-        ]
-        if not candidates:
-            return None
-        chosen = sorted(candidates, key=lambda t: int(t["id"]))[0]
-        chosen["status"] = "running"
-        chosen["claimed_by_node_id"] = node_id
-        chosen["attempts"] += 1
-        chosen["locked_until"] = now + timedelta(seconds=lock_timeout_seconds)
-        chosen["updated_at"] = now
-        return dict(chosen)
-
-    def complete_node_task(
-        self,
-        task_id: int,
-        *,
-        node_id: str,
-        result: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        row = self.node_tasks.get(task_id)
-        if row is None:
-            raise KeyError(f"Node task not found: {task_id}")
-        if row["claimed_by_node_id"] != node_id:
-            raise PermissionError(
-                f"Task {task_id} is owned by {row['claimed_by_node_id']!r}, not {node_id!r}."
-            )
-        row["status"] = "done"
-        row["result"] = dict(result or {})
-        row["error"] = None
-        row["locked_until"] = None
-        row["updated_at"] = _utcnow()
-        return dict(row)
-
-    def fail_node_task(
-        self,
-        task_id: int,
-        *,
-        node_id: str,
-        error_message: str,
-    ) -> dict[str, Any]:
-        row = self.node_tasks.get(task_id)
-        if row is None:
-            raise KeyError(f"Node task not found: {task_id}")
-        if row["claimed_by_node_id"] != node_id:
-            raise PermissionError(
-                f"Task {task_id} is owned by {row['claimed_by_node_id']!r}, not {node_id!r}."
-            )
-        row["status"] = "pending" if row["attempts"] < row["max_attempts"] else "failed"
-        row["error"] = error_message[:4000]
-        row["locked_until"] = None
-        row["updated_at"] = _utcnow()
-        return dict(row)

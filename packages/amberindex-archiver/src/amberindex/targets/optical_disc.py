@@ -11,6 +11,7 @@ Designed for physical optical media characteristics:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shutil
@@ -24,6 +25,7 @@ from typing import Any
 from amberindex.catalog import CatalogStore
 from amberindex.compliance import ComplianceEvaluator
 from amberindex.config import AmberindexConfig
+from amberindex.fs_utils import copy_and_hash
 from amberindex.policy import PrivacyPolicy, normalize_rel_path
 from amberindex.scanner import compute_sha256
 from amberindex.storage_guard import assert_not_readonly_storage
@@ -133,13 +135,24 @@ class OpticalDiscTarget:
         }
         self._run_cmd = cmd_runner or _default_run_cmd
 
-    def _resolve_online_source(self, sha256: str) -> tuple[str, Path, str] | None:
+    def _resolve_online_source(
+        self,
+        sha256: str,
+        *,
+        locs: list[dict[str, Any]] | None = None,
+        vol_map: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[str, Path, str] | None:
         """Locate an active, readable online hot copy of `sha256` without touching cold media."""
-        for loc in self.store.list_locations_for_sha256(sha256, active_only=True):
+        active_locs = (
+            locs
+            if locs is not None
+            else self.store.list_locations_for_sha256(sha256, active_only=True)
+        )
+        for loc in active_locs:
             vid = str(loc["volume_id"])
             if loc.get("container_path"):
                 continue
-            vol = self.store.get_volume(vid)
+            vol = vol_map.get(vid) if vol_map is not None else self.store.get_volume(vid)
             if vol is None or vol["tier"] != "hot":
                 continue
             root = self._volume_roots.get(vid)
@@ -150,9 +163,10 @@ class OpticalDiscTarget:
             if root is None:
                 continue
             rel = normalize_rel_path(str(loc["rel_path"]))
-            candidate = (root.resolve() / rel).resolve()
+            resolved_root = root.resolve()
+            candidate = (resolved_root / rel).resolve()
             if (
-                candidate.is_relative_to(root.resolve())
+                candidate.is_relative_to(resolved_root)
                 and not candidate.is_symlink()
                 and candidate.is_file()
             ):
@@ -200,6 +214,13 @@ class OpticalDiscTarget:
 
         # Largest-first within budget (First-Fit Decreasing) packs discs tightly
         ordered = sorted(candidates, key=lambda o: (-o.size_bytes, o.primary_path))
+        vol_map = {str(v["volume_id"]): v for v in self.store.list_volumes()}
+        candidate_shas = [o.sha256 for o in ordered if o.size_bytes <= usable_budget]
+        locs_by_sha = (
+            self.store.list_locations_for_sha256s(candidate_shas, active_only=True)
+            if candidate_shas
+            else {}
+        )
         planned: list[OpticalPlannedFile] = []
         used = 0
         skipped_too_large = 0
@@ -211,7 +232,11 @@ class OpticalDiscTarget:
                 continue
             if used + obj.size_bytes > usable_budget:
                 continue
-            found = self._resolve_online_source(obj.sha256)
+            found = self._resolve_online_source(
+                obj.sha256,
+                locs=locs_by_sha.get(obj.sha256, []),
+                vol_map=vol_map,
+            )
             if found is None:
                 skipped_offline += 1
                 continue
@@ -301,14 +326,15 @@ class OpticalDiscTarget:
             if not dst.is_relative_to(stage_root):
                 raise RuntimeError(f"Unsafe disc path escaping staging root: {item.disc_rel_path}")
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item.source_abs_path, dst)
-            actual_sha = compute_sha256(dst)
+            actual_sha, copied_bytes = copy_and_hash(item.source_abs_path, dst)
+            with contextlib.suppress(OSError):
+                shutil.copystat(item.source_abs_path, dst)
             if actual_sha != item.sha256:
                 raise RuntimeError(
                     f"Source file changed during optical staging ({item.source_abs_path}): "
                     f"expected={item.sha256}, got={actual_sha}"
                 )
-            total_bytes += dst.stat().st_size
+            total_bytes += copied_bytes
             # Record unverified location (`verified_at=None`) until burned disc readback passes!
             self.store.upsert_location(
                 sha256=item.sha256,
@@ -329,7 +355,9 @@ class OpticalDiscTarget:
                 }
             )
 
-        # Optional PAR2 Reed-Solomon recovery blocks for scratch/bit-rot resilience
+        # Optional PAR2 Reed-Solomon recovery blocks for scratch/bit-rot resilience.
+        # Pass `-R -B <stage_root> <stage_root>/files` instead of enumerating every file on argv
+        # so discs with 20k+ small files never hit Linux `ARG_MAX` limits.
         par2_generated = False
         if generate_par2 and plan.par2_redundancy_percent > 0:
             par2_bin = shutil.which("par2create") or shutil.which("par2")
@@ -337,14 +365,22 @@ class OpticalDiscTarget:
                 par2_dir = stage_root / "_par2"
                 par2_dir.mkdir(parents=True, exist_ok=True)
                 par2_file = par2_dir / f"{plan.volume_id}.par2"
-                src_files = [str(stage_root / e["rel_path"]) for e in copied_entries]
+                files_tree = stage_root / "files"
                 cmd_prefix = (
                     [par2_bin or "par2", "c"]
                     if (par2_bin or "par2").endswith("par2")
                     else [par2_bin or "par2create"]
                 )
                 self._run_cmd(
-                    [*cmd_prefix, f"-r{plan.par2_redundancy_percent}", str(par2_file), *src_files]
+                    [
+                        *cmd_prefix,
+                        "-R",
+                        "-B",
+                        str(stage_root),
+                        f"-r{plan.par2_redundancy_percent}",
+                        str(par2_file),
+                        str(files_tree),
+                    ]
                 )
                 par2_generated = True
 
@@ -470,6 +506,7 @@ class OpticalDiscTarget:
                 "label": f"Blu-ray WORM ({meta.get('media_profile') or 'BD-R'})",
             },
         )
+        projector_shas: set[str] = set()
         for entry in planned_entries:
             sha = str(entry["sha256"])
             self.store.upsert_location(
@@ -483,7 +520,12 @@ class OpticalDiscTarget:
                 verified_at=verified_ts,
                 state="active",
             )
-            self.store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+            projector_shas.add(sha)
+
+        if projector_shas:
+            self.store.enqueue_jobs_batch(
+                [(sha, 3, "projector") for sha in sorted(projector_shas)]
+            )
 
         self.store.update_volume_used_bytes(volume_id, total_bytes)
         return OpticalVerifyResult(

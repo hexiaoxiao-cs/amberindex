@@ -282,8 +282,9 @@ def api_object_detail(
 
     all_locs = svc.store.list_locations_for_sha256(sha256, active_only=False)
     active_locs = [loc for loc in all_locs if loc["state"] == "active"]
+    vol_map = {str(v["volume_id"]): v for v in svc.store.list_volumes()}
     for loc in all_locs:
-        vol = svc.store.get_volume(str(loc["volume_id"]))
+        vol = vol_map.get(str(loc["volume_id"]))
         vol_tier = str(vol["tier"]) if vol is not None else "unknown"
         vol_status = str(vol["status"]) if vol is not None else "unknown"
         vol_driver = str(vol["driver"]) if vol is not None else "posix"
@@ -379,7 +380,7 @@ def api_object_detail(
             "local_sensitive_visible": core.can_expose_tier0_on_web(),
         },
         "locations": locations,
-        "where_to_find": _build_where_to_find(sha256, active_locs, svc.store),
+        "where_to_find": _build_where_to_find(sha256, active_locs, svc.store, vol_map=vol_map),
         "relations": relations,
         "artifacts": artifacts,
         "enrichments": enrichments,

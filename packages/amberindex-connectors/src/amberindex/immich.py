@@ -13,10 +13,12 @@ Design invariants:
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
     from amberindex.packer import StagingResult
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+logger = logging.getLogger(__name__)
 
 _IMMICH_CONTAINER_PREFIXES = (
     "/usr/src/app/upload/",
@@ -284,19 +287,28 @@ class ImmichBackupManager:
         )
 
         # Defense-in-depth: force any Immich DB dump to Tier 0 even if custom policy omits it
-        for loc in self.store.list_locations_for_volume(icfg.volume_id, active_only=True):
-            rel = str(loc["rel_path"])
-            if rel.startswith("backups/") or _is_db_backup_file(Path(rel)):
-                sha = str(loc["sha256"])
-                obj = self.store.get_object(sha)
-                if obj is not None and int(obj["privacy_tier"]) > int(PrivacyTier.TIER0_BLACKLIST):
+        db_candidate_shas = sorted(
+            {
+                str(loc["sha256"])
+                for loc in self.store.list_locations_for_volume(icfg.volume_id, active_only=True)
+                if str(loc["rel_path"]).startswith("backups/")
+                or _is_db_backup_file(Path(str(loc["rel_path"])))
+            }
+        )
+        if db_candidate_shas:
+            objs_by_sha = self.store.get_objects_bulk(db_candidate_shas)
+            downgraded: list[tuple[str, int, str]] = []
+            for sha, obj in objs_by_sha.items():
+                if int(obj["privacy_tier"]) > int(PrivacyTier.TIER0_BLACKLIST):
                     self.store.upsert_object(
                         sha256=sha,
                         size_bytes=int(obj["size_bytes"]),
                         mime_type=str(obj["mime_type"]),
                         privacy_tier=PrivacyTier.TIER0_BLACKLIST,
                     )
-                    self.store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
+                    downgraded.append((sha, 3, "projector"))
+            if downgraded:
+                self.store.enqueue_jobs_batch(downgraded)
 
         return stats
 
@@ -359,17 +371,18 @@ class ImmichBackupManager:
             raise RuntimeError(f"pg_dump completed without creating expected file: {out_path}")
         return out_path
 
-    def _api_get(self, path: str) -> Any:
+    def _api_get(self, path: str, *, client: httpx.Client | None = None) -> Any:
         icfg = self.config.immich
         if not icfg.api_url or not icfg.api_key:
             raise ValueError("Both `immich.api_url` and `immich.api_key` must be configured.")
         url = icfg.api_url.rstrip("/") + "/" + path.lstrip("/")
         headers = {"x-api-key": icfg.api_key, "Accept": "application/json"}
-        if self._http_client is not None:
-            resp = self._http_client.get(url, headers=headers, timeout=icfg.timeout_seconds)
+        active_client = client or self._http_client
+        if active_client is not None:
+            resp = active_client.get(url, headers=headers, timeout=icfg.timeout_seconds)
         else:
-            with httpx.Client(timeout=icfg.timeout_seconds) as client:
-                resp = client.get(url, headers=headers)
+            with httpx.Client(timeout=icfg.timeout_seconds) as tmp_client:
+                resp = tmp_client.get(url, headers=headers)
         resp.raise_for_status()
         return resp.json()
 
@@ -384,10 +397,7 @@ class ImmichBackupManager:
             norm = normalize_rel_path(str(loc["rel_path"]))
             path_to_sha[norm] = str(loc["sha256"])
 
-        albums_raw = self._api_get("/api/albums")
-        albums_list = albums_raw if isinstance(albums_raw, list) else []
-
-        # Aggregate metadata per Immich asset_id
+        # Aggregate metadata per Immich asset_id using a single pooled keep-alive HTTP client
         asset_records: dict[str, dict[str, Any]] = {}
 
         def _ensure_asset(asset: dict[str, Any]) -> dict[str, Any]:
@@ -412,63 +422,84 @@ class ImmichBackupManager:
                 rec["is_favorite"] = True
             return rec
 
-        for alb in albums_list:
-            alb_id = str(alb.get("id") or "")
-            alb_name = str(alb.get("albumName") or "").strip()
-            if not alb_id:
-                continue
-            detail = self._api_get(f"/api/albums/{alb_id}")
-            assets = detail.get("assets", []) if isinstance(detail, dict) else []
-            for asset in assets:
-                if not isinstance(asset, dict):
-                    continue
-                rec = _ensure_asset(asset)
-                if alb_name and alb_name not in rec["albums"]:
-                    rec["albums"].append(alb_name)
-
+        client_cm = (
+            nullcontext(self._http_client)
+            if self._http_client is not None
+            else httpx.Client(timeout=icfg.timeout_seconds)
+        )
         people_fetched = 0
-        try:
-            people_raw = self._api_get("/api/people")
-            people_items = (
-                people_raw.get("people", [])
-                if isinstance(people_raw, dict)
-                else (people_raw if isinstance(people_raw, list) else [])
-            )
-            for person in people_items:
-                if not isinstance(person, dict):
+        with client_cm as pooled_client:
+            albums_raw = self._api_get("/api/albums", client=pooled_client)
+            albums_list = albums_raw if isinstance(albums_raw, list) else []
+
+            for alb in albums_list:
+                alb_id = str(alb.get("id") or "")
+                alb_name = str(alb.get("albumName") or "").strip()
+                if not alb_id:
                     continue
-                pid = str(person.get("id") or "")
-                pname = str(person.get("name") or "").strip()
-                if not pid or not pname:
-                    continue
-                people_fetched += 1
-                p_assets = self._api_get(f"/api/people/{pid}/assets")
-                if not isinstance(p_assets, list):
-                    continue
-                for asset in p_assets:
+                detail = self._api_get(f"/api/albums/{alb_id}", client=pooled_client)
+                assets = detail.get("assets", []) if isinstance(detail, dict) else []
+                for asset in assets:
                     if not isinstance(asset, dict):
                         continue
                     rec = _ensure_asset(asset)
-                    if pname not in rec["people"]:
-                        rec["people"].append(pname)
-        except Exception:
-            # People API is optional (older/restricted Immich keys may omit people scope)
-            pass
+                    if alb_name and alb_name not in rec["albums"]:
+                        rec["albums"].append(alb_name)
+
+            try:
+                people_raw = self._api_get("/api/people", client=pooled_client)
+                people_items = (
+                    people_raw.get("people", [])
+                    if isinstance(people_raw, dict)
+                    else (people_raw if isinstance(people_raw, list) else [])
+                )
+                for person in people_items:
+                    if not isinstance(person, dict):
+                        continue
+                    pid = str(person.get("id") or "")
+                    pname = str(person.get("name") or "").strip()
+                    if not pid or not pname:
+                        continue
+                    people_fetched += 1
+                    p_assets = self._api_get(
+                        f"/api/people/{pid}/assets", client=pooled_client
+                    )
+                    if not isinstance(p_assets, list):
+                        continue
+                    for asset in p_assets:
+                        if not isinstance(asset, dict):
+                            continue
+                        rec = _ensure_asset(asset)
+                        if pname not in rec["people"]:
+                            rec["people"].append(pname)
+            except Exception as exc:
+                # People API is optional (older/restricted Immich keys may omit people scope)
+                logger.warning(
+                    "Immich /api/people sync skipped (%s: %s)", type(exc).__name__, exc
+                )
 
         matched = 0
         unmatched = 0
         enrichments_written = 0
-        projector_enqueued = 0
+        projector_shas: set[str] = set()
         priv = self.config.privacy
 
+        # Resolve paths to candidate sha256s and bulk-load objects in ONE query
+        resolved_records: list[tuple[str, dict[str, Any]]] = []
+        candidate_shas: set[str] = set()
         for rec in asset_records.values():
             norm_path = _normalize_immich_original_path(rec["original_path"])
             sha = path_to_sha.get(norm_path)
             if sha is None:
                 unmatched += 1
                 continue
+            resolved_records.append((sha, rec))
+            candidate_shas.add(sha)
 
-            obj = self.store.get_object(sha)
+        objs_by_sha = self.store.get_objects_bulk(list(candidate_shas)) if candidate_shas else {}
+
+        for sha, rec in resolved_records:
+            obj = objs_by_sha.get(sha)
             if obj is None:
                 unmatched += 1
                 continue
@@ -499,8 +530,12 @@ class ImmichBackupManager:
                 payload=payload,
             )
             enrichments_written += 1
-            self.store.enqueue_job(sha256=sha, stage=3, plugin_name="projector")
-            projector_enqueued += 1
+            projector_shas.add(sha)
+
+        if projector_shas:
+            self.store.enqueue_jobs_batch(
+                [(sha, 3, "projector") for sha in sorted(projector_shas)]
+            )
 
         return ImmichMetadataSyncResult(
             albums_fetched=len(albums_list),
@@ -508,7 +543,7 @@ class ImmichBackupManager:
             assets_matched=matched,
             assets_unmatched=unmatched,
             enrichments_written=enrichments_written,
-            projector_jobs_enqueued=projector_enqueued,
+            projector_jobs_enqueued=len(projector_shas),
         )
 
     def stage_backup(

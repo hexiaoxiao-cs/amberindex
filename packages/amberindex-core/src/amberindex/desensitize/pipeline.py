@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -258,6 +259,16 @@ def get_desensitizer_status(
     }
 
 
+_DESENSITIZER_CACHE_LOCK = threading.Lock()
+_DESENSITIZER_CACHE: dict[tuple[Any, ...], Desensitizer] = {}
+
+
+def clear_desensitizer_cache() -> None:
+    """Clear the process-wide `build_desensitizer()` instance cache."""
+    with _DESENSITIZER_CACHE_LOCK:
+        _DESENSITIZER_CACHE.clear()
+
+
 def build_desensitizer(
     custom_patterns: Sequence[str] = (),
     *,
@@ -265,19 +276,80 @@ def build_desensitizer(
     http_client: httpx.Client | None = None,
     extra_backends: Sequence[RedactionBackend] = (),
 ) -> Desensitizer:
-    """Build a Desensitizer from `PrivacyRuntimeConfig` (or legacy `custom_patterns`)."""
+    """Build (or reuse cached) Desensitizer from `PrivacyRuntimeConfig` or `custom_patterns`."""
+    can_cache = http_client is None and not extra_backends
+
     if privacy_config is not None:
         merged_patterns = list(privacy_config.custom_redact_patterns)
         for p in custom_patterns:
             if p not in merged_patterns:
                 merged_patterns.append(p)
+        engine = privacy_config.desensitizer_engine
+        pcfg = privacy_config.presidio
+
+        if can_cache:
+            presidio_key: Any = None
+            if engine != "regex":
+                spacy_models = dict(pcfg.spacy_models)
+                avail_key = (
+                    (
+                        presidio_packages_installed(),
+                        tuple(sorted(available_spacy_models(spacy_models).items())),
+                        available_spacy_models({"zh": "zh_core_web_sm"}).get("zh", False),
+                    )
+                    if engine in {"auto", "presidio"}
+                    else None
+                )
+                presidio_key = (
+                    tuple(pcfg.languages),
+                    tuple(sorted(spacy_models.items())),
+                    tuple(pcfg.entities),
+                    float(pcfg.score_threshold),
+                    pcfg.analyzer_url,
+                    pcfg.anonymizer_url,
+                    float(pcfg.timeout_seconds),
+                    avail_key,
+                )
+            cache_key = (engine, tuple(merged_patterns), presidio_key)
+            with _DESENSITIZER_CACHE_LOCK:
+                cached = _DESENSITIZER_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+            inst = Desensitizer(
+                custom_patterns=merged_patterns,
+                engine=engine,
+                presidio_config=pcfg,
+                http_client=http_client,
+                extra_backends=extra_backends,
+            )
+            with _DESENSITIZER_CACHE_LOCK:
+                _DESENSITIZER_CACHE.setdefault(cache_key, inst)
+                return _DESENSITIZER_CACHE[cache_key]
+
         return Desensitizer(
             custom_patterns=merged_patterns,
-            engine=privacy_config.desensitizer_engine,
-            presidio_config=privacy_config.presidio,
+            engine=engine,
+            presidio_config=pcfg,
             http_client=http_client,
             extra_backends=extra_backends,
         )
+
+    if can_cache:
+        cache_key = ("regex", tuple(custom_patterns), None)
+        with _DESENSITIZER_CACHE_LOCK:
+            cached = _DESENSITIZER_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        inst = Desensitizer(
+            custom_patterns=custom_patterns,
+            engine="regex",
+            http_client=http_client,
+            extra_backends=extra_backends,
+        )
+        with _DESENSITIZER_CACHE_LOCK:
+            _DESENSITIZER_CACHE.setdefault(cache_key, inst)
+            return _DESENSITIZER_CACHE[cache_key]
+
     return Desensitizer(
         custom_patterns=custom_patterns,
         engine="regex",

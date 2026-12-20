@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import ssl
+import threading
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -144,6 +145,60 @@ class MtlsH11Protocol(H11Protocol):
                 self._tls_version = ver
 
 
+# mtime/size/inode-keyed process caches so hot mTLS RPCs avoid re-parsing CA & CRL files on disk
+# while still picking up CRL revocations immediately upon file modification or atomic replacement.
+_CERT_CACHE_LOCK = threading.Lock()
+_CA_CERT_CACHE: dict[Path, tuple[tuple[int, int, int], x509.Certificate]] = {}
+_CRL_CACHE: dict[
+    tuple[Path, Path | None],
+    tuple[tuple[int, int, int], tuple[int, int, int] | None, frozenset[int]],
+] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int]:
+    st = path.stat()
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _load_cached_ca_cert(ca_cert_path: Path) -> x509.Certificate:
+    sig = _stat_sig(ca_cert_path)
+    with _CERT_CACHE_LOCK:
+        cached = _CA_CERT_CACHE.get(ca_cert_path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+    with _CERT_CACHE_LOCK:
+        _CA_CERT_CACHE[ca_cert_path] = (sig, cert)
+    return cert
+
+
+def _load_cached_revoked_serials(
+    crl_path: Path, ca_cert_path: Path | None
+) -> frozenset[int]:
+    crl_sig = _stat_sig(crl_path)
+    ca_sig = (
+        _stat_sig(ca_cert_path)
+        if ca_cert_path is not None and ca_cert_path.is_file()
+        else None
+    )
+    key = (crl_path, ca_cert_path)
+    with _CERT_CACHE_LOCK:
+        cached = _CRL_CACHE.get(key)
+        if cached is not None and cached[0] == crl_sig and cached[1] == ca_sig:
+            return cached[2]
+    revoked = frozenset(load_revoked_serials(crl_path, ca_cert_path=ca_cert_path))
+    with _CERT_CACHE_LOCK:
+        _CRL_CACHE[key] = (crl_sig, ca_sig, revoked)
+    return revoked
+
+
+def clear_mtls_caches() -> None:
+    """Clear in-process CA and CRL caches (useful in tests or forced reload)."""
+    with _CERT_CACHE_LOCK:
+        _CA_CERT_CACHE.clear()
+        _CRL_CACHE.clear()
+
+
 def verify_peer_certificate(
     cert: x509.Certificate,
     *,
@@ -182,7 +237,7 @@ def verify_peer_certificate(
     if ca_cert_path is not None:
         if not ca_cert_path.is_file():
             raise MtlsAuthError("Server CA certificate unavailable.", status_code=500)
-        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+        ca_cert = _load_cached_ca_cert(ca_cert_path)
         try:
             verify_cert_signed_by_ca(cert, ca_cert)
         except Exception as exc:
@@ -192,7 +247,7 @@ def verify_peer_certificate(
             ) from exc
 
     if crl_path is not None and crl_path.is_file():
-        revoked = load_revoked_serials(crl_path, ca_cert_path=ca_cert_path)
+        revoked = _load_cached_revoked_serials(crl_path, ca_cert_path=ca_cert_path)
         if cert.serial_number in revoked:
             raise MtlsAuthError(
                 f"Client certificate serial {cert.serial_number:x} has been revoked.",
@@ -326,6 +381,7 @@ __all__ = [
     "build_client_ssl_context",
     "build_mtls_uvicorn_config",
     "build_server_ssl_context",
+    "clear_mtls_caches",
     "extract_request_mtls_identity",
     "verify_peer_certificate",
 ]

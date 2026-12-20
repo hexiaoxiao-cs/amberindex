@@ -338,13 +338,19 @@ class MeilisearchProjector:
             embedding_dimensions=self.embedding_dimensions,
         )
 
-    def build_document(self, sha256: str) -> dict[str, Any]:
-        obj = self.store.get_object(sha256)
-        if obj is None:
-            raise KeyError(f"Object sha256={sha256} not found.")
-
+    def _assemble_document(
+        self,
+        sha256: str,
+        *,
+        obj: dict[str, Any],
+        active_locs: Sequence[dict[str, Any]],
+        relations: Sequence[dict[str, Any]],
+        enrichments: Sequence[dict[str, Any]],
+        embeddings: Sequence[dict[str, Any]],
+        vol_map: dict[str, dict[str, Any]],
+        related_locs_by_sha: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
         privacy_tier = PrivacyTier(obj["privacy_tier"])
-        active_locs = self.store.list_locations_for_sha256(sha256, active_only=True)
 
         filenames: list[str] = []
         paths: list[str] = []
@@ -362,15 +368,13 @@ class MeilisearchProjector:
             vol_id = str(loc["volume_id"])
             if vol_id not in volume_ids:
                 volume_ids.append(vol_id)
-            vol = self.store.get_volume(vol_id)
+            vol = vol_map.get(vol_id)
             if vol is not None and str(vol["tier"]) not in tiers:
                 tiers.append(str(vol["tier"]))
             container = str(loc["container_path"] or "")
             if container and container not in tar_containers:
                 tar_containers.append(container)
 
-        # Lineage aggregation (Phase 2 AV1 / Immich derived assets)
-        relations = self.store.list_relations(sha256)
         has_av1_online = False
         source_raw_volumes: list[str] = []
         for rel in relations:
@@ -378,18 +382,12 @@ class MeilisearchProjector:
                 "av1_transcode",
                 "immich_derived",
             }:
-                derived_locs = self.store.list_locations_for_sha256(
-                    str(rel["derived_sha256"]), active_only=True
-                )
-                for dl in derived_locs:
-                    dvol = self.store.get_volume(str(dl["volume_id"]))
+                for dl in related_locs_by_sha.get(str(rel["derived_sha256"]), ()):
+                    dvol = vol_map.get(str(dl["volume_id"]))
                     if dvol is not None and dvol["tier"] == "hot":
                         has_av1_online = True
             if rel["derived_sha256"] == sha256:
-                src_locs = self.store.list_locations_for_sha256(
-                    str(rel["source_sha256"]), active_only=True
-                )
-                for sl in src_locs:
+                for sl in related_locs_by_sha.get(str(rel["source_sha256"]), ()):
                     svol_id = str(sl["volume_id"])
                     if svol_id not in source_raw_volumes:
                         source_raw_volumes.append(svol_id)
@@ -408,10 +406,6 @@ class MeilisearchProjector:
             "privacy_tier": int(privacy_tier),
         }
 
-        # Determine whether content/enrichment fields may be projected for this locality:
-        # - Local Meilisearch + `allow_sensitive_on_local=True`: Tier 0 allowed locally.
-        # - Remote Meilisearch: Tier 0 content ALWAYS stripped (unless desensitize_text_only),
-        #   and ALL outbound documents pass through PII/secret desensitization!
         include_content = (
             privacy_tier > PrivacyTier.TIER0_BLACKLIST
             or (self.locality == "local" and self.allow_sensitive_on_local)
@@ -424,15 +418,11 @@ class MeilisearchProjector:
 
         if include_content:
             latest_by_plugin: dict[str, dict[str, Any]] = {}
-            for enr in self.store.list_enrichments(sha256):
+            for enr in enrichments:
                 pname = str(enr["plugin_name"])
                 if pname not in latest_by_plugin:
                     latest_by_plugin[pname] = dict(enr["payload"])
-
-            # Delegate enrichment -> search-field mapping to self-describing plugins & mappers
             doc.update(self._registry.merge_search_fields(latest_by_plugin))
-
-            embeddings = self.store.list_embeddings(sha256)
             if embeddings and (
                 privacy_tier > PrivacyTier.TIER0_BLACKLIST or self.locality == "local"
             ):
@@ -449,29 +439,92 @@ class MeilisearchProjector:
 
         return doc
 
+    def build_documents_bulk(
+        self,
+        sha256s: Sequence[str],
+        *,
+        vol_map: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Build search documents for many `sha256`s in ~6 bulk SQL queries (eliminates N+1)."""
+        unique = list(dict.fromkeys(str(s) for s in sha256s))
+        if not unique:
+            return {}
+
+        vols = (
+            vol_map
+            if vol_map is not None
+            else {str(v["volume_id"]): v for v in self.store.list_volumes()}
+        )
+        objs_by_sha = self.store.get_objects_bulk(unique)
+        locs_by_sha = self.store.list_locations_for_sha256s(unique, active_only=True)
+        rels_by_sha = self.store.list_relations_for_sha256s(unique)
+        enrs_by_sha = self.store.list_enrichments_for_sha256s(unique)
+        embs_by_sha = self.store.list_embeddings_for_sha256s(unique)
+
+        # Bulk-fetch any linked derived/source sha256 locations not already in `locs_by_sha`
+        extra_related_shas: set[str] = set()
+        for rel_list in rels_by_sha.values():
+            for rel in rel_list:
+                for cand in (str(rel["source_sha256"]), str(rel["derived_sha256"])):
+                    if cand not in locs_by_sha:
+                        extra_related_shas.add(cand)
+        related_locs = dict(locs_by_sha)
+        if extra_related_shas:
+            related_locs.update(
+                self.store.list_locations_for_sha256s(list(extra_related_shas), active_only=True)
+            )
+
+        out: dict[str, dict[str, Any]] = {}
+        for sha in unique:
+            obj = objs_by_sha.get(sha)
+            if obj is None:
+                continue
+            out[sha] = self._assemble_document(
+                sha,
+                obj=obj,
+                active_locs=locs_by_sha.get(sha, ()),
+                relations=rels_by_sha.get(sha, ()),
+                enrichments=enrs_by_sha.get(sha, ()),
+                embeddings=embs_by_sha.get(sha, ()),
+                vol_map=vols,
+                related_locs_by_sha=related_locs,
+            )
+        return out
+
+    def build_document(self, sha256: str) -> dict[str, Any]:
+        docs = self.build_documents_bulk([sha256])
+        if sha256 not in docs:
+            raise KeyError(f"Object sha256={sha256} not found.")
+        return docs[sha256]
+
     def project_object(self, sha256: str) -> dict[str, Any]:
         doc = self.build_document(sha256)
         self.search_client.upsert_documents(self.index_name, [doc])
         return doc
 
-    def reindex_all(self, *, full: bool = True, batch_size: int = 200) -> int:
-        """Rebuild Meilisearch index cleanly from PostgreSQL Single Source of Truth."""
+    def reindex_all(self, *, full: bool = True, batch_size: int = 250) -> int:
+        """Rebuild Meilisearch cleanly using keyset pagination + bulk SQL (bounded RAM)."""
         if full:
             self.search_client.clear_index(self.index_name)
         self.configure_index()
 
-        objects = self.store.list_objects()
-        docs_batch: list[dict[str, Any]] = []
+        vol_map = {str(v["volume_id"]): v for v in self.store.list_volumes()}
         total = 0
-        for obj in objects:
-            docs_batch.append(self.build_document(str(obj["sha256"])))
-            if len(docs_batch) >= batch_size:
+        after_sha: str | None = None
+        limit = max(1, int(batch_size))
+        while True:
+            page = self.store.list_objects_after(after_sha, limit=limit)
+            if not page:
+                break
+            shas = [str(obj["sha256"]) for obj in page]
+            after_sha = shas[-1]
+            docs_map = self.build_documents_bulk(shas, vol_map=vol_map)
+            docs_batch = [docs_map[s] for s in shas if s in docs_map]
+            if docs_batch:
                 self.search_client.upsert_documents(self.index_name, docs_batch)
                 total += len(docs_batch)
-                docs_batch = []
-        if docs_batch:
-            self.search_client.upsert_documents(self.index_name, docs_batch)
-            total += len(docs_batch)
+            if len(page) < limit:
+                break
         return total
 
     def run_once(self) -> bool:
@@ -490,33 +543,37 @@ class MeilisearchProjector:
             return True
 
     def run_batch(self, *, batch_size: int = 250) -> int:
-        """Claim up to `batch_size` Stage 3 jobs and push them in ONE Meilisearch HTTP batch."""
-        claimed: list[dict[str, Any]] = []
-        for _ in range(max(1, batch_size)):
-            job = self.store.claim_next_job(stage=3, plugin_names=("projector",))
-            if job is None:
-                break
-            claimed.append(job)
+        """Claim up to `batch_size` Stage 3 jobs in ONE query, build in bulk, and push once."""
+        claimed = self.store.claim_jobs_batch(
+            stage=3,
+            plugin_names=("projector",),
+            limit=max(1, int(batch_size)),
+        )
         if not claimed:
             return 0
 
+        shas = [str(job["sha256"]) for job in claimed]
+        docs_by_sha = self.build_documents_bulk(shas)
+
         docs: list[dict[str, Any]] = []
         ready_ids: list[int] = []
+        seen_doc_shas: set[str] = set()
         for job in claimed:
             job_id = int(job["id"])
             sha256 = str(job["sha256"])
-            try:
-                docs.append(self.build_document(sha256))
-                ready_ids.append(job_id)
-            except Exception as exc:
-                logger.exception("Projector build failed id=%s sha256=%s", job_id, sha256)
-                self.store.fail_job(job_id, f"{type(exc).__name__}: {exc}")
+            doc = docs_by_sha.get(sha256)
+            if doc is None:
+                self.store.fail_job(job_id, f"KeyError: Object sha256={sha256} not found.")
+                continue
+            if sha256 not in seen_doc_shas:
+                docs.append(doc)
+                seen_doc_shas.add(sha256)
+            ready_ids.append(job_id)
 
         if docs:
             try:
                 self.search_client.upsert_documents(self.index_name, docs)
-                for jid in ready_ids:
-                    self.store.complete_job(jid, status="done")
+                self.store.complete_jobs_batch(ready_ids, status="done")
             except Exception as exc:
                 logger.exception("Batched Meilisearch upsert failed (%d docs)", len(docs))
                 for jid in ready_ids:

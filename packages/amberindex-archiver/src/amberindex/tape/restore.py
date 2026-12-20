@@ -113,13 +113,19 @@ class ElevatorRestorer:
         sha256: str,
         *,
         preferred_volume: str | None = None,
+        locs: list[dict[str, Any]] | None = None,
+        vol_map: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        locs = self.store.list_locations_for_sha256(sha256, active_only=True)
-        if not locs:
+        active_locs = (
+            locs
+            if locs is not None
+            else self.store.list_locations_for_sha256(sha256, active_only=True)
+        )
+        if not active_locs:
             raise RestoreError(f"No active location found for sha256={sha256}")
 
         if preferred_volume is not None:
-            matching = [loc for loc in locs if loc["volume_id"] == preferred_volume]
+            matching = [loc for loc in active_locs if loc["volume_id"] == preferred_volume]
             if not matching:
                 raise RestoreError(
                     f"sha256={sha256} has no active location on requested volume "
@@ -129,13 +135,14 @@ class ElevatorRestorer:
 
         # Prefer online hot/staging volumes if available, otherwise verified cold volumes.
         def _priority(loc: dict[str, Any]) -> tuple[int, int, str]:
-            vol = self.store.get_volume(str(loc["volume_id"]))
+            vid = str(loc["volume_id"])
+            vol = vol_map.get(vid) if vol_map is not None else self.store.get_volume(vid)
             tier = str(vol["tier"]) if vol else "cold"
             tier_rank = {"hot": 0, "staging": 1, "cold": 2}.get(tier, 3)
             unverified_rank = 0 if loc.get("verified_at") is not None else 1
-            return (tier_rank, unverified_rank, str(loc["volume_id"]))
+            return (tier_rank, unverified_rank, vid)
 
-        return sorted(locs, key=_priority)[0]
+        return sorted(active_locs, key=_priority)[0]
 
     def plan_restore(
         self,
@@ -144,19 +151,32 @@ class ElevatorRestorer:
         preferred_volume: str | None = None,
     ) -> dict[str, list[RestorePlanItem]]:
         """Group requested sha256s by `volume_id` and elevator-sort each volume's restore queue."""
-        grouped: dict[str, list[RestorePlanItem]] = defaultdict(list)
+        unique_shas: list[str] = []
         seen: set[str] = set()
-
         for sha256 in sha256_list:
-            if sha256 in seen:
-                continue
-            seen.add(sha256)
+            if sha256 not in seen:
+                seen.add(sha256)
+                unique_shas.append(sha256)
 
-            obj = self.store.get_object(sha256)
+        if not unique_shas:
+            return {}
+
+        objs_by_sha = self.store.get_objects_bulk(unique_shas)
+        locs_by_sha = self.store.list_locations_for_sha256s(unique_shas, active_only=True)
+        vol_map = {str(v["volume_id"]): v for v in self.store.list_volumes()}
+
+        grouped: dict[str, list[RestorePlanItem]] = defaultdict(list)
+        for sha256 in unique_shas:
+            obj = objs_by_sha.get(sha256)
             if obj is None:
                 raise RestoreError(f"Unknown object sha256={sha256}")
 
-            loc = self._select_location(sha256, preferred_volume=preferred_volume)
+            loc = self._select_location(
+                sha256,
+                preferred_volume=preferred_volume,
+                locs=locs_by_sha.get(sha256, []),
+                vol_map=vol_map,
+            )
             data_size = loc["data_size"] if loc["data_size"] is not None else obj["size_bytes"]
             grouped[str(loc["volume_id"])].append(
                 RestorePlanItem(

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -12,6 +15,18 @@ from amberindex.plugins.base import ExtractionContext, ExtractionResult, mime_ma
 from amberindex.policy import PrivacyTier
 
 MAX_TEXT_CHARS = 200_000
+_STREAM_CHUNK_BYTES = 256 * 1024
+_MOCK_INLINING_LIMIT = 1024 * 1024
+
+
+def _iter_file_chunks(path: Path, *, chunk_size: int = _STREAM_CHUNK_BYTES) -> Iterator[bytes]:
+    """Stream a file in fixed-size chunks so multi-hundred-MB PDFs never spike RAM."""
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
 
 
 class TikaPlugin:
@@ -35,6 +50,22 @@ class TikaPlugin:
 
     def __init__(self, *, http_client: httpx.Client | None = None) -> None:
         self._http_client = http_client
+        self._owned_client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self, timeout_seconds: float) -> httpx.Client:
+        if self._http_client is not None:
+            return self._http_client
+        with self._client_lock:
+            if self._owned_client is None:
+                self._owned_client = httpx.Client(timeout=timeout_seconds)
+            return self._owned_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._owned_client is not None:
+                self._owned_client.close()
+                self._owned_client = None
 
     def endpoint_locality(self, config: AmberindexConfig) -> EndpointLocality:
         return config.tika.locality
@@ -82,27 +113,38 @@ class TikaPlugin:
             headers["X-Tika-OCRskipOcr"] = "true"
             headers["X-Tika-PDFocrStrategy"] = "no_ocr"
 
-        data = ctx.source_path.read_bytes()
         desensitizer = (
             build_desensitizer(privacy_config=priv_cfg)
             if decision.must_desensitize
             else None
         )
-        if desensitizer is not None and is_plain_text:
-            data = desensitizer.desensitize_text(
-                data.decode("utf-8", errors="ignore")
-            ).encode("utf-8")
+        client = self._get_client(ctx.config.tika.timeout_seconds)
 
-        if self._http_client is not None:
-            resp = self._http_client.put(
+        if desensitizer is not None and is_plain_text:
+            redacted = desensitizer.desensitize_text(
+                ctx.source_path.read_text(encoding="utf-8", errors="ignore")
+            ).encode("utf-8")
+            resp = client.put(
                 url,
-                content=data,
+                content=redacted,
+                headers=headers,
+                timeout=ctx.config.tika.timeout_seconds,
+            )
+        elif self._http_client is not None and ctx.size_bytes <= _MOCK_INLINING_LIMIT:
+            resp = client.put(
+                url,
+                content=ctx.source_path.read_bytes(),
                 headers=headers,
                 timeout=ctx.config.tika.timeout_seconds,
             )
         else:
-            with httpx.Client(timeout=ctx.config.tika.timeout_seconds) as client:
-                resp = client.put(url, content=data, headers=headers)
+            headers["Content-Length"] = str(ctx.source_path.stat().st_size)
+            resp = client.put(
+                url,
+                content=_iter_file_chunks(ctx.source_path),
+                headers=headers,
+                timeout=ctx.config.tika.timeout_seconds,
+            )
         resp.raise_for_status()
 
         parsed: Any = resp.json()

@@ -207,6 +207,7 @@ class RemovableDiskTarget:
 
         written_ids: list[str] = []
         total_written = 0
+        session_verified_hashes: dict[str, str] = {}
         for batch in pending_batches:
             bid = str(batch["batch_id"])
             total_written += write_and_verify_batch_to_directory(
@@ -217,6 +218,7 @@ class RemovableDiskTarget:
                 copy_slot=slot,
                 target_mountpoint=root,
                 config=self.config,
+                verified_hashes_out=session_verified_hashes,
             )
             written_ids.append(bid)
 
@@ -224,7 +226,10 @@ class RemovableDiskTarget:
         self.store.update_volume_used_bytes(self.volume_id, post_usage.used_bytes)
 
         manifest_res = export_tape_manifest(
-            self.store, volume_id=self.volume_id, ltfs_mountpoint=root
+            self.store,
+            volume_id=self.volume_id,
+            ltfs_mountpoint=root,
+            verified_batch_hashes=session_verified_hashes,
         )
 
         evicted_ids: tuple[str, ...] = ()

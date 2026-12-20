@@ -1,10 +1,16 @@
-"""Lightweight filesystem usage & Track 1 summary types shared across AmberIndex packages."""
+"""Lightweight filesystem, streaming I/O & Track 1 helpers shared across AmberIndex packages."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+
+DEFAULT_COPY_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB tape-friendly sequential streaming buffer
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +41,30 @@ def get_filesystem_usage(path: str | Path) -> DiskUsage:
     return DiskUsage(total_bytes=total, used_bytes=used, free_bytes=free)
 
 
+def copy_and_hash(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    chunk_size: int = DEFAULT_COPY_CHUNK_BYTES,
+) -> tuple[str, int]:
+    """Copy `src` -> `dst` sequentially in one pass while computing SHA-256 (zero double-read).
+
+    Uses an 8 MiB default buffer to maximize LTO-9 LTFS / HDD sequential throughput and avoid
+    tape drive shoe-shining while eliminating a second full read of staging media.
+    """
+    src_path = Path(src)
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    total = 0
+    with src_path.open("rb") as in_fh, dst_path.open("wb") as out_fh:
+        while chunk := in_fh.read(chunk_size):
+            out_fh.write(chunk)
+            digest.update(chunk)
+            total += len(chunk)
+    return digest.hexdigest(), total
+
+
 @dataclass(frozen=True, slots=True)
 class BaculaUncopiedSummary:
     """Read-only summary of uncopied Bareos/Bacula DiskPool backup jobs."""
@@ -44,8 +74,55 @@ class BaculaUncopiedSummary:
     oldest_job_age_days: float = 0.0
 
 
+def query_bareos_uncopied_jobs(
+    catalog_dsn: str,
+    *,
+    disk_pool: str | None = None,
+) -> BaculaUncopiedSummary:
+    """Query Bareos/Bacula PostgreSQL Catalog strictly read-only for uncopied DiskPool jobs."""
+    with psycopg.connect(
+        catalog_dsn,
+        row_factory=dict_row,
+        options="-c default_transaction_read_only=on",
+    ) as conn:
+        conn.read_only = True
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS job_count,
+                    COALESCE(SUM(j.jobbytes), 0) AS total_bytes,
+                    EXTRACT(EPOCH FROM (now() - MIN(j.endtime))) / 86400.0 AS oldest_age_days
+                FROM job j
+                JOIN pool p ON p.poolid = j.poolid
+                WHERE j.type = 'B'
+                  AND j.jobstatus IN ('T', 'W')
+                  AND (%(disk_pool)s::text IS NULL OR p.name = %(disk_pool)s)
+                  AND j.jobid NOT IN (
+                      SELECT priorjobid FROM job WHERE priorjobid IS NOT NULL AND priorjobid > 0
+                  )
+                """,
+                {"disk_pool": disk_pool},
+            )
+            row = cur.fetchone()
+            if not row:
+                return BaculaUncopiedSummary()
+            return BaculaUncopiedSummary(
+                job_count=int(row["job_count"] or 0),
+                total_bytes=int(row["total_bytes"] or 0),
+                oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
+            )
+
+
+query_bacula_uncopied_jobs = query_bareos_uncopied_jobs
+
+
 __all__ = [
+    "DEFAULT_COPY_CHUNK_BYTES",
     "BaculaUncopiedSummary",
     "DiskUsage",
+    "copy_and_hash",
     "get_filesystem_usage",
+    "query_bacula_uncopied_jobs",
+    "query_bareos_uncopied_jobs",
 ]

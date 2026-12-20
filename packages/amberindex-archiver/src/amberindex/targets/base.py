@@ -8,7 +8,6 @@ tapes, offline USB/SATA cold disks, and future S3/object targets share one verif
 from __future__ import annotations
 
 import os
-import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from amberindex.catalog import CatalogStore
+from amberindex.fs_utils import copy_and_hash
 from amberindex.packer import validate_safe_batch_id
 from amberindex.policy import normalize_rel_path
 from amberindex.scanner import compute_sha256
@@ -76,6 +76,7 @@ def write_and_verify_batch_to_directory(
     target_mountpoint: Path,
     config: AmberindexConfig | None = None,
     readonly_roots: Sequence[tuple[str, Path]] = (),
+    verified_hashes_out: dict[str, str] | None = None,
 ) -> int:
     """Sequentially copy a staged batch to any POSIX-mounted cold target (LTFS or HDD),
     drop OS page cache, readback-verify every SHA-256, cross-check against catalog locations,
@@ -134,15 +135,14 @@ def write_and_verify_batch_to_directory(
                     )
                 files_to_copy.append((src, dst_candidate, target_rel))
 
-    # 1. Sequential stream write to cold target
+    # 1. Single-pass 8 MiB stream write + source SHA-256 to cold target (zero double read!)
     written_bytes = 0
     expected_hashes: list[tuple[Path, str, str]] = []
     for src, dst, target_rel in files_to_copy:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        expected_sha = compute_sha256(src)
-        shutil.copyfile(src, dst)
+        expected_sha, copied_bytes = copy_and_hash(src, dst)
         drop_page_cache(dst)
-        written_bytes += dst.stat().st_size
+        written_bytes += copied_bytes
         expected_hashes.append((dst, expected_sha, target_rel))
 
     # 2. Post-write readback SHA-256 verification directly from mounted cold target
@@ -155,6 +155,9 @@ def write_and_verify_batch_to_directory(
                 f"expected={expected_sha}, got={actual_sha}"
             )
         verified_sha_by_rel[target_rel] = actual_sha
+
+    if verified_hashes_out is not None:
+        verified_hashes_out.update(verified_sha_by_rel)
 
     # 3. Cross-check EVERY catalog location in `staging_locs` against verified physical files
     for loc in staging_locs:
@@ -174,9 +177,11 @@ def write_and_verify_batch_to_directory(
 
     # 4. Record verified cold locations in PostgreSQL SoT (preserving tar data_offset!)
     verified_ts = datetime.now(UTC)
+    projector_shas: set[str] = set()
     for loc in staging_locs:
+        sha = str(loc["sha256"])
         store.upsert_location(
-            sha256=str(loc["sha256"]),
+            sha256=sha,
             volume_id=volume_id,
             container_path=str(loc["container_path"] or ""),
             rel_path=str(loc["rel_path"]),
@@ -188,7 +193,12 @@ def write_and_verify_batch_to_directory(
             verified_at=verified_ts,
             state="active",
         )
-        store.enqueue_job(sha256=str(loc["sha256"]), stage=3, plugin_name="projector")
+        projector_shas.add(sha)
+
+    if projector_shas:
+        store.enqueue_jobs_batch(
+            [(sha, 3, "projector") for sha in sorted(projector_shas)]
+        )
 
     store.record_batch_copy_verified(
         batch_id=batch_id,

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import importlib.util
 import re
+import sys
 import threading
 from collections.abc import Sequence
 from typing import Any
@@ -21,23 +24,45 @@ _PRESIDIO_CACHE_LOCK = threading.Lock()
 _PRESIDIO_ENGINE_CACHE: dict[tuple[tuple[str, str], ...], tuple[Any, Any, tuple[str, ...]]] = {}
 
 
-def presidio_packages_installed() -> bool:
+def _module_available(name: str) -> bool:
+    """Check package availability via import metadata WITHOUT importing heavy ML/NLP libraries."""
+    if name in sys.modules:
+        return sys.modules[name] is not None
     try:
-        import presidio_analyzer  # noqa: F401
-        import presidio_anonymizer  # noqa: F401
-        import spacy  # noqa: F401
-
-        return True
-    except ImportError:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
         return False
 
 
+def _spacy_model_installed(model: str) -> bool:
+    """Check if a spaCy model wheel is installed WITHOUT importing `spacy` or `numpy`."""
+    if not model:
+        return False
+    if _module_available(model):
+        return True
+    for dist_name in (model, model.replace("_", "-"), model.replace("-", "_")):
+        try:
+            importlib.metadata.distribution(dist_name)
+            return True
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return False
+
+
+def presidio_packages_installed() -> bool:
+    """Zero-import check for Presidio + spaCy presence (avoids ~105 MB idle RAM bloat)."""
+    return (
+        _module_available("presidio_analyzer")
+        and _module_available("presidio_anonymizer")
+        and _module_available("spacy")
+    )
+
+
 def available_spacy_models(spacy_models: dict[str, str]) -> dict[str, bool]:
-    try:
-        import spacy.util
-    except ImportError:
+    """Zero-import check for installed spaCy model packages."""
+    if not _module_available("spacy"):
         return {lang: False for lang in spacy_models}
-    return {lang: bool(spacy.util.is_package(model)) for lang, model in spacy_models.items()}
+    return {lang: _spacy_model_installed(model) for lang, model in spacy_models.items()}
 
 
 def _get_or_create_presidio_engines(

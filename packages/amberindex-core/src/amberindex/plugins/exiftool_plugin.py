@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -69,8 +70,9 @@ class ExifToolPlugin:
         self._metadata_runner = metadata_runner
         self._executable = executable
         self._et_helper: Any = None
+        self._lock = threading.Lock()
 
-    def _get_helper(self) -> Any:
+    def _get_helper_unlocked(self) -> Any:
         if self._et_helper is None:
             import exiftool  # type: ignore[import-untyped]
 
@@ -83,19 +85,29 @@ class ExifToolPlugin:
         return self._et_helper
 
     def close(self) -> None:
-        if self._et_helper is not None:
-            with contextlib.suppress(Exception):
-                self._et_helper.terminate()
-            self._et_helper = None
+        with self._lock:
+            if self._et_helper is not None:
+                with contextlib.suppress(Exception):
+                    self._et_helper.terminate()
+                self._et_helper = None
 
     def _read_metadata(self, path: Path) -> dict[str, Any]:
         resolved = path.resolve()
         if self._metadata_runner is not None:
             return dict(self._metadata_runner(resolved))
-        helper = self._get_helper()
-        # Pass resolved absolute path so filenames starting with '-' cannot act as CLI flags
-        results = helper.get_metadata([str(resolved)])
-        return dict(results[0]) if results else {}
+        # Serialize access to the persistent `-stay_open` Perl pipe across worker threads
+        with self._lock:
+            helper = self._get_helper_unlocked()
+            try:
+                # Pass resolved absolute path so filenames starting with '-' cannot act as flags
+                results = helper.get_metadata([str(resolved)])
+            except Exception:
+                # Restart broken persistent ExifTool subprocess cleanly on next attempt
+                with contextlib.suppress(Exception):
+                    helper.terminate()
+                self._et_helper = None
+                raise
+            return dict(results[0]) if results else {}
 
     def run(self, ctx: ExtractionContext) -> ExtractionResult:
         decision = ctx.policy.evaluate_endpoint(
