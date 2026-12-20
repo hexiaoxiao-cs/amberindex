@@ -794,6 +794,18 @@ pre.text-box {
   border: 1px solid rgba(168, 85, 247, 0.36);
 }
 
+.pill-indigo {
+  background: rgba(99, 102, 241, 0.18);
+  color: #c7d2fe;
+  border: 1px solid rgba(99, 102, 241, 0.42);
+}
+
+.pill-teal {
+  background: rgba(20, 184, 166, 0.16);
+  color: #99f6e4;
+  border: 1px solid rgba(20, 184, 166, 0.38);
+}
+
 .where-grid {
   display: flex;
   flex-direction: column;

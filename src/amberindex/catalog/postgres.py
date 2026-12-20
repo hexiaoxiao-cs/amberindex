@@ -766,4 +766,137 @@ class PostgresCatalogStore:
             "object_relations": relations,
         }
 
+    # --- High-Performance Bulk & Aggregate Queries ---
+    def get_stat_cache_map(self, volume_id: str) -> dict[str, dict[str, Any]]:
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT volume_id, rel_path, inode, size_bytes, mtime_ns, sha256, last_seen_at
+                FROM stat_cache
+                WHERE volume_id = %s
+                """,
+                (volume_id,),
+            )
+            return {str(r["rel_path"]): dict(r) for r in cur.fetchall()}
+
+    def get_volume_file_counts(self) -> dict[str, int]:
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT volume_id, COUNT(*) AS cnt
+                FROM locations
+                WHERE state = 'active'
+                GROUP BY volume_id
+                """
+            )
+            return {str(r["volume_id"]): int(r["cnt"]) for r in cur.fetchall()}
+
+    def get_volume_cold_coverage(self, volume_id: str) -> tuple[int, int, int, int]:
+        """Single-query SQL aggregation for `(total_tracked, dual, single, hot_only)`."""
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                WITH vol_shas AS (
+                    SELECT DISTINCT sha256
+                    FROM locations
+                    WHERE volume_id = %s AND state = 'active'
+                ),
+                cold_counts AS (
+                    SELECT l.sha256, COUNT(DISTINCT l.volume_id) AS cold_copies
+                    FROM locations l
+                    JOIN volumes v ON v.volume_id = l.volume_id
+                    WHERE l.sha256 IN (SELECT sha256 FROM vol_shas)
+                      AND l.state = 'active'
+                      AND l.verified_at IS NOT NULL
+                      AND v.tier = 'cold'
+                      AND v.driver NOT IN ('bareos', 'bacula')
+                    GROUP BY l.sha256
+                )
+                SELECT
+                    COUNT(*) AS total_tracked,
+                    COUNT(*) FILTER (WHERE COALESCE(c.cold_copies, 0) >= 2) AS dual_verified,
+                    COUNT(*) FILTER (WHERE COALESCE(c.cold_copies, 0) = 1) AS single_verified,
+                    COUNT(*) FILTER (WHERE COALESCE(c.cold_copies, 0) = 0) AS hot_only
+                FROM vol_shas vs
+                LEFT JOIN cold_counts c ON c.sha256 = vs.sha256
+                """,
+                (volume_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return (0, 0, 0, 0)
+            return (
+                int(row["total_tracked"] or 0),
+                int(row["dual_verified"] or 0),
+                int(row["single_verified"] or 0),
+                int(row["hot_only"] or 0),
+            )
+
+    def get_objects_bulk(self, sha256s: Sequence[str]) -> dict[str, dict[str, Any]]:
+        unique = list({str(s) for s in sha256s})
+        if not unique:
+            return {}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM objects WHERE sha256 = ANY(%s)", (unique,))
+            return {str(r["sha256"]): dict(r) for r in cur.fetchall()}
+
+    def list_locations_for_sha256s(
+        self, sha256s: Sequence[str], *, active_only: bool = True
+    ) -> dict[str, list[dict[str, Any]]]:
+        unique = list({str(s) for s in sha256s})
+        if not unique:
+            return {}
+        sql = "SELECT * FROM locations WHERE sha256 = ANY(%s)"
+        if active_only:
+            sql += " AND state = 'active'"
+        sql += (
+            " ORDER BY sha256 ASC, volume_id ASC, container_path ASC, "
+            "data_offset ASC NULLS FIRST, rel_path ASC"
+        )
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in unique}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, (unique,))
+            for r in cur.fetchall():
+                grouped[str(r["sha256"])].append(dict(r))
+        return grouped
+
+    def list_artifacts_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        unique = list({str(s) for s in sha256s})
+        if not unique:
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in unique}
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM artifacts WHERE sha256 = ANY(%s) ORDER BY artifact_type ASC",
+                (unique,),
+            )
+            for r in cur.fetchall():
+                grouped[str(r["sha256"])].append(dict(r))
+        return grouped
+
+    def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]:
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    l.sha256,
+                    o.size_bytes,
+                    o.privacy_tier,
+                    l.rel_path,
+                    l.volume_id,
+                    l.verified_at,
+                    v.driver,
+                    v.tier,
+                    v.meta AS vol_meta
+                FROM locations l
+                JOIN objects o ON o.sha256 = l.sha256
+                JOIN volumes v ON v.volume_id = l.volume_id
+                WHERE l.state = 'active'
+                ORDER BY l.sha256 ASC, l.volume_id ASC
+                """
+            )
+            return [dict(r) for r in cur.fetchall()]
+
 

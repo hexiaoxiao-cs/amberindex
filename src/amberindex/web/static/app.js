@@ -213,10 +213,22 @@
               </div>`;
           }
 
-          const wtf = hit.where_to_find || { online_nas: [], cold_archive: [], bareos_backups: [] };
+          const wtf = hit.where_to_find || {
+            online_nas: [],
+            optical_worm: [],
+            offsite_nas: [],
+            cold_archive: [],
+            bareos_backups: [],
+          };
           const whereBadges = [
             ...(wtf.online_nas || []).map(
               (n) => `<span class="pill pill-ok" title="${escapeHtml(n.rel_path)}">NAS · ${escapeHtml(n.label || n.volume_id)}</span>`
+            ),
+            ...(wtf.optical_worm || []).map(
+              (o) => `<span class="pill pill-indigo">Blu-ray · ${escapeHtml(o.volume_id)}</span>`
+            ),
+            ...(wtf.offsite_nas || []).map(
+              (r) => `<span class="pill pill-teal">Offsite · ${escapeHtml(r.volume_id)} (${escapeHtml(r.geo_zone)})</span>`
             ),
             ...(wtf.cold_archive || []).map(
               (c) => `<span class="pill pill-sky">${escapeHtml(c.driver === "disk" ? "Disk" : "LTFS")} · ${escapeHtml(c.volume_id)}</span>`
@@ -337,7 +349,13 @@
       }
 
       // Universal Search "Where To Find It" summary card
-      const wtf = data.where_to_find || { online_nas: [], cold_archive: [], bareos_backups: [] };
+      const wtf = data.where_to_find || {
+        online_nas: [],
+        optical_worm: [],
+        offsite_nas: [],
+        cold_archive: [],
+        bareos_backups: [],
+      };
       const whereCards = [];
       if ((wtf.online_nas || []).length) {
         whereCards.push(
@@ -346,6 +364,30 @@
               .map(
                 (n) =>
                   `<div class="where-item"><strong>${escapeHtml(n.label || n.volume_id)}</strong> <span class="mono small muted">${escapeHtml(n.rel_path)}</span></div>`
+              )
+              .join("") +
+            `</div>`
+        );
+      }
+      if ((wtf.optical_worm || []).length) {
+        whereCards.push(
+          `<div class="where-group"><span class="pill pill-indigo">Blu-ray WORM Disc (Optical)</span>` +
+            wtf.optical_worm
+              .map(
+                (o) =>
+                  `<div class="where-item"><strong>${escapeHtml(o.volume_id)}</strong> (${escapeHtml(o.media_profile)} · ${escapeHtml(o.geo_zone)}) <span class="mono small muted">${escapeHtml(o.rel_path)}</span></div>`
+              )
+              .join("") +
+            `</div>`
+        );
+      }
+      if ((wtf.offsite_nas || []).length) {
+        whereCards.push(
+          `<div class="where-group"><span class="pill pill-teal">Offsite Remote NAS</span>` +
+            wtf.offsite_nas
+              .map(
+                (r) =>
+                  `<div class="where-item"><strong>${escapeHtml(r.label || r.volume_id)}</strong> (${escapeHtml(r.geo_zone)}${r.encrypted ? " · E2E encrypted" : ""}) <span class="mono small muted">${escapeHtml(r.rel_path)}</span></div>`
               )
               .join("") +
             `</div>`
@@ -557,9 +599,53 @@
           </table>
         </div>`;
 
-      await loadImmichStatus();
+      await Promise.all([loadCompliance(), loadImmichStatus()]);
     } catch (err) {
       showToast(`Dashboard error: ${err.message}`);
+    }
+  }
+
+  async function loadCompliance() {
+    const el = document.getElementById("compliance-panel");
+    const badge = document.getElementById("compliance-badge");
+    if (!el) return;
+    try {
+      const c = await apiFetch("/api/compliance");
+      if (badge) {
+        badge.className = `pill ${c.non_compliant_objects === 0 ? "pill-ok" : "pill-amber"}`;
+        badge.textContent = `${c.compliant_objects}/${c.total_objects} (${c.compliance_percent}%)`;
+      }
+      const mediaPills = Object.entries(c.by_media_class || {})
+        .map(([k, v]) => `<span class="pill pill-sky">${escapeHtml(k)}: ${v}</span>`)
+        .join("");
+      const geoPills = Object.entries(c.by_geo_zone || {})
+        .map(([k, v]) => `<span class="pill pill-teal">geo:${escapeHtml(k)}: ${v}</span>`)
+        .join("");
+      const rows = (c.profiles || [])
+        .map((p) => {
+          const gaps = [
+            ...Object.entries(p.missing_by_media_class || {}).map(([m, n]) => `missing ${m}: ${n}`),
+            ...Object.entries(p.missing_by_geo_zone || {}).map(([g, n]) => `missing geo:${g}: ${n}`),
+          ];
+          return `
+            <tr>
+              <td><strong>${escapeHtml(p.name)}</strong><br><span class="small muted">${escapeHtml(p.description || "")}</span></td>
+              <td>${p.total_objects} (${escapeHtml(formatBytes(p.total_bytes))})</td>
+              <td><span class="pill ${p.non_compliant_objects === 0 ? "pill-ok" : "pill-amber"}">${p.compliant_objects}/${p.total_objects} (${p.compliance_percent}%)</span></td>
+              <td class="small">${gaps.length ? escapeHtml(gaps.join(" · ")) : '<span class="pill pill-ok">All requirements met</span>'}</td>
+            </tr>`;
+        })
+        .join("");
+      el.innerHTML = `
+        ${mediaPills || geoPills ? `<div class="badge-row" style="margin-bottom:10px;">${mediaPills}${geoPills}</div>` : ""}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Protection Profile</th><th>Objects</th><th>Compliance</th><th>Actionable Gaps</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="4" class="muted">No objects cataloged yet.</td></tr>'}</tbody>
+          </table>
+        </div>`;
+    } catch (err) {
+      el.innerHTML = `<div class="muted small">Compliance unavailable: ${escapeHtml(err.message)}</div>`;
     }
   }
 

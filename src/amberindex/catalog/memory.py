@@ -40,7 +40,16 @@ class InMemoryCatalogStore:
         encryption_kad: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if driver not in {"posix", "ltfs", "bacula", "bareos", "disk", "s3"}:
+        if driver not in {
+            "posix",
+            "ltfs",
+            "bacula",
+            "bareos",
+            "disk",
+            "optical",
+            "remote_nas",
+            "s3",
+        }:
             raise ValueError(f"Invalid driver: {driver}")
         if tier not in {"hot", "staging", "cold"}:
             raise ValueError(f"Invalid tier: {tier}")
@@ -710,3 +719,102 @@ class InMemoryCatalogStore:
             "enrichments": enrs,
             "object_relations": rels,
         }
+
+    # --- High-Performance Bulk & Aggregate Queries ---
+    def get_stat_cache_map(self, volume_id: str) -> dict[str, dict[str, Any]]:
+        return {
+            rel: dict(row)
+            for (vid, rel), row in self.stat_cache.items()
+            if vid == volume_id
+        }
+
+    def get_volume_file_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for loc in self.locations.values():
+            if loc["state"] == "active":
+                vid = str(loc["volume_id"])
+                counts[vid] = counts.get(vid, 0) + 1
+        return counts
+
+    def get_volume_cold_coverage(self, volume_id: str) -> tuple[int, int, int, int]:
+        unique_shas = {
+            str(loc["sha256"])
+            for loc in self.locations.values()
+            if loc["volume_id"] == volume_id and loc["state"] == "active"
+        }
+        if not unique_shas:
+            return (0, 0, 0, 0)
+        cold_by_sha: dict[str, set[str]] = {s: set() for s in unique_shas}
+        for loc in self.locations.values():
+            sha = str(loc["sha256"])
+            if sha not in cold_by_sha or loc["state"] != "active" or loc["verified_at"] is None:
+                continue
+            vol = self.volumes.get(str(loc["volume_id"]))
+            if (
+                vol is not None
+                and vol["tier"] == "cold"
+                and vol.get("driver") not in {"bareos", "bacula"}
+            ):
+                cold_by_sha[sha].add(str(loc["volume_id"]))
+        dual = sum(1 for vols in cold_by_sha.values() if len(vols) >= 2)
+        single = sum(1 for vols in cold_by_sha.values() if len(vols) == 1)
+        hot_only = sum(1 for vols in cold_by_sha.values() if len(vols) == 0)
+        return (len(unique_shas), dual, single, hot_only)
+
+    def get_objects_bulk(self, sha256s: Sequence[str]) -> dict[str, dict[str, Any]]:
+        return {
+            str(s): dict(self.objects[str(s)])
+            for s in sha256s
+            if str(s) in self.objects
+        }
+
+    def list_locations_for_sha256s(
+        self, sha256s: Sequence[str], *, active_only: bool = True
+    ) -> dict[str, list[dict[str, Any]]]:
+        wanted = {str(s) for s in sha256s}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in wanted}
+        for loc in self.locations.values():
+            sha = str(loc["sha256"])
+            if sha in wanted and (not active_only or loc["state"] == "active"):
+                grouped[sha].append(dict(loc))
+        for sha in grouped:
+            grouped[sha].sort(key=self._loc_sort_key)
+        return grouped
+
+    def list_artifacts_for_sha256s(
+        self, sha256s: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        wanted = {str(s) for s in sha256s}
+        grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in wanted}
+        for (sha, _atype), row in self.artifacts.items():
+            if sha in wanted:
+                grouped[sha].append(dict(row))
+        for sha in grouped:
+            grouped[sha].sort(key=lambda a: str(a["artifact_type"]))
+        return grouped
+
+    def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for loc in self.locations.values():
+            if loc["state"] != "active":
+                continue
+            sha = str(loc["sha256"])
+            obj = self.objects.get(sha)
+            vol = self.volumes.get(str(loc["volume_id"]))
+            if obj is None or vol is None:
+                continue
+            out.append(
+                {
+                    "sha256": sha,
+                    "size_bytes": int(obj["size_bytes"]),
+                    "privacy_tier": int(obj["privacy_tier"]),
+                    "rel_path": str(loc["rel_path"]),
+                    "volume_id": str(loc["volume_id"]),
+                    "verified_at": loc.get("verified_at"),
+                    "driver": str(vol["driver"]),
+                    "tier": str(vol["tier"]),
+                    "vol_meta": dict(vol.get("meta") or {}),
+                }
+            )
+        out.sort(key=lambda r: (r["sha256"], r["volume_id"]))
+        return out

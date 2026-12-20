@@ -71,12 +71,29 @@ class Tier2AllowlistConfig(BaseModel):
     max_file_size_mb_for_tika: int = Field(default=200, ge=0)
 
 
+class ProtectionProfileConfig(BaseModel):
+    """3-2-1-1-0 durability & multi-media placement profile matched by path globs."""
+
+    name: str
+    description: str = ""
+    # Empty path_globs acts as the catch-all fallback profile.
+    path_globs: list[str] = Field(default_factory=list)
+    min_verified_copies: int = Field(default=2, ge=1)
+    min_cold_copies: int = Field(default=1, ge=0)
+    min_distinct_media_classes: int = Field(default=1, ge=1)
+    # e.g. ["optical_worm"] (Blu-ray BD-R/M-DISC), ["tape_ltfs"], ["nas_offsite"]
+    required_media_classes: list[str] = Field(default_factory=list)
+    # e.g. ["offsite_cn"], ["offsite_vault"]
+    required_geo_zones: list[str] = Field(default_factory=list)
+
+
 class PolicyConfig(BaseModel):
-    """Pydantic schema for `policy.yaml` enforcing Default-Deny."""
+    """Pydantic schema for `policy.yaml` enforcing Default-Deny + Protection Profiles."""
 
     default_tier: int = Field(default=PrivacyTier.TIER1_METADATA_ONLY)
     tier0_blacklist: Tier0BlacklistConfig = Field(default_factory=Tier0BlacklistConfig)
     tier2_ai_allowlist: Tier2AllowlistConfig = Field(default_factory=Tier2AllowlistConfig)
+    protection_profiles: list[ProtectionProfileConfig] = Field(default_factory=list)
 
     @field_validator("default_tier")
     @classmethod
@@ -306,6 +323,40 @@ class PrivacyPolicy:
             for prefix in config.tier2_ai_allowlist.exclude_mime_prefixes
             if prefix.strip()
         )
+        self._protection_rules: tuple[
+            tuple[ProtectionProfileConfig, tuple[_CompiledRule, ...]], ...
+        ] = tuple(
+            (
+                prof,
+                tuple(
+                    _CompiledRule(
+                        pattern=pat,
+                        regex=compile_globstar_regex(pat, case_insensitive=True),
+                    )
+                    for pat in prof.path_globs
+                ),
+            )
+            for prof in config.protection_profiles
+        )
+
+    def match_protection_profile(
+        self, paths: str | Path | list[str] | tuple[str, ...]
+    ) -> ProtectionProfileConfig | None:
+        """Return the highest-priority `ProtectionProfileConfig` matching any path of an object."""
+        if not self._protection_rules:
+            return None
+        path_list = [paths] if isinstance(paths, (str, Path)) else list(paths)
+        norm_paths = [normalize_rel_path(p) for p in path_list if str(p)]
+        fallback: ProtectionProfileConfig | None = None
+        for prof, compiled_rules in self._protection_rules:
+            if not compiled_rules:
+                if fallback is None:
+                    fallback = prof
+                continue
+            for norm in norm_paths:
+                if any(rule.regex.match(norm) for rule in compiled_rules):
+                    return prof
+        return fallback
 
     @classmethod
     def from_yaml_file(cls, path: str | Path) -> PrivacyPolicy:

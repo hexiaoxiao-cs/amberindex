@@ -14,6 +14,7 @@ from rich.table import Table
 
 from amberindex.bareos_sync import BareosCatalogSyncer
 from amberindex.catalog import CatalogStore, PostgresCatalogStore
+from amberindex.compliance import ComplianceEvaluator
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
 from amberindex.desensitize import get_desensitizer_status
@@ -35,7 +36,7 @@ from amberindex.tape.watermark import (
     WatermarkMonitor,
     query_bareos_uncopied_jobs,
 )
-from amberindex.targets import RemovableDiskTarget
+from amberindex.targets import OpticalDiscTarget, RemoteNasTarget, RemovableDiskTarget
 
 app = typer.Typer(
     name="amberctl",
@@ -58,6 +59,12 @@ target_app = typer.Typer(
 bareos_app = typer.Typer(
     help="Strictly read-only Bareos catalog file-hash -> physical tape volume sync."
 )
+optical_app = typer.Typer(
+    help="Blu-ray / M-DISC WORM optical disc bin-packing, PAR2/UDF ISO build & verification."
+)
+remote_app = typer.Typer(
+    help="Offsite / China remote NAS read-only hashsum verification & rclone policy sync."
+)
 
 app.add_typer(tape_app, name="tape")
 app.add_typer(policy_app, name="policy")
@@ -65,6 +72,8 @@ app.add_typer(immich_app, name="immich")
 app.add_typer(source_app, name="source")
 app.add_typer(target_app, name="target")
 app.add_typer(bareos_app, name="bareos")
+app.add_typer(optical_app, name="optical")
+app.add_typer(remote_app, name="remote")
 
 console = Console()
 
@@ -982,6 +991,220 @@ def target_flush_disk(
             f"[green]Flushed {len(res.batches_written)} batch(es) to {res.volume_id}[/green] "
             f"(slot={res.copy_slot}, written={_format_bytes(res.bytes_written)}, "
             f"evicted={', '.join(res.evicted_batches) or 'none'})"
+        )
+
+
+@app.command()
+def compliance(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Evaluate 3-2-1-1-0 Protection Profiles across NAS, Blu-ray, Offsite NAS, LTO & Bareos."""
+    with _get_runtime(config) as rt:
+        report = ComplianceEvaluator(rt.store, rt.policy).evaluate()
+        console.print(
+            f"[bold]Overall 3-2-1-1-0 Compliance:[/bold] "
+            f"{report.compliant_objects}/{report.total_objects} "
+            f"({report.compliance_percent:.1f}%)"
+        )
+        tbl = Table(title="Protection Profiles Gap Radar")
+        tbl.add_column("Profile")
+        tbl.add_column("Objects", justify="right")
+        tbl.add_column("Size", justify="right")
+        tbl.add_column("Compliant", justify="right")
+        tbl.add_column("Missing Media / Geo")
+        for p in report.profiles:
+            gaps: list[str] = []
+            for m, cnt in sorted(p.missing_by_media_class.items()):
+                gaps.append(f"{m}:{cnt}")
+            for g, cnt in sorted(p.missing_by_geo_zone.items()):
+                gaps.append(f"geo:{g}:{cnt}")
+            tbl.add_row(
+                p.name,
+                str(p.total_objects),
+                _format_bytes(p.total_bytes),
+                f"{p.compliant_objects}/{p.total_objects} ({p.compliance_percent:.1f}%)",
+                ", ".join(gaps) or "[green]OK[/green]",
+            )
+        console.print(tbl)
+
+
+@optical_app.command("plan")
+def optical_plan(
+    volume_id: Annotated[str, typer.Argument(help="Optical disc label, e.g. BD-001")],
+    media: Annotated[
+        str, typer.Option("--media", help="bdr-25g|mdisc-25g|bdr-50g|bdxl-100g|mdisc-100g")
+    ] = "bdr-25g",
+    par2_percent: Annotated[
+        int, typer.Option("--par2", help="PAR2 Reed-Solomon redundancy percent")
+    ] = 10,
+    profile: Annotated[
+        str | None, typer.Option("--profile", help="Restrict to a Protection Profile name")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Bin-pack online files missing an `optical_worm` Blu-ray copy into a disc plan."""
+    with _get_runtime(config) as rt:
+        target = OpticalDiscTarget(
+            store=rt.store, config=rt.config, policy=rt.policy, volume_roots=rt.volume_roots
+        )
+        plan = target.plan_disc(
+            volume_id=volume_id,
+            media_profile=media,
+            par2_redundancy_percent=par2_percent,
+            profile_filter=profile,
+        )
+        console.print(
+            f"[bold]Optical Plan {plan.volume_id}[/bold] "
+            f"({plan.media_profile}, PAR2 {par2_percent}%): "
+            f"{len(plan.files)} file(s), {_format_bytes(plan.planned_bytes)} / "
+            f"{_format_bytes(plan.usable_data_budget_bytes)} ({plan.fill_percent:.1f}% full)"
+        )
+
+
+@optical_app.command("build")
+def optical_build(
+    volume_id: Annotated[str, typer.Argument(help="Optical disc label, e.g. BD-001")],
+    out_iso: Annotated[
+        Path | None, typer.Option("--out-iso", help="Output UDF 2.50 ISO path")
+    ] = None,
+    media: Annotated[str, typer.Option("--media")] = "bdr-25g",
+    par2_percent: Annotated[int, typer.Option("--par2")] = 10,
+    geo_zone: Annotated[str, typer.Option("--geo-zone")] = "home",
+    no_par2: Annotated[bool, typer.Option("--no-par2")] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Stage planned Blu-ray files read-only, generate PAR2 + manifest & master UDF 2.50 ISO."""
+    with _get_runtime(config) as rt:
+        target = OpticalDiscTarget(
+            store=rt.store, config=rt.config, policy=rt.policy, volume_roots=rt.volume_roots
+        )
+        plan = target.plan_disc(
+            volume_id=volume_id, media_profile=media, par2_redundancy_percent=par2_percent
+        )
+        work_dir = rt.config.paths.staging_root / "optical_work"
+        res = target.build_iso(
+            plan,
+            work_dir=work_dir,
+            output_iso=out_iso,
+            generate_par2=not no_par2,
+            geo_zone=geo_zone,
+        )
+        console.print(
+            f"[green]Built optical disc {res.volume_id}:[/green] files={res.files_copied} "
+            f"bytes={_format_bytes(res.total_bytes)} par2={res.par2_generated} "
+            f"iso={res.iso_path or '(tree only)'}"
+        )
+
+
+@optical_app.command("verify")
+def optical_verify(
+    volume_id: Annotated[str, typer.Argument(help="Optical disc label, e.g. BD-001")],
+    mount: Annotated[Path, typer.Option("--mount", help="Mounted burned Blu-ray path")],
+    geo_zone: Annotated[str | None, typer.Option("--geo-zone")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read back and SHA-256 verify a burned Blu-ray disc, then seal it as WORM in PostgreSQL."""
+    with _get_runtime(config) as rt:
+        target = OpticalDiscTarget(
+            store=rt.store, config=rt.config, policy=rt.policy, volume_roots=rt.volume_roots
+        )
+        res = target.verify_burned_disc(
+            volume_id=volume_id, mountpoint=mount, geo_zone=geo_zone
+        )
+        console.print(
+            f"[green]Verified & SEALED WORM disc {res.volume_id}[/green] "
+            f"(geo={res.geo_zone}): {res.verified_files} file(s), "
+            f"{_format_bytes(res.total_bytes)}"
+        )
+
+
+@remote_app.command("list")
+def remote_list(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """List configured offsite / China remote NAS targets."""
+    with _get_runtime(config) as rt:
+        tbl = Table(title="Configured Offsite Remote NAS Targets")
+        tbl.add_column("Volume ID")
+        tbl.add_column("Label")
+        tbl.add_column("Geo Zone")
+        tbl.add_column("Mode")
+        tbl.add_column("Remote")
+        tbl.add_column("Encrypted")
+        for rc in rt.config.remote_targets:
+            tbl.add_row(
+                rc.volume_id,
+                rc.label,
+                rc.geo_zone,
+                rc.mode,
+                rc.rclone_remote or "-",
+                "yes" if rc.encrypted_transport else "no",
+            )
+        console.print(tbl)
+
+
+@remote_app.command("verify")
+def remote_verify(
+    volume_id: Annotated[str, typer.Argument(help="Remote NAS volume_id, e.g. CN-NAS")],
+    manifest: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="Optional local SHA256SUMS file fetched from remote NAS"),
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only SHA-256 verification of files present on an offsite/China remote NAS."""
+    with _get_runtime(config) as rt:
+        matches = [r for r in rt.config.remote_targets if r.volume_id == volume_id]
+        if not matches:
+            console.print(f"[red]Unknown remote target:[/red] {volume_id}")
+            raise typer.Exit(code=1)
+        target = RemoteNasTarget(
+            remote_cfg=matches[0],
+            store=rt.store,
+            config=rt.config,
+            policy=rt.policy,
+            volume_roots=rt.volume_roots,
+        )
+        res = (
+            target.verify_manifest_text(manifest.read_text(encoding="utf-8"))
+            if manifest is not None
+            else target.verify_via_rclone_hashsum()
+        )
+        console.print(
+            f"[green]Verified remote target {res.volume_id} ({res.geo_zone}):[/green] "
+            f"matched={res.matched_objects} unmatched={res.unmatched_remote_files} "
+            f"evicted={res.evicted_vanished_locations}"
+        )
+
+
+@remote_app.command("sync")
+def remote_sync(
+    volume_id: Annotated[str, typer.Argument(help="Remote NAS volume_id, e.g. CN-NAS")],
+    source_volume: Annotated[str, typer.Option("--source-volume")] = "NAS-HOT",
+    profile: Annotated[str | None, typer.Option("--profile")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Policy-driven rclone push of files missing this target's geo_zone (requires rclone_push)."""
+    with _get_runtime(config) as rt:
+        matches = [r for r in rt.config.remote_targets if r.volume_id == volume_id]
+        if not matches:
+            console.print(f"[red]Unknown remote target:[/red] {volume_id}")
+            raise typer.Exit(code=1)
+        target = RemoteNasTarget(
+            remote_cfg=matches[0],
+            store=rt.store,
+            config=rt.config,
+            policy=rt.policy,
+            volume_roots=rt.volume_roots,
+        )
+        res = target.push_missing_files(
+            source_volume_id=source_volume, profile_filter=profile, dry_run=dry_run
+        )
+        console.print(
+            f"[green]Remote sync {res.volume_id} ({res.geo_zone}):[/green] "
+            f"selected={res.files_selected} ({_format_bytes(res.bytes_selected)}) "
+            f"blocked_tier0={res.blocked_tier0_files} skipped_offline={res.skipped_offline_files}"
         )
 
 

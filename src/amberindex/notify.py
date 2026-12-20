@@ -50,9 +50,17 @@ class NtfyNotifier:
         self._http_client = http_client
         self._timeout = timeout_seconds
         self._desensitize_remote = desensitize_remote
-        self._desensitizer = build_desensitizer(
-            custom_redact_patterns, privacy_config=privacy_config
-        )
+        self._custom_redact_patterns = tuple(custom_redact_patterns)
+        self._privacy_config = privacy_config
+        # Lazy-initialized ONLY if `config.locality == "remote"` so local CLI/workers stay light
+        self._desensitizer = None
+
+    def _get_desensitizer(self):
+        if self._desensitizer is None:
+            self._desensitizer = build_desensitizer(
+                self._custom_redact_patterns, privacy_config=self._privacy_config
+            )
+        return self._desensitizer
 
     def send(
         self,
@@ -68,9 +76,10 @@ class NtfyNotifier:
         out_message = message
         out_title = title
         if self.config.locality == "remote" and self._desensitize_remote:
-            out_message = self._desensitizer.desensitize_text(out_message)
+            desensitizer = self._get_desensitizer()
+            out_message = desensitizer.desensitize_text(out_message)
             if out_title:
-                out_title = self._desensitizer.desensitize_text(out_title)
+                out_title = desensitizer.desensitize_text(out_title)
 
         url = f"{self.config.url.rstrip('/')}/{self.config.topic.lstrip('/')}"
         # Strip CR/LF from HTTP header values to prevent header injection / httpx protocol errors

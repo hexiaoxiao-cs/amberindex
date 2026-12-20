@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from amberindex.bareos_sync import BareosCatalogSyncer
+from amberindex.compliance import ComplianceEvaluator
 from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.tape.watermark import query_bareos_uncopied_jobs
 from amberindex.web.deps import (
@@ -139,15 +140,22 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
     }
 
 
+@router.get("/api/compliance", dependencies=[Depends(require_auth)])
+def api_compliance(svc: ServicesDep) -> dict[str, Any]:
+    """Evaluate 3-2-1-1-0 Protection Profiles across NAS, Blu-ray, Offsite NAS, LTO & Bareos."""
+    return ComplianceEvaluator(svc.store, svc.policy).evaluate().to_dict(include_objects=True)
+
+
 @router.get("/api/volumes", dependencies=[Depends(require_auth)])
 def api_volumes(svc: ServicesDep) -> dict[str, Any]:
+    file_counts = svc.store.get_volume_file_counts()
     items: list[dict[str, Any]] = []
     for vol in svc.store.list_volumes():
         vid = str(vol["volume_id"])
         cap = vol.get("capacity_bytes")
         used = int(vol.get("used_bytes") or 0)
         pct = round((used / int(cap)) * 100.0, 2) if cap and int(cap) > 0 else None
-        active_locs = svc.store.list_locations_for_volume(vid, active_only=True)
+        meta = dict(vol.get("meta") or {})
         items.append(
             {
                 "volume_id": vid,
@@ -155,11 +163,14 @@ def api_volumes(svc: ServicesDep) -> dict[str, Any]:
                 "driver": str(vol["driver"]),
                 "tier": str(vol["tier"]),
                 "status": str(vol["status"]),
+                "media_class": meta.get("media_class"),
+                "geo_zone": meta.get("geo_zone"),
+                "label": meta.get("label") or vid,
                 "capacity_bytes": int(cap) if cap is not None else None,
                 "used_bytes": used,
                 "usage_percent": pct,
                 "encryption_kad": vol.get("encryption_kad"),
-                "active_files_count": len(active_locs),
+                "active_files_count": int(file_counts.get(vid, 0)),
                 "updated_at": iso_format(vol.get("updated_at")),
             }
         )

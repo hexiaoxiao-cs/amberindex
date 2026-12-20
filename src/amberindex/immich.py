@@ -145,31 +145,9 @@ class ImmichBackupManager:
 
     def _compute_coverage(self) -> ImmichCoverageStats:
         vol_id = self.config.immich.volume_id
-        active_locs = self.store.list_locations_for_volume(vol_id, active_only=True)
-        unique_shas = sorted({str(loc["sha256"]) for loc in active_locs})
-        if not unique_shas:
-            return ImmichCoverageStats()
-
-        dual = 0
-        single = 0
-        hot_only = 0
-        for sha in unique_shas:
-            cold_vols: set[str] = set()
-            for loc in self.store.list_locations_for_sha256(sha, active_only=True):
-                if loc.get("verified_at") is None:
-                    continue
-                vol = self.store.get_volume(str(loc["volume_id"]))
-                if vol is not None and vol["tier"] == "cold":
-                    cold_vols.add(str(loc["volume_id"]))
-            if len(cold_vols) >= 2:
-                dual += 1
-            elif len(cold_vols) == 1:
-                single += 1
-            else:
-                hot_only += 1
-
+        total, dual, single, hot_only = self.store.get_volume_cold_coverage(vol_id)
         return ImmichCoverageStats(
-            total_tracked_files=len(unique_shas),
+            total_tracked_files=total,
             dual_copy_verified=dual,
             single_copy_verified=single,
             hot_only_unarchived=hot_only,

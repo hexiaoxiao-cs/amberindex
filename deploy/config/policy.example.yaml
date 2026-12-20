@@ -50,3 +50,45 @@ tier2_ai_allowlist:
     - "application/octet-stream"
     - "application/x-executable"
   max_file_size_mb_for_tika: 200
+
+# 3-2-1-1-0 Multi-Media Protection Profiles (evaluated top-to-bottom; empty path_globs = fallback)
+# Media classes: nas_hot | tape_ltfs | optical_worm (Blu-ray BD-R/M-DISC) | hdd_offline | nas_offsite | bareos
+# Geo zones: home | offsite_cn | offsite_vault (or custom zone names on volume meta)
+protection_profiles:
+  - name: crown_jewels
+    description: "Irreplaceable photos, Immich originals, personal docs & notes (Blu-ray WORM + Offsite NAS)"
+    path_globs:
+      - "photos/**"
+      - "immich_archive/**"
+      - "library/**"
+      - "upload/**"
+      - "**/tax/**"
+      - "**/legal/**"
+      - "**/id_docs/**"
+      - "documents/**"
+      - "notes/**"
+    min_verified_copies: 3
+    min_cold_copies: 1
+    min_distinct_media_classes: 2
+    required_media_classes: ["optical_worm"]
+    required_geo_zones: ["offsite_cn"]
+
+  - name: bulk_cold
+    description: "Multi-TB raw videos & large projects (Dual-Copy LTO-9 LTFS / Offline Cold HDD)"
+    path_globs:
+      - "videos/**"
+      - "projects/**"
+    min_verified_copies: 2
+    min_cold_copies: 2
+    min_distinct_media_classes: 1
+    required_media_classes: []
+    required_geo_zones: []
+
+  - name: standard
+    description: "Default 2-copy protection baseline for all other tracked files"
+    path_globs: []
+    min_verified_copies: 2
+    min_cold_copies: 1
+    min_distinct_media_classes: 1
+    required_media_classes: []
+    required_geo_zones: []

@@ -101,6 +101,9 @@ worker:
   lock_timeout_seconds: 300
   batch_size: 10
   scanner_chunk_bytes: 4194304
+  scanner_hash_workers: 4
+  concurrency: 4
+  projector_batch_size: 250
 
 privacy:
   # Local processors (`locality: local`) may process sensitive (Tier 0) files on localhost/LAN.
@@ -166,6 +169,18 @@ nas_volumes: []
 #    volume_id: NAS-VOL1
 #    path: /mnt/nas_vol1
 #    label: "Synology Disk 1 (Photos)"
+
+# Optional offsite / China remote NAS targets for 3-2-1-1-0 geo-redundancy
+remote_targets: []
+#  - volume_id: CN-NAS
+#    label: "China Home Synology NAS"
+#    geo_zone: offsite_cn
+#    mode: verify_only           # 'verify_only' (safest) | 'rclone_push'
+#    rclone_remote: "cn-nas-crypt:/amberindex"
+#    encrypted_transport: true
+#    bwlimit: "4M"
+#    allow_tier0: false
+#    rclone_config_file: /etc/amberindex/rclone.conf  # chmod 0600
 
 web:
   # Bind 0.0.0.0 inside a trusted LAN/VLAN LXC, or keep 127.0.0.1 behind a reverse proxy.

@@ -15,11 +15,12 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from amberindex.catalog import CatalogStore
 from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
@@ -155,6 +156,7 @@ class Scanner:
         registry: PluginRegistry | None = None,
         config: AmberindexConfig | None = None,
         readonly_roots: Sequence[tuple[str, Path]] = (),
+        hash_workers: int = 4,
     ) -> None:
         self.store = store
         self.policy = policy
@@ -163,6 +165,7 @@ class Scanner:
         self.registry = registry
         self.config = config
         self.readonly_roots = tuple(readonly_roots)
+        self.hash_workers = max(1, int(hash_workers))
         self.stage1_plugins = (
             tuple(registry.names_for_stage(1)) if registry is not None else tuple(stage1_plugins)
         )
@@ -213,6 +216,62 @@ class Scanner:
                 enqueued += 1
         return enqueued
 
+    @staticmethod
+    def _iter_scandir_files(
+        root: Path,
+        *,
+        excluded_names: set[str],
+        allowed_top: set[str] | None,
+    ) -> Iterator[tuple[Path, str, os.stat_result]]:
+        """Fast recursive `os.scandir()` traversal avoiding redundant `stat()` syscalls."""
+
+        def _walk_dir(current: Path, rel_prefix: str, is_root: bool) -> Iterator[
+            tuple[Path, str, os.stat_result]
+        ]:
+            try:
+                entries = sorted(os.scandir(current), key=lambda e: e.name)
+            except OSError:
+                return
+            subdirs: list[tuple[Path, str]] = []
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if name in excluded_names:
+                        continue
+                    if is_root and allowed_top is not None and name not in allowed_top:
+                        continue
+                    child_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    subdirs.append((Path(entry.path), child_rel))
+                    continue
+                if is_root and allowed_top is not None:
+                    # Only traverse selected top-level directories (skip loose root files)
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                rel_path = normalize_rel_path(f"{rel_prefix}/{name}" if rel_prefix else name)
+                yield Path(entry.path), rel_path, st
+
+            for sub_path, sub_rel in subdirs:
+                yield from _walk_dir(sub_path, sub_rel, False)
+
+        yield from _walk_dir(root, "", True)
+
+    def _hash_one_file(self, full_path: Path) -> tuple[str, str]:
+        """Compute streaming SHA-256 + MIME type (releases Python GIL during I/O & OpenSSL)."""
+        sha256 = compute_sha256(full_path, chunk_size=self.chunk_size)
+        mime_type = detect_mime_type(full_path)
+        return sha256, mime_type
+
     def scan_volume(
         self,
         *,
@@ -226,7 +285,14 @@ class Scanner:
         empty_mount_guard_threshold: int = 10,
         allow_empty_wipe: bool = False,
     ) -> ScanStats:
-        """Walk `root_dir`, update `objects`/`locations`/`stat_cache`, and enqueue Stage 1 jobs."""
+        """Walk `root_dir`, update `objects`/`locations`/`stat_cache`, and enqueue Stage 1 jobs.
+
+        Performance-tuned for large NAS mounts:
+        - Preloads the volume's entire `stat_cache` and known object tiers in 2 bulk SQL queries
+          so unchanged cache-hit files execute ZERO per-file SQL queries.
+        - Uses recursive `os.scandir()` to avoid duplicate `stat()` calls over NFS/SMB.
+        - Hashes new/modified files concurrently via `ThreadPoolExecutor` (GIL-free OpenSSL C).
+        """
         if tier == "cold":
             raise ValueError(
                 "Invariant 2 violation: Scanner MUST NOT scan cold/LTFS tape volumes. "
@@ -255,49 +321,45 @@ class Scanner:
             )
 
         stats = ScanStats(volume_id=volume_id)
-        previous_paths = self.store.list_stat_cache_paths(volume_id)
+        stat_cache_map = self.store.get_stat_cache_map(volume_id)
+        previous_paths = set(stat_cache_map.keys())
+        cached_objects = self.store.get_objects_bulk(
+            list({str(row["sha256"]) for row in stat_cache_map.values()})
+        )
+
         seen_paths: set[str] = set()
         excluded_names = {"_catalog", *exclude_dir_names}
         allowed_top = set(include_top_dirs) if include_top_dirs is not None else None
         purge_existing = not self.allow_sensitive_on_local
+        to_hash: list[tuple[Path, str, os.stat_result, dict[str, Any] | None]] = []
 
-        for dirpath, dirnames, filenames in os.walk(root):
-            cur_dir = Path(dirpath)
-            if cur_dir == root and allowed_top is not None:
-                dirnames[:] = sorted(
-                    d for d in dirnames if d in allowed_top and d not in excluded_names
+        for full_path, rel_path, st in self._iter_scandir_files(
+            root, excluded_names=excluded_names, allowed_top=allowed_top
+        ):
+            seen_paths.add(rel_path)
+            stats.scanned_files += 1
+            cached = stat_cache_map.get(rel_path)
+
+            if (
+                cached is not None
+                and int(cached["inode"]) == int(st.st_ino)
+                and int(cached["size_bytes"]) == int(st.st_size)
+                and int(cached["mtime_ns"]) == int(st.st_mtime_ns)
+            ):
+                stats.cache_hits += 1
+                sha256 = str(cached["sha256"])
+                obj = cached_objects.get(sha256)
+                mime_type = str(obj["mime_type"]) if obj else detect_mime_type(full_path)
+                decision = self.policy.classify(rel_path, mime_type=mime_type)
+                if decision.tier == PrivacyTier.TIER0_BLACKLIST:
+                    stats.tier0_files += 1
+                # Zero-SQL fast path: skip DB write if object already exists at <= tier
+                needs_tier_update = (
+                    obj is None
+                    or int(decision.tier) < int(obj["privacy_tier"])
+                    or (decision.tier == PrivacyTier.TIER0_BLACKLIST and purge_existing)
                 )
-            else:
-                dirnames[:] = sorted(d for d in dirnames if d not in excluded_names)
-            if cur_dir == root and allowed_top is not None:
-                # Only traverse selected top-level directories (skip loose root files)
-                continue
-            for filename in sorted(filenames):
-                full_path = Path(dirpath) / filename
-                if full_path.is_symlink() or not full_path.is_file():
-                    continue
-
-                rel_path = normalize_rel_path(full_path.relative_to(root))
-                seen_paths.add(rel_path)
-                stats.scanned_files += 1
-
-                st = full_path.stat()
-                mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
-                cached = self.store.get_stat_cache(volume_id, rel_path)
-
-                if (
-                    cached is not None
-                    and int(cached["inode"]) == int(st.st_ino)
-                    and int(cached["size_bytes"]) == int(st.st_size)
-                    and int(cached["mtime_ns"]) == int(st.st_mtime_ns)
-                ):
-                    stats.cache_hits += 1
-                    sha256 = str(cached["sha256"])
-                    obj = self.store.get_object(sha256)
-                    mime_type = str(obj["mime_type"]) if obj else detect_mime_type(full_path)
-                    decision = self.policy.classify(rel_path, mime_type=mime_type)
-                    if decision.tier == PrivacyTier.TIER0_BLACKLIST:
-                        stats.tier0_files += 1
+                if needs_tier_update:
                     upsert_res = self.store.upsert_object(
                         sha256=sha256,
                         size_bytes=int(st.st_size),
@@ -305,76 +367,90 @@ class Scanner:
                         privacy_tier=decision.tier,
                         purge_existing_tier0=purge_existing,
                     )
+                    if obj is not None:
+                        obj["privacy_tier"] = int(upsert_res.effective_tier)
                     if upsert_res.downgraded_to_tier0:
                         stats.tier0_downgrades += 1
                         _unlink_purged_artifacts(
                             self.artifacts_root,
                             upsert_res.purged_artifact_paths,
-                            readonly_roots=self.readonly_roots
-                            + ((volume_id, root),),
+                            readonly_roots=self.readonly_roots + ((volume_id, root),),
                         )
                         self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
-                    continue
+                continue
 
-                # File is new, moved/renamed, or modified: compute streaming SHA-256
-                sha256 = compute_sha256(full_path, chunk_size=self.chunk_size)
-                stats.hashed_files += 1
-                mime_type = detect_mime_type(full_path)
-                decision = self.policy.classify(rel_path, mime_type=mime_type)
-                if decision.tier == PrivacyTier.TIER0_BLACKLIST:
-                    stats.tier0_files += 1
+            to_hash.append((full_path, rel_path, st, cached))
 
-                if cached is not None and str(cached["sha256"]) != sha256:
-                    stats.modified_files += 1
+        # Compute streaming SHA-256 + MIME for new/modified/moved files (parallel when >1 file)
+        if len(to_hash) > 1 and self.hash_workers > 1:
+            workers = min(self.hash_workers, len(to_hash))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                hashed_results = list(
+                    pool.map(lambda item: self._hash_one_file(item[0]), to_hash)
+                )
+        else:
+            hashed_results = [self._hash_one_file(item[0]) for item in to_hash]
 
-                upsert_res = self.store.upsert_object(
+        for (_full_path, rel_path, st, cached), (sha256, mime_type) in zip(
+            to_hash, hashed_results, strict=True
+        ):
+            mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+            stats.hashed_files += 1
+            decision = self.policy.classify(rel_path, mime_type=mime_type)
+            if decision.tier == PrivacyTier.TIER0_BLACKLIST:
+                stats.tier0_files += 1
+
+            if cached is not None and str(cached["sha256"]) != sha256:
+                stats.modified_files += 1
+
+            upsert_res = self.store.upsert_object(
+                sha256=sha256,
+                size_bytes=int(st.st_size),
+                mime_type=mime_type,
+                privacy_tier=decision.tier,
+                purge_existing_tier0=purge_existing,
+            )
+            if upsert_res.downgraded_to_tier0:
+                stats.tier0_downgrades += 1
+                _unlink_purged_artifacts(
+                    self.artifacts_root,
+                    upsert_res.purged_artifact_paths,
+                    readonly_roots=self.readonly_roots + ((volume_id, root),),
+                )
+
+            self.store.upsert_location(
+                sha256=sha256,
+                volume_id=volume_id,
+                rel_path=rel_path,
+                container_path="",
+                data_offset=None,
+                data_size=int(st.st_size),
+                codec="none",
+                mtime=mtime_dt,
+                batch_id=batch_id,
+                state="active",
+            )
+            self.store.upsert_stat_cache(
+                volume_id=volume_id,
+                rel_path=rel_path,
+                inode=int(st.st_ino),
+                size_bytes=int(st.st_size),
+                mtime_ns=int(st.st_mtime_ns),
+                sha256=sha256,
+            )
+
+            if upsert_res.is_new:
+                stats.new_objects += 1
+                stats.enqueued_stage1_jobs += self._enqueue_stage1_for_object(
                     sha256=sha256,
+                    privacy_tier=upsert_res.effective_tier,
                     size_bytes=int(st.st_size),
-                    mime_type=mime_type,
-                    privacy_tier=decision.tier,
-                    purge_existing_tier0=purge_existing,
                 )
-                if upsert_res.downgraded_to_tier0:
-                    stats.tier0_downgrades += 1
-                    _unlink_purged_artifacts(
-                        self.artifacts_root,
-                        upsert_res.purged_artifact_paths,
-                        readonly_roots=self.readonly_roots + ((volume_id, root),),
-                    )
-
-                self.store.upsert_location(
-                    sha256=sha256,
-                    volume_id=volume_id,
-                    rel_path=rel_path,
-                    container_path="",
-                    data_offset=None,
-                    data_size=int(st.st_size),
-                    codec="none",
-                    mtime=mtime_dt,
-                    batch_id=batch_id,
-                    state="active",
-                )
-                self.store.upsert_stat_cache(
-                    volume_id=volume_id,
-                    rel_path=rel_path,
-                    inode=int(st.st_ino),
-                    size_bytes=int(st.st_size),
-                    mtime_ns=int(st.st_mtime_ns),
-                    sha256=sha256,
-                )
-
-                if upsert_res.is_new:
-                    stats.new_objects += 1
-                    stats.enqueued_stage1_jobs += self._enqueue_stage1_for_object(
-                        sha256=sha256,
-                        privacy_tier=upsert_res.effective_tier,
-                        size_bytes=int(st.st_size),
-                    )
-                    self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
-                else:
-                    # Existing content moved/renamed/duplicated: ZERO Stage 1/2 re-extraction!
-                    stats.reused_objects += 1
-                    self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+                self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
+            else:
+                # Existing content moved/renamed/duplicated: ZERO Stage 1/2 re-extraction!
+                stats.reused_objects += 1
+                self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
 
         if mark_missing_deleted:
             # Disconnected NFS/SMB mount safeguard: if a populated volume suddenly appears

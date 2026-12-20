@@ -317,10 +317,18 @@ class MeilisearchProjector:
         self.allow_sensitive_on_local = allow_sensitive_on_local
         self.desensitize_remote_requests = desensitize_remote_requests
         self.remote_tier0_policy = remote_tier0_policy
-        self._desensitizer = build_desensitizer(
-            custom_redact_patterns, privacy_config=privacy_config
-        )
+        self._custom_redact_patterns = tuple(custom_redact_patterns)
+        self._privacy_config = privacy_config
+        # Lazy-initialized ONLY if `locality == "remote"` so local workers save ~500 MB RAM
+        self._desensitizer: Any | None = None
         self._registry = registry or build_default_registry()
+
+    def _get_desensitizer(self) -> Any:
+        if self._desensitizer is None:
+            self._desensitizer = build_desensitizer(
+                self._custom_redact_patterns, privacy_config=self._privacy_config
+            )
+        return self._desensitizer
 
     def configure_index(self) -> None:
         self.search_client.ensure_index(
@@ -435,7 +443,7 @@ class MeilisearchProjector:
 
         if self.locality == "remote" and self.desensitize_remote_requests:
             vectors = doc.pop("_vectors", None)
-            doc = self._desensitizer.desensitize_payload(doc)
+            doc = self._get_desensitizer().desensitize_payload(doc)
             if vectors is not None:
                 doc["_vectors"] = vectors
 
@@ -481,11 +489,48 @@ class MeilisearchProjector:
             self.store.fail_job(job_id, f"{type(exc).__name__}: {exc}")
             return True
 
-    def drain(self) -> int:
-        count = 0
-        while self.run_once():
-            count += 1
-        return count
+    def run_batch(self, *, batch_size: int = 250) -> int:
+        """Claim up to `batch_size` Stage 3 jobs and push them in ONE Meilisearch HTTP batch."""
+        claimed: list[dict[str, Any]] = []
+        for _ in range(max(1, batch_size)):
+            job = self.store.claim_next_job(stage=3, plugin_names=("projector",))
+            if job is None:
+                break
+            claimed.append(job)
+        if not claimed:
+            return 0
+
+        docs: list[dict[str, Any]] = []
+        ready_ids: list[int] = []
+        for job in claimed:
+            job_id = int(job["id"])
+            sha256 = str(job["sha256"])
+            try:
+                docs.append(self.build_document(sha256))
+                ready_ids.append(job_id)
+            except Exception as exc:
+                logger.exception("Projector build failed id=%s sha256=%s", job_id, sha256)
+                self.store.fail_job(job_id, f"{type(exc).__name__}: {exc}")
+
+        if docs:
+            try:
+                self.search_client.upsert_documents(self.index_name, docs)
+                for jid in ready_ids:
+                    self.store.complete_job(jid, status="done")
+            except Exception as exc:
+                logger.exception("Batched Meilisearch upsert failed (%d docs)", len(docs))
+                for jid in ready_ids:
+                    self.store.fail_job(jid, f"{type(exc).__name__}: {exc}")
+        return len(claimed)
+
+    def drain(self, *, batch_size: int = 250) -> int:
+        total = 0
+        while True:
+            n = self.run_batch(batch_size=batch_size)
+            if n == 0:
+                break
+            total += n
+        return total
 
 
 def _main() -> None:
@@ -521,11 +566,11 @@ def _main() -> None:
             logger.info("Reindexed %d documents into %s.", n, cfg.meilisearch.index_name)
             return
         if args.once:
-            n = projector.drain()
+            n = projector.drain(batch_size=cfg.worker.projector_batch_size)
             logger.info("Projected %d queued objects.", n)
             return
         while True:
-            if not projector.run_once():
+            if projector.run_batch(batch_size=cfg.worker.projector_batch_size) == 0:
                 time.sleep(cfg.worker.poll_interval_seconds)
 
 

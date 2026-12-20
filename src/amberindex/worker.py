@@ -6,6 +6,7 @@ import argparse
 import logging
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -255,22 +256,52 @@ class Worker:
             self.store.fail_job(job_id, f"{type(exc).__name__}: {exc}")
             return True
 
-    def drain_stage(self, stage: Literal[1, 2], *, max_jobs: int | None = None) -> int:
-        """Process all currently pending jobs for `stage` and return processed count."""
+    def drain_stage(
+        self,
+        stage: Literal[1, 2],
+        *,
+        max_jobs: int | None = None,
+        concurrency: int = 1,
+    ) -> int:
+        """Process currently pending jobs for `stage` (optionally with bounded concurrency)."""
+        if concurrency <= 1:
+            processed = 0
+            while max_jobs is None or processed < max_jobs:
+                if not self.run_once(stage):
+                    break
+                processed += 1
+            return processed
+
+        # Concurrent I/O execution via SKIP LOCKED (each thread claims its own exclusive job)
         processed = 0
-        while max_jobs is None or processed < max_jobs:
-            if not self.run_once(stage):
-                break
-            processed += 1
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            while max_jobs is None or processed < max_jobs:
+                batch_n = (
+                    concurrency if max_jobs is None else min(concurrency, max_jobs - processed)
+                )
+                futures = [pool.submit(self.run_once, stage) for _ in range(batch_n)]
+                ran = sum(1 for fut in futures if fut.result())
+                processed += ran
+                if ran == 0:
+                    break
         return processed
 
-    def run_forever(self, stage: Literal[1, 2]) -> None:
+    def run_forever(self, stage: Literal[1, 2], *, concurrency: int | None = None) -> None:
         """Continuously poll PostgreSQL SKIP LOCKED queue for `stage`."""
-        logger.info("Starting AmberIndex Stage %d worker...", stage)
-        while True:
-            ran = self.run_once(stage)
-            if not ran:
-                time.sleep(self.config.worker.poll_interval_seconds)
+        workers = concurrency if concurrency is not None else self.config.worker.concurrency
+        logger.info("Starting AmberIndex Stage %d worker (concurrency=%d)...", stage, workers)
+        if workers <= 1:
+            while True:
+                if not self.run_once(stage):
+                    time.sleep(self.config.worker.poll_interval_seconds)
+            return
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while True:
+                futures = [pool.submit(self.run_once, stage) for _ in range(workers)]
+                ran = sum(1 for fut in futures if fut.result())
+                if ran == 0:
+                    time.sleep(self.config.worker.poll_interval_seconds)
 
 
 def _main() -> None:

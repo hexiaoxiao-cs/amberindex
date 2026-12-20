@@ -13,6 +13,7 @@ from amberindex.bareos_sync import (
     format_bareos_restore_command,
     parse_bareos_container_path,
 )
+from amberindex.compliance import infer_volume_topology
 from amberindex.desensitize import build_desensitizer
 from amberindex.policy import PrivacyTier
 from amberindex.web.deps import (
@@ -39,20 +40,31 @@ _SAFE_ARTIFACT_MEDIA_TYPES: dict[str, str] = {
 
 
 def _build_where_to_find(
-    sha256: str, active_locs: list[dict[str, Any]], store: Any
+    sha256: str,
+    active_locs: list[dict[str, Any]],
+    store: Any,
+    *,
+    vol_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Group active locations into clear human-facing categories for Universal Search."""
     online_nas: list[dict[str, Any]] = []
+    optical_worm: list[dict[str, Any]] = []
+    offsite_nas: list[dict[str, Any]] = []
     cold_archive: list[dict[str, Any]] = []
     bareos_backups: list[dict[str, Any]] = []
 
     for loc in active_locs:
         vid = str(loc["volume_id"])
-        vol = store.get_volume(vid)
-        driver = str(vol["driver"]) if vol is not None else "posix"
-        tier = str(vol["tier"]) if vol is not None else "unknown"
+        vol = vol_map.get(vid) if vol_map is not None else store.get_volume(vid)
+        topo = (
+            infer_volume_topology(vol)
+            if vol is not None
+            else infer_volume_topology({"volume_id": vid, "driver": "posix", "tier": "hot"})
+        )
+        driver = topo.driver
+        tier = topo.tier
         meta = dict(vol.get("meta") or {}) if vol is not None else {}
-        label = str(meta.get("label") or vid)
+        label = topo.label
         rel_path = str(loc["rel_path"])
         container = str(loc["container_path"] or "")
 
@@ -79,11 +91,40 @@ def _build_where_to_find(
                     ),
                 }
             )
+        elif topo.media_class == "optical_worm" or driver == "optical":
+            optical_worm.append(
+                {
+                    "volume_id": vid,
+                    "label": label,
+                    "geo_zone": topo.geo_zone,
+                    "media_profile": str(meta.get("media_profile") or "BD-R"),
+                    "rel_path": rel_path,
+                    "verified": loc.get("verified_at") is not None,
+                    "verified_at": iso_format(loc.get("verified_at")),
+                    "restore_command": (
+                        f"amberctl restore {sha256} --volume {vid} --out ./restored"
+                    ),
+                }
+            )
+        elif topo.media_class == "nas_offsite" or driver == "remote_nas":
+            offsite_nas.append(
+                {
+                    "volume_id": vid,
+                    "label": label,
+                    "geo_zone": topo.geo_zone,
+                    "rel_path": rel_path,
+                    "encrypted": bool(meta.get("encrypted_transport", True)),
+                    "verified": loc.get("verified_at") is not None,
+                    "verified_at": iso_format(loc.get("verified_at")),
+                }
+            )
         elif tier == "cold":
             cold_archive.append(
                 {
                     "volume_id": vid,
                     "driver": driver,
+                    "media_class": topo.media_class,
+                    "geo_zone": topo.geo_zone,
                     "label": label,
                     "container_path": container,
                     "rel_path": rel_path,
@@ -100,6 +141,7 @@ def _build_where_to_find(
                 {
                     "volume_id": vid,
                     "label": label,
+                    "geo_zone": topo.geo_zone,
                     "rel_path": rel_path,
                     "tier": tier,
                 }
@@ -107,6 +149,8 @@ def _build_where_to_find(
 
     return {
         "online_nas": online_nas,
+        "optical_worm": optical_worm,
+        "offsite_nas": offsite_nas,
         "cold_archive": cold_archive,
         "bareos_backups": bareos_backups,
     }
@@ -143,22 +187,29 @@ def api_search(
         else None
     )
 
+    # Batched PostgreSQL fetch eliminating N+1 queries on search results
+    hit_shas = [str(h["id"]) for h in hits]
+    objs_by_sha = svc.store.get_objects_bulk(hit_shas)
+    locs_by_sha = svc.store.list_locations_for_sha256s(hit_shas, active_only=True)
+    arts_by_sha = svc.store.list_artifacts_for_sha256s(hit_shas)
+    vol_map = {str(v["volume_id"]): v for v in svc.store.list_volumes()}
+
     enriched_hits: list[dict[str, Any]] = []
     for hit in hits:
         sha = str(hit["id"])
-        obj = svc.store.get_object(sha)
+        obj = objs_by_sha.get(sha)
         if obj is None:
             continue
 
         ptier = PrivacyTier(int(obj["privacy_tier"]))
-        live_locs = svc.store.list_locations_for_sha256(sha, active_only=True)
+        live_locs = locs_by_sha.get(sha, [])
         paths = sorted({str(loc["rel_path"]) for loc in live_locs})
         filenames = sorted({Path(p).name for p in paths if p})
         volume_ids = sorted({str(loc["volume_id"]) for loc in live_locs})
         tiers: list[str] = []
         verified_cold_vols: set[str] = set()
         for loc in live_locs:
-            vol = svc.store.get_volume(str(loc["volume_id"]))
+            vol = vol_map.get(str(loc["volume_id"]))
             if vol is not None:
                 if str(vol["tier"]) not in tiers:
                     tiers.append(str(vol["tier"]))
@@ -169,7 +220,7 @@ def api_search(
                 ):
                     verified_cold_vols.add(str(vol["volume_id"]))
 
-        where_to_find = _build_where_to_find(sha, live_locs, svc.store)
+        where_to_find = _build_where_to_find(sha, live_locs, svc.store, vol_map=vol_map)
         item: dict[str, Any] = {
             "sha256": sha,
             "filenames": filenames,
@@ -190,7 +241,7 @@ def api_search(
         }
 
         if ptier > PrivacyTier.TIER0_BLACKLIST or allow_tier0:
-            artifacts = svc.store.list_artifacts(sha)
+            artifacts = arts_by_sha.get(sha, [])
             thumb_type = pick_thumbnail_artifact(artifacts)
             if thumb_type is not None:
                 item["thumbnail_url"] = f"/api/artifacts/{sha}/{thumb_type}"

@@ -83,6 +83,7 @@ class AmberindexServices:
             tika_locality=self.config.tika.locality,
             remote_tier0_policy=priv.remote_tier0_policy,
             readonly_roots=collect_readonly_storage_roots(self.config),
+            hash_workers=self.config.worker.scanner_hash_workers,
         )
 
     def build_projector(self) -> MeilisearchProjector:

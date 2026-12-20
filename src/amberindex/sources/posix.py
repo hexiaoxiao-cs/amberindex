@@ -19,27 +19,8 @@ from amberindex.storage_guard import collect_readonly_storage_roots
 def compute_volume_cold_coverage(
     store: CatalogStore, volume_id: str
 ) -> tuple[int, int, int, int]:
-    """Return `(total_tracked, dual_verified, single_verified, hot_only)` for `volume_id`."""
-    active_locs = store.list_locations_for_volume(volume_id, active_only=True)
-    unique_shas = sorted({str(loc["sha256"]) for loc in active_locs})
-    dual = 0
-    single = 0
-    hot_only = 0
-    for sha in unique_shas:
-        cold_vols: set[str] = set()
-        for loc in store.list_locations_for_sha256(sha, active_only=True):
-            if loc.get("verified_at") is None:
-                continue
-            vol = store.get_volume(str(loc["volume_id"]))
-            if vol is not None and vol["tier"] == "cold":
-                cold_vols.add(str(loc["volume_id"]))
-        if len(cold_vols) >= 2:
-            dual += 1
-        elif len(cold_vols) == 1:
-            single += 1
-        else:
-            hot_only += 1
-    return len(unique_shas), dual, single, hot_only
+    """Return `(total_tracked, dual_verified, single_verified, hot_only)` via single SQL CTE."""
+    return store.get_volume_cold_coverage(volume_id)
 
 
 class PosixDirectorySource:

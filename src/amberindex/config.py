@@ -282,6 +282,12 @@ class WorkerConfig(BaseModel):
     lock_timeout_seconds: int = Field(default=300, ge=10)
     batch_size: int = Field(default=10, ge=1)
     scanner_chunk_bytes: int = Field(default=4 * 1024 * 1024, ge=4096)
+    # Bounded thread pool for GIL-releasing SHA-256 hashing during scans
+    scanner_hash_workers: int = Field(default=4, ge=1, le=32)
+    # Bounded worker concurrency for I/O-bound Stage 1/2 extraction plugins
+    concurrency: int = Field(default=4, ge=1, le=32)
+    # Projector batch size sent in one Meilisearch `add_documents` call
+    projector_batch_size: int = Field(default=250, ge=1, le=5000)
 
 
 class PresidioConfig(BaseModel):
@@ -404,6 +410,20 @@ class BareosSyncConfig(BaseModel):
     sync_batch_limit: int = Field(default=50_000, ge=1)
 
 
+class RemoteNasConfig(BaseModel):
+    """Offsite / geo-redundant NAS target (e.g., China NAS via Tailscale + rclone/SHA256SUMS)."""
+
+    volume_id: str = "CN-NAS"
+    label: str = "Offsite China NAS"
+    geo_zone: str = "offsite_cn"
+    mode: Literal["verify_only", "rclone_push"] = "verify_only"
+    rclone_remote: str = ""
+    encrypted_transport: bool = True
+    bwlimit: str | None = "4M"
+    allow_tier0: bool = False
+    rclone_config_file: Path | None = None
+
+
 class AmberindexConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -418,6 +438,7 @@ class AmberindexConfig(BaseModel):
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
     bareos: BareosSyncConfig = Field(default_factory=BareosSyncConfig)
     nas_volumes: list[NasVolumeConfig] = Field(default_factory=list)
+    remote_targets: list[RemoteNasConfig] = Field(default_factory=list)
     web: WebConfig = Field(default_factory=WebConfig)
 
     @model_validator(mode="before")
