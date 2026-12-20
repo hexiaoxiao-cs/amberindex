@@ -297,6 +297,30 @@ amberctl watermark                                      # Run staging watermark 
 amberctl policy check path/to/file.pdf                  # Dry-run 3-tier classification & endpoint locality matrix
 ```
 
+### Multi-Node Archiver Fleet & Zero-Trust mTLS (`amberindex-core` + `amberindex-archiver`)
+```bash
+# 1. On Core LXC: initialize isolated ECDSA P-384 PKI & issue server/node certs
+amberctl pki init-ca --pki-dir /etc/amberindex/pki
+amberctl pki issue-server --name amber-core --san-dns amber-core.lan --san-ip 10.0.0.10
+amberctl pki issue-node archiver-tape-01 --role archiver
+amberctl pki issue-node archiver-bluray-01 --role archiver
+amberctl pki status
+
+# 2. On Core LXC: run dedicated TLS 1.3 CERT_REQUIRED mTLS Control Plane (:8443)
+amberctl node serve --host 0.0.0.0 --port 8443
+
+# 3. On each Archiver node (Tape / Blu-ray / Cold HDD / Offsite):
+amberctl node ping                                      # Verify mTLS handshake & pinned identity
+amberctl node run                                       # Heartbeat + pull capability-matched tasks
+
+# 4. Fleet management & immediate revocation from Core:
+amberctl node list                                      # View online/stale/revoked fleet & cert pins
+amberctl node dispatch optical_plan --cap optical_worm --payload '{"volume_id":"BD-001"}'
+amberctl node tasks                                     # Inspect queued/running/done tasks
+amberctl node revoke archiver-bluray-01                 # Immediate DB revocation
+amberctl pki revoke --cert /etc/amberindex/pki/nodes/archiver-bluray-01.crt  # Update CA-signed CRL
+```
+
 ---
 
 ## Configuration Overview

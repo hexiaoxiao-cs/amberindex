@@ -16,7 +16,7 @@ from amberindex.notify import NtfyNotifier
 from amberindex.policy import load_policy
 from amberindex.projector import MeilisearchAdapter
 from amberindex.web.deps import WebServices
-from amberindex.web.routes import ops, privacy, search, sources
+from amberindex.web.routes import nodes, ops, privacy, search, sources
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -100,8 +100,61 @@ def create_app(
     app.include_router(ops.router)
     app.include_router(privacy.router)
     app.include_router(sources.router)
+    app.include_router(nodes.router)
 
     return app
 
 
-__all__ = ["STATIC_DIR", "WebServices", "create_app"]
+def create_node_rpc_app(
+    *,
+    services: WebServices | None = None,
+    config_path: str | Path | None = None,
+) -> FastAPI:
+    """Create the dedicated zero-trust mTLS Control Plane app for Archiver nodes (port :8443)."""
+
+    @asynccontextmanager
+    async def lifespan(app_inst: FastAPI):
+        if services is not None:
+            app_inst.state.web_services = services
+            yield
+            return
+
+        cfg = load_config(config_path)
+        policy = load_policy(cfg.paths.policy_file)
+        db = Database.from_config(cfg.database, open_pool=True)
+        app_inst.state.web_services = WebServices(
+            config=cfg,
+            policy=policy,
+            store=PostgresCatalogStore(db),
+            search_client=MeilisearchAdapter(cfg.meilisearch.url, cfg.meilisearch.api_key),
+            notifier=NtfyNotifier(
+                cfg.ntfy,
+                desensitize_remote=cfg.privacy.desensitize_remote_requests,
+                custom_redact_patterns=cfg.privacy.custom_redact_patterns,
+                privacy_config=cfg.privacy,
+            ),
+            volume_roots={
+                "NAS-HOT": cfg.paths.nas_hot_root,
+                "STAGING": cfg.paths.staging_root,
+                **{nv.volume_id: nv.path for nv in cfg.nas_volumes},
+            },
+            _db=db,
+        )
+        try:
+            yield
+        finally:
+            db.close()
+
+    rpc_app = FastAPI(
+        title="AmberIndex Node Control Plane (mTLS)",
+        description="Zero-trust Mutual TLS RPC plane for distributed Archiver nodes",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    if services is not None:
+        rpc_app.state.web_services = services
+    rpc_app.include_router(nodes.rpc_router)
+    return rpc_app
+
+
+__all__ = ["STATIC_DIR", "WebServices", "create_app", "create_node_rpc_app"]

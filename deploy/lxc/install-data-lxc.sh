@@ -113,6 +113,7 @@ cp "${APP_DIR}/deploy/systemd/amberindex-worker-stage1.service" /etc/systemd/sys
 cp "${APP_DIR}/deploy/systemd/amberindex-worker-stage2-ai.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-projector.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-web.service" /etc/systemd/system/
+cp "${APP_DIR}/deploy/systemd/amberindex-node-api.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-pg-backup.service" /etc/systemd/system/
 cp "${APP_DIR}/deploy/systemd/amberindex-pg-backup.timer" /etc/systemd/system/
 

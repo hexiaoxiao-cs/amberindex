@@ -106,6 +106,13 @@ class DatabaseConfig(BaseModel):
     dsn: str = "postgresql://amberindex:amberindex-dev-password@127.0.0.1:5432/amberindex"
     pool_min_size: int = Field(default=2, ge=1)
     pool_max_size: int = Field(default=10, ge=1)
+    # Optional native PostgreSQL mTLS client authentication (reuses AmberIndex PKI CA + node cert)
+    ssl_mode: (
+        Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] | None
+    ) = None
+    ssl_root_cert: Path | None = None
+    ssl_cert: Path | None = None
+    ssl_key: Path | None = None
     # Optional: Bareos (or Bacula) PostgreSQL catalog DSN for uncopied DiskPool monitoring
     bareos_dsn: str | None = None
     bacula_dsn: str | None = None
@@ -424,6 +431,53 @@ class RemoteNasConfig(BaseModel):
     rclone_config_file: Path | None = None
 
 
+class MtlsConfig(BaseModel):
+    """Zero-trust Mutual TLS (mTLS) settings for inter-node Control Plane <-> Archiver traffic."""
+
+    enabled: bool = False
+    pki_dir: Path = Path("/etc/amberindex/pki")
+    ca_cert: Path = Path("/etc/amberindex/pki/ca.crt")
+    server_cert: Path = Path("/etc/amberindex/pki/server.crt")
+    server_key: Path = Path("/etc/amberindex/pki/server.key")
+    crl_file: Path | None = Path("/etc/amberindex/pki/crl.pem")
+    client_cert: Path | None = None
+    client_key: Path | None = None
+    node_api_host: str = "0.0.0.0"
+    node_api_port: int = Field(default=8443, ge=1, le=65535)
+    min_tls_version: Literal["TLSv1.2", "TLSv1.3"] = "TLSv1.3"
+    # Optional: allow mTLS termination behind a trusted local reverse proxy (Caddy/Nginx/Envoy)
+    trust_proxy_headers: bool = False
+    trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    heartbeat_timeout_seconds: int = Field(default=180, ge=10)
+    task_lock_seconds: int = Field(default=1800, ge=30)
+
+
+class NodeAgentConfig(BaseModel):
+    """Per-node identity & capability declaration for distributed Archiver nodes."""
+
+    node_id: str = "archiver-01"
+    display_name: str = "Primary Archiver Node"
+    # HTTPS mTLS endpoint of the Core Control Plane (e.g. https://amber-core.lan:8443)
+    control_plane_url: str = "https://127.0.0.1:8443"
+    # Supported capabilities: tape_ltfs, optical_worm, hdd_offline, remote_push, restore,
+    # watermark_evict, bareos_track1
+    capabilities: list[str] = Field(default_factory=lambda: ["tape_ltfs", "restore"])
+    geo_zone: str = "home"
+    poll_interval_seconds: float = Field(default=10.0, gt=0)
+    heartbeat_interval_seconds: float = Field(default=30.0, gt=0)
+    request_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_control_plane_url(self) -> NodeAgentConfig:
+        parsed = urlparse(self.control_plane_url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(
+                "node_agent.control_plane_url MUST use `https://` for mandatory mTLS transport, "
+                f"got: {self.control_plane_url!r}"
+            )
+        return self
+
+
 class AmberindexConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -439,6 +493,8 @@ class AmberindexConfig(BaseModel):
     bareos: BareosSyncConfig = Field(default_factory=BareosSyncConfig)
     nas_volumes: list[NasVolumeConfig] = Field(default_factory=list)
     remote_targets: list[RemoteNasConfig] = Field(default_factory=list)
+    mtls: MtlsConfig = Field(default_factory=MtlsConfig)
+    node_agent: NodeAgentConfig = Field(default_factory=NodeAgentConfig)
     web: WebConfig = Field(default_factory=WebConfig)
 
     @model_validator(mode="before")

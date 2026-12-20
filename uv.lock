@@ -90,6 +90,7 @@ name = "amberindex-core"
 version = "0.1.0"
 source = { editable = "packages/amberindex-core" }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "meilisearch" },
@@ -114,6 +115,7 @@ presidio = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=44.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "meilisearch", specifier = ">=0.33.0" },

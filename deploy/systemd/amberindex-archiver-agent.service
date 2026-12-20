@@ -1,0 +1,19 @@
+[Unit]
+Description=AmberIndex Distributed Archiver Node Agent (mTLS Pull Daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl node run
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/etc/amberindex/pki
+
+[Install]
+WantedBy=multi-user.target

@@ -193,3 +193,31 @@ web:
   csrf_protect_actions: true
   # Set true to disable all mutating `/api/actions/*` endpoints in Web UI (pure read-only UI)
   read_only_mode: false
+
+# Zero-trust Mutual TLS (mTLS) for multi-node Core Control Plane <-> Archiver Node mesh
+mtls:
+  enabled: false
+  pki_dir: /etc/amberindex/pki
+  ca_cert: /etc/amberindex/pki/ca.crt
+  server_cert: /etc/amberindex/pki/server.crt
+  server_key: /etc/amberindex/pki/server.key      # chmod 0600
+  crl_file: /etc/amberindex/pki/crl.pem
+  # On Archiver nodes, set client_cert & client_key issued via `amberctl pki issue-node`:
+  client_cert: null
+  client_key: null
+  node_api_host: 0.0.0.0
+  node_api_port: 8443
+  min_tls_version: TLSv1.3
+  trust_proxy_headers: false
+  heartbeat_timeout_seconds: 180
+  task_lock_seconds: 1800
+
+# Archiver Node identity & capabilities (configured on each Tape / Blu-ray / Offsite node)
+node_agent:
+  node_id: archiver-tape-01                       # MUST match client cert CN
+  display_name: "Proxmox LTO-9 Tape Node"
+  control_plane_url: https://127.0.0.1:8443       # Strictly HTTPS + mTLS
+  capabilities: ["tape_ltfs", "hdd_offline", "restore", "watermark_evict"]
+  geo_zone: home
+  poll_interval_seconds: 10.0
+  heartbeat_interval_seconds: 30.0

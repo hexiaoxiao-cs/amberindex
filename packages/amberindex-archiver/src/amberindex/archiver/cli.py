@@ -13,6 +13,11 @@ from typing import Annotated
 import typer
 from rich.table import Table
 
+from amberindex.archiver.node_agent import (
+    ArchiverNodeAgent,
+    MtlsNodeClient,
+    build_default_archiver_handlers,
+)
 from amberindex.cli import (
     CliRuntime,
     console,
@@ -598,6 +603,55 @@ def remote_sync(
         )
 
 
+def node_ping(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Test mutual TLS handshake & inspect verified identity on the Core Control Plane."""
+    with get_runtime(config) as rt, MtlsNodeClient.from_config(rt.config) as client:
+        info = client.whoami()
+        console.print(
+            f"[green]mTLS handshake verified[/green] ({info.get('tls_version')})\n"
+            f"  Node ID:     {info['node_id']} (role={info['role']})\n"
+            f"  Fingerprint: {info['fingerprint_sha256']}\n"
+            f"  Registered:  {info['registered']} (status={info.get('status') or '-'})"
+        )
+
+
+def node_run(
+    once: Annotated[
+        bool,
+        typer.Option("--once", help="Send one heartbeat, run at most one task, and exit"),
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Run the distributed Archiver node daemon over mTLS (heartbeat + capability task pull)."""
+    with get_runtime(config) as rt, MtlsNodeClient.from_config(rt.config) as client:
+        agent = ArchiverNodeAgent(
+            config=rt.config,
+            client=client,
+            handlers=build_default_archiver_handlers(rt),
+        )
+        hb = agent.send_heartbeat()
+        console.print(
+            f"[green]Archiver node {rt.config.node_agent.node_id} online[/green] "
+            f"(caps={rt.config.node_agent.capabilities}, status={hb['node']['status']})"
+        )
+        if once:
+            executed = agent.poll_and_execute_once()
+            if executed is None:
+                console.print("[dim]No pending tasks matched this node's capabilities.[/dim]")
+            else:
+                console.print(
+                    f"Task #{executed.task_id} ({executed.task_type}) -> "
+                    f"[bold]{executed.status}[/bold]"
+                )
+            return
+        try:
+            agent.run_forever()
+        except KeyboardInterrupt:
+            console.print("[yellow]Archiver node agent stopped.[/yellow]")
+
+
 def register_cli(root_app: typer.Typer) -> None:
     """Entry-point hook (`amberindex.cli`) registering cold archiver commands & subapps."""
     root_app.command("stage")(stage)
@@ -619,3 +673,13 @@ def register_cli(root_app: typer.Typer) -> None:
         remote_app.command("verify")(remote_verify)
     if not subapp_has_command(remote_app, "sync"):
         remote_app.command("sync")(remote_sync)
+
+    node_app = get_or_create_subapp(
+        root_app,
+        "node",
+        help="Distributed Archiver node fleet management, mTLS control plane & node daemon.",
+    )
+    if not subapp_has_command(node_app, "ping"):
+        node_app.command("ping")(node_ping)
+    if not subapp_has_command(node_app, "run"):
+        node_app.command("run")(node_run)

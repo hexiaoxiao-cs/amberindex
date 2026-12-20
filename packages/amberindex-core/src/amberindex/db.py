@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -64,8 +65,27 @@ class Database:
 
     @classmethod
     def from_config(cls, config: DatabaseConfig, *, open_pool: bool = True) -> Database:
+        conninfo = config.dsn
+        ssl_kwargs: dict[str, str] = {}
+        if config.ssl_mode:
+            ssl_kwargs["sslmode"] = config.ssl_mode
+        if config.ssl_root_cert is not None:
+            ssl_kwargs["sslrootcert"] = str(config.ssl_root_cert)
+        if config.ssl_cert is not None:
+            ssl_kwargs["sslcert"] = str(config.ssl_cert)
+        if config.ssl_key is not None:
+            if config.ssl_key.exists():
+                mode = config.ssl_key.stat().st_mode & 0o777
+                if mode & 0o077:
+                    raise PermissionError(
+                        f"database.ssl_key {config.ssl_key} has overly broad permissions "
+                        f"({oct(mode)}); run `chmod 0600`."
+                    )
+            ssl_kwargs["sslkey"] = str(config.ssl_key)
+        if ssl_kwargs:
+            conninfo = make_conninfo(conninfo, **ssl_kwargs)
         return cls(
-            dsn=config.dsn,
+            dsn=conninfo,
             min_size=config.pool_min_size,
             max_size=config.pool_max_size,
             open_pool=open_pool,

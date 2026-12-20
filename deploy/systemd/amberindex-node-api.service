@@ -1,0 +1,25 @@
+[Unit]
+Description=AmberIndex Zero-Trust mTLS Node Control Plane (port 8443)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amberindex
+Group=amberindex
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl node serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/mnt/tape_staging -/mnt/nas_artifacts -/etc/amberindex/pki
+
+[Install]
+WantedBy=multi-user.target

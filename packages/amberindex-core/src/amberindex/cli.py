@@ -11,6 +11,7 @@ Optional packages register extra commands via `[project.entry-points."amberindex
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -29,7 +30,17 @@ from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
 from amberindex.desensitize import get_desensitizer_status
 from amberindex.fs_utils import BaculaUncopiedSummary, DiskUsage, get_filesystem_usage
+from amberindex.mtls import build_mtls_uvicorn_config
 from amberindex.notify import Notifier, NtfyNotifier
+from amberindex.pki import (
+    NodeRole,
+    init_ca,
+    inspect_cert,
+    issue_node_cert,
+    issue_server_cert,
+    load_revoked_serials,
+    revoke_cert,
+)
 from amberindex.policy import PrivacyPolicy, load_policy
 from amberindex.projector import MeilisearchAdapter, SearchIndexClient
 from amberindex.services import AmberindexServices
@@ -45,9 +56,17 @@ policy_app = typer.Typer(help="Privacy policy diagnostics (Strict Default-Deny).
 source_app = typer.Typer(
     help="Plug-and-play backup sources (nas-hot, NAS volumes, and installed connector plugins)."
 )
+pki_app = typer.Typer(
+    help="Internal ECDSA P-384 PKI for zero-trust inter-node mTLS & PostgreSQL client certs."
+)
+node_app = typer.Typer(
+    help="Distributed Archiver node fleet management, mTLS control plane & pull-based tasks."
+)
 
 app.add_typer(policy_app, name="policy")
 app.add_typer(source_app, name="source")
+app.add_typer(pki_app, name="pki")
+app.add_typer(node_app, name="node")
 
 console = Console()
 
@@ -706,6 +725,281 @@ def web(
         port=bind_port,
         log_level="info",
     )
+
+
+# ---------------------------------------------------------------------------
+# Internal PKI & Multi-Node mTLS Control Plane Commands
+# ---------------------------------------------------------------------------
+
+
+@pki_app.command("init-ca")
+def pki_init_ca(
+    pki_dir: Annotated[
+        Path | None, typer.Option("--pki-dir", help="PKI directory (default from config)")
+    ] = None,
+    cn: Annotated[str, typer.Option("--cn", help="Root CA Common Name")] = "AmberIndex Root CA",
+    days: Annotated[int, typer.Option("--days", help="CA validity in days")] = 3650,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing CA")] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Initialize an isolated ECDSA P-384 Root CA and initial signed CRL."""
+    target_dir = pki_dir or load_config(config).mtls.pki_dir
+    issued = init_ca(target_dir, common_name=cn, days=days, force=force)
+    console.print(
+        f"[green]Initialized AmberIndex Root CA[/green] in {target_dir}\n"
+        f"  CA Cert:     {issued.cert_path}\n"
+        f"  CA Key:      {issued.key_path} (chmod 0600)\n"
+        f"  Fingerprint: {issued.fingerprint_sha256}\n"
+        f"  Expires:     {issued.not_after.isoformat()}"
+    )
+
+
+@pki_app.command("issue-server")
+def pki_issue_server(
+    name: Annotated[str, typer.Option("--name", help="Server CN")] = "amber-core",
+    san_dns: Annotated[
+        list[str] | None, typer.Option("--san-dns", help="DNS SAN (repeatable)")
+    ] = None,
+    san_ip: Annotated[
+        list[str] | None, typer.Option("--san-ip", help="IP SAN (repeatable)")
+    ] = None,
+    days: Annotated[int, typer.Option("--days")] = 365,
+    pki_dir: Annotated[Path | None, typer.Option("--pki-dir")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Issue a TLS server certificate for the Core mTLS Control Plane (`:8443`)."""
+    target_dir = pki_dir or load_config(config).mtls.pki_dir
+    issued = issue_server_cert(
+        target_dir,
+        common_name=name,
+        san_dns=tuple(san_dns) if san_dns else ("localhost", name),
+        san_ips=tuple(san_ip) if san_ip else ("127.0.0.1", "::1"),
+        days=days,
+    )
+    console.print(
+        f"[green]Issued server cert[/green] CN={issued.common_name}\n"
+        f"  Cert:        {issued.cert_path}\n"
+        f"  Key:         {issued.key_path} (chmod 0600)\n"
+        f"  Fingerprint: {issued.fingerprint_sha256}"
+    )
+
+
+@pki_app.command("issue-node")
+def pki_issue_node(
+    node_id: Annotated[str, typer.Argument(help="Unique Archiver node_id, e.g. archiver-tape-01")],
+    role: Annotated[
+        str, typer.Option("--role", help="Certificate role: archiver|connector|operator")
+    ] = "archiver",
+    days: Annotated[int, typer.Option("--days")] = 365,
+    pki_dir: Annotated[Path | None, typer.Option("--pki-dir")] = None,
+    out_dir: Annotated[Path | None, typer.Option("--out-dir")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Issue a per-node mTLS client certificate (`CN=<node_id>`, `OU=role:<role>`)."""
+    target_dir = pki_dir or load_config(config).mtls.pki_dir
+    role_typed: NodeRole = role  # type: ignore[assignment]
+    issued = issue_node_cert(
+        target_dir,
+        node_id=node_id,
+        role=role_typed,
+        days=days,
+        out_dir=out_dir,
+    )
+    console.print(
+        f"[green]Issued mTLS node cert[/green] CN={issued.common_name} (role={issued.role})\n"
+        f"  Cert:        {issued.cert_path}\n"
+        f"  Key:         {issued.key_path} (chmod 0600)\n"
+        f"  Serial:      {issued.serial_hex}\n"
+        f"  Fingerprint: {issued.fingerprint_sha256}"
+    )
+
+
+@pki_app.command("revoke")
+def pki_revoke(
+    cert: Annotated[Path | None, typer.Option("--cert", help="Path to node .crt to revoke")] = None,
+    serial: Annotated[str | None, typer.Option("--serial", help="Hex serial to revoke")] = None,
+    pki_dir: Annotated[Path | None, typer.Option("--pki-dir")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Revoke a certificate and update the CA-signed CRL (`crl.pem`)."""
+    target_dir = pki_dir or load_config(config).mtls.pki_dir
+    crl_path, serial_hex = revoke_cert(target_dir, serial_hex=serial, cert_path=cert)
+    console.print(
+        f"[yellow]Revoked certificate serial {serial_hex}[/yellow] — updated CRL at {crl_path}"
+    )
+
+
+@pki_app.command("status")
+def pki_status(
+    pki_dir: Annotated[Path | None, typer.Option("--pki-dir")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Inspect CA, server cert, issued node certs, and CRL revocation count."""
+    target_dir = pki_dir or load_config(config).mtls.pki_dir
+    if not target_dir.is_dir():
+        console.print(f"[yellow]PKI directory does not exist:[/yellow] {target_dir}")
+        raise typer.Exit(code=1)
+
+    crl_path = target_dir / "crl.pem"
+    ca_path = target_dir / "ca.crt"
+    revoked = load_revoked_serials(crl_path, ca_cert_path=ca_path if ca_path.is_file() else None)
+    tbl = Table(title=f"AmberIndex PKI ({target_dir}) · {len(revoked)} revoked")
+    tbl.add_column("File", overflow="fold")
+    tbl.add_column("CN", no_wrap=True)
+    tbl.add_column("Role")
+    tbl.add_column("Serial")
+    tbl.add_column("Days Left", justify="right")
+    tbl.add_column("Status")
+
+    for crt in sorted(target_dir.rglob("*.crt")):
+        info = inspect_cert(crt)
+        is_rev = int(info.serial_hex, 16) in revoked
+        st = (
+            "[red]REVOKED[/red]"
+            if is_rev
+            else ("[red]EXPIRED[/red]" if info.days_remaining <= 0 else "[green]VALID[/green]")
+        )
+        tbl.add_row(
+            str(crt.relative_to(target_dir)),
+            info.common_name,
+            info.role or ("CA" if info.is_ca else "-"),
+            info.serial_hex[:16],
+            f"{info.days_remaining:.1f}",
+            st,
+        )
+    console.print(tbl)
+
+
+@node_app.command("serve")
+def node_serve(
+    host: Annotated[str | None, typer.Option("--host")] = None,
+    port: Annotated[int | None, typer.Option("--port")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Launch the dedicated Zero-Trust mTLS Node Control Plane server (default :8443)."""
+    import uvicorn
+
+    from amberindex.web.app import create_node_rpc_app
+
+    cfg = load_config(config)
+    rpc_app = create_node_rpc_app(config_path=config)
+    u_cfg = build_mtls_uvicorn_config(rpc_app, cfg.mtls, host=host, port=port)
+    bind_host = host or cfg.mtls.node_api_host
+    bind_port = port if port is not None else cfg.mtls.node_api_port
+    console.print(
+        f"[green]Starting AmberIndex mTLS Control Plane[/green] on "
+        f"https://{bind_host}:{bind_port} (CERT_REQUIRED, min={cfg.mtls.min_tls_version})"
+    )
+    uvicorn.Server(u_cfg).run()
+
+
+@node_app.command("list")
+def node_list(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """List all distributed Archiver nodes, capabilities, geo zones, and cert pins."""
+    with get_runtime(config) as rt:
+        tbl = Table(title="Registered Archiver Nodes (mTLS Fleet)")
+        tbl.add_column("Node ID")
+        tbl.add_column("Name")
+        tbl.add_column("Status")
+        tbl.add_column("Capabilities")
+        tbl.add_column("Geo Zone")
+        tbl.add_column("Cert Pin")
+        for n in rt.store.list_archiver_nodes():
+            fp = str(n.get("cert_fingerprint") or "")
+            tbl.add_row(
+                str(n["node_id"]),
+                str(n.get("display_name") or "-"),
+                str(n["status"]),
+                ", ".join(n.get("capabilities") or []) or "-",
+                str(n.get("geo_zone") or "home"),
+                fp[:16] if fp else "-",
+            )
+        console.print(tbl)
+
+
+@node_app.command("tasks")
+def node_tasks(
+    status: Annotated[str | None, typer.Option("--status")] = None,
+    node: Annotated[str | None, typer.Option("--node")] = None,
+    limit: Annotated[int, typer.Option("--limit")] = 30,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """List queued, running, and completed distributed Archiver node tasks."""
+    with get_runtime(config) as rt:
+        tbl = Table(title="Distributed Archiver Tasks")
+        tbl.add_column("ID", justify="right")
+        tbl.add_column("Type")
+        tbl.add_column("Capability")
+        tbl.add_column("Target / Claimed")
+        tbl.add_column("Status")
+        tbl.add_column("Attempts", justify="right")
+        for t in rt.store.list_node_tasks(status=status, node_id=node, limit=limit):
+            owner = str(t.get("claimed_by_node_id") or t.get("target_node_id") or "any")
+            tbl.add_row(
+                str(t["id"]),
+                str(t["task_type"]),
+                str(t["required_capability"]),
+                owner,
+                str(t["status"]),
+                f"{t['attempts']}/{t['max_attempts']}",
+            )
+        console.print(tbl)
+
+
+@node_app.command("dispatch")
+def node_dispatch(
+    task_type: Annotated[
+        str,
+        typer.Argument(help="Task type: tape_flush|optical_plan|optical_verify|remote_sync|..."),
+    ],
+    capability: Annotated[
+        str, typer.Option("--cap", help="Required node capability, e.g. tape_ltfs|optical_worm")
+    ],
+    node: Annotated[str | None, typer.Option("--node", help="Optional target node_id pin")] = None,
+    payload: Annotated[str, typer.Option("--payload", help="JSON task payload")] = "{}",
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Queue a capability-routed task for pull-based execution by an authenticated Archiver node."""
+    parsed = json.loads(payload)
+    if not isinstance(parsed, dict):
+        console.print("[red]Payload must be a JSON object.[/red]")
+        raise typer.Exit(code=1)
+    with get_runtime(config) as rt:
+        task = rt.store.enqueue_node_task(
+            task_type=task_type,
+            required_capability=capability,
+            payload=parsed,
+            target_node_id=node,
+        )
+        console.print(
+            f"[green]Dispatched task #{task['id']}[/green] "
+            f"(type={task['task_type']}, cap={task['required_capability']}, "
+            f"target={task['target_node_id'] or 'any'})"
+        )
+
+
+@node_app.command("revoke")
+def node_revoke(
+    node_id: Annotated[str, typer.Argument(help="Archiver node_id to immediately revoke")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Immediately revoke an Archiver node in PostgreSQL (blocks all mTLS RPC calls)."""
+    with get_runtime(config) as rt:
+        updated = rt.store.set_archiver_node_status(node_id, "revoked")
+        console.print(f"[red]Revoked Archiver node {updated['node_id']}[/red]")
+
+
+@node_app.command("drain")
+def node_drain(
+    node_id: Annotated[str, typer.Argument(help="Archiver node_id to drain")],
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Mark an Archiver node as `draining` (stops claiming new tasks cleanly)."""
+    with get_runtime(config) as rt:
+        updated = rt.store.set_archiver_node_status(node_id, "draining")
+        console.print(f"[yellow]Draining Archiver node {updated['node_id']}[/yellow]")
 
 
 def get_or_create_subapp(

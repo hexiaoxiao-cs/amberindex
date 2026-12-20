@@ -599,9 +599,60 @@
           </table>
         </div>`;
 
-      await Promise.all([loadCompliance(), loadImmichStatus()]);
+      await Promise.all([loadCompliance(), loadNodes(), loadImmichStatus()]);
     } catch (err) {
       showToast(`Dashboard error: ${err.message}`);
+    }
+  }
+
+  async function loadNodes() {
+    const el = document.getElementById("nodes-panel");
+    const badge = document.getElementById("nodes-badge");
+    if (!el) return;
+    try {
+      const data = await apiFetch("/api/nodes");
+      const nodes = data.nodes || [];
+      const onlineCount = nodes.filter((n) => n.health === "online").length;
+      if (badge) {
+        badge.className = `pill ${onlineCount > 0 ? "pill-ok" : "pill-muted"}`;
+        badge.textContent = `${onlineCount}/${nodes.length} online · mTLS :${data.node_api_port}`;
+      }
+      if (!nodes.length) {
+        el.innerHTML =
+          '<p class="muted small">No distributed Archiver nodes registered yet. Issue a node cert with <code>amberctl pki issue-node</code> and run <code>amberctl node run</code>.</p>';
+        return;
+      }
+      const rows = nodes
+        .map((n) => {
+          const pillCls =
+            n.health === "online"
+              ? "pill-ok"
+              : n.health === "revoked"
+                ? "pill-danger"
+                : "pill-amber";
+          const caps = (n.capabilities || [])
+            .map((c) => `<span class="pill pill-sky">${escapeHtml(c)}</span>`)
+            .join(" ");
+          return `
+            <tr>
+              <td><strong>${escapeHtml(n.node_id)}</strong><div class="muted small">${escapeHtml(n.display_name)}</div></td>
+              <td><span class="pill ${pillCls}">${escapeHtml(n.health.toUpperCase())}</span></td>
+              <td>${caps || '<span class="muted">-</span>'}</td>
+              <td>${escapeHtml(n.geo_zone)}</td>
+              <td><code>${escapeHtml(n.cert_fingerprint_short || "-")}</code></td>
+              <td class="muted small">${n.heartbeat_age_seconds != null ? `${n.heartbeat_age_seconds}s ago` : "-"}</td>
+            </tr>`;
+        })
+        .join("");
+      el.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Node</th><th>Health</th><th>Capabilities</th><th>Geo</th><th>Cert Pin</th><th>Heartbeat</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+    } catch (err) {
+      el.innerHTML = `<p class="muted small">Failed to load Archiver nodes: ${escapeHtml(err.message)}</p>`;
     }
   }
 

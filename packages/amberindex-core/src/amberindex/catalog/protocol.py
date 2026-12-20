@@ -268,4 +268,69 @@ class CatalogStore(Protocol):
 
     def list_active_object_locations_for_compliance(self) -> list[dict[str, Any]]: ...
 
+    # --- Multi-Node Archiver Registry & Pull-Based Task Queue ---
+    def upsert_archiver_node(
+        self,
+        *,
+        node_id: str,
+        display_name: str,
+        hostname: str = "",
+        capabilities: Sequence[str] = (),
+        geo_zone: str = "home",
+        cert_fingerprint: str | None = None,
+        cert_subject: str | None = None,
+        version: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def get_archiver_node(self, node_id: str) -> dict[str, Any] | None: ...
+
+    def list_archiver_nodes(self) -> list[dict[str, Any]]: ...
+
+    def set_archiver_node_status(self, node_id: str, status: str) -> dict[str, Any]: ...
+
+    def enqueue_node_task(
+        self,
+        *,
+        task_type: str,
+        required_capability: str,
+        payload: dict[str, Any] | None = None,
+        target_node_id: str | None = None,
+        max_attempts: int = 3,
+    ) -> dict[str, Any]: ...
+
+    def get_node_task(self, task_id: int) -> dict[str, Any] | None: ...
+
+    def list_node_tasks(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]: ...
+
+    def claim_next_node_task(
+        self,
+        *,
+        node_id: str,
+        capabilities: Sequence[str],
+        lock_timeout_seconds: int = 1800,
+    ) -> dict[str, Any] | None: ...
+
+    def complete_node_task(
+        self,
+        task_id: int,
+        *,
+        node_id: str,
+        result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def fail_node_task(
+        self,
+        task_id: int,
+        *,
+        node_id: str,
+        error_message: str,
+    ) -> dict[str, Any]: ...
+
 
