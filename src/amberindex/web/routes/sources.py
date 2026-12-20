@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,6 +15,8 @@ from amberindex.web.deps import (
 
 router = APIRouter(tags=["sources"])
 
+_SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
 
 @router.get("/api/sources", dependencies=[Depends(require_auth)])
 def api_list_sources(svc: ServicesDep) -> dict[str, Any]:
@@ -23,21 +26,29 @@ def api_list_sources(svc: ServicesDep) -> dict[str, Any]:
 
 @router.get("/api/sources/{source_name}/status", dependencies=[Depends(require_auth)])
 def api_source_status(source_name: str, svc: ServicesDep) -> dict[str, Any]:
+    if not _SOURCE_NAME_RE.match(source_name):
+        raise HTTPException(status_code=400, detail="Invalid backup source name")
     reg = svc.as_core_services().build_source_registry()
     try:
         src = reg.get(source_name)
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=404, detail=f"Unknown backup source: {source_name!r}"
+        ) from exc
     return src.inspect().to_dict()
 
 
 @router.post("/api/actions/sources/{source_name}/scan", dependencies=[Depends(require_csrf_action)])
 def api_action_source_scan(source_name: str, svc: ServicesDep) -> dict[str, Any]:
+    if not _SOURCE_NAME_RE.match(source_name):
+        raise HTTPException(status_code=400, detail="Invalid backup source name")
     reg = svc.as_core_services().build_source_registry()
     try:
         src = reg.get(source_name)
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=404, detail=f"Unknown backup source: {source_name!r}"
+        ) from exc
     insp = src.inspect()
     if not insp.exists:
         raise HTTPException(

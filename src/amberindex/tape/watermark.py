@@ -16,6 +16,7 @@ from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
 from amberindex.packer import validate_safe_batch_id
+from amberindex.storage_guard import ReadOnlyStorageViolation, assert_not_readonly_storage
 from amberindex.tape.driver import DiskUsage, get_filesystem_usage
 
 WatermarkLevel = Literal["green", "warn", "high", "circuit_breaker"]
@@ -257,7 +258,15 @@ class EvictionEngine:
         evicted: list[str] = []
         blocked: dict[str, str] = {}
         freed_bytes = 0
-        batches_root = (self.config.paths.staging_root / "batches").resolve()
+        raw_staging = self.config.paths.staging_root
+        if raw_staging.is_symlink() or (raw_staging / "batches").is_symlink():
+            raise ReadOnlyStorageViolation(
+                f"Refusing eviction: staging root or batches directory is a symlink ({raw_staging})"
+            )
+        assert_not_readonly_storage(
+            raw_staging, config=self.config, operation="evict staging batch"
+        )
+        batches_root = (raw_staging / "batches").resolve()
 
         for batch in self.store.list_staging_batches(unevicted_only=True):
             batch_id = str(batch["batch_id"])
@@ -271,13 +280,20 @@ class EvictionEngine:
                 blocked[batch_id] = reason
                 continue
 
-            raw_batch_dir = self.config.paths.staging_root / "batches" / batch_id
+            raw_batch_dir = raw_staging / "batches" / batch_id
             if raw_batch_dir.is_symlink():
                 blocked[batch_id] = "refused_symlink_batch_dir"
                 continue
             batch_dir = raw_batch_dir.resolve()
             if not batch_dir.is_relative_to(batches_root) or batch_dir == batches_root:
                 blocked[batch_id] = "unsafe_batch_dir_outside_staging"
+                continue
+            try:
+                assert_not_readonly_storage(
+                    batch_dir, config=self.config, operation="evict staging batch"
+                )
+            except ReadOnlyStorageViolation:
+                blocked[batch_id] = "refused_readonly_storage_overlap"
                 continue
             if batch_dir.exists():
                 shutil.rmtree(batch_dir)

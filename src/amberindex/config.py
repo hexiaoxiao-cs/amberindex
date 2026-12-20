@@ -94,6 +94,8 @@ class PathsConfig(BaseModel):
     artifacts_root: Path = Path("/mnt/nas_artifacts")
     ltfs_mountpoint: Path = Path("/mnt/ltfs")
     bacula_backup_root: Path = Path("/mnt/bacula_backup")
+    # Optional additional primary storage backend roots enforced strictly read-only.
+    readonly_storage_roots: list[Path] = Field(default_factory=list)
     policy_file: Path = Path("/etc/amberindex/policy.yaml")
     abort_flag_file: Path = Path("/run/amberindex/abort")
     drive_lock_file: Path = Path("/var/lock/lto9.lock")
@@ -346,6 +348,8 @@ class WebConfig(BaseModel):
     auth_token: str | None = None
     # Require same-origin + `X-AmberIndex-Action: 1` header on mutating `/api/actions/*` POSTs.
     csrf_protect_actions: bool = True
+    # When True, Web UI blocks all mutating `/api/actions/*` endpoints (pure read-only catalog UI).
+    read_only_mode: bool = False
 
 
 class AmberindexConfig(BaseModel):
@@ -435,6 +439,13 @@ class AmberindexConfig(BaseModel):
                 )
             )
         return tuple(endpoints)
+
+    @model_validator(mode="after")
+    def _enforce_readonly_storage_separation(self) -> AmberindexConfig:
+        from amberindex.storage_guard import assert_config_paths_disjoint
+
+        assert_config_paths_disjoint(self)
+        return self
 
     @field_validator("paths", mode="before")
     @classmethod

@@ -132,17 +132,31 @@ def require_auth(request: Request) -> None:
 def require_csrf_action(request: Request) -> None:
     require_auth(request)
     svc = get_services(request)
+    if svc.config.web.read_only_mode:
+        raise HTTPException(
+            status_code=403,
+            detail="Web UI is running in read-only mode; action endpoints are disabled.",
+        )
     if not svc.config.web.csrf_protect_actions:
         return
-    origin = request.headers.get("origin")
     host = request.headers.get("host")
-    if origin and host:
+    origin = request.headers.get("origin")
+    if origin is not None:
         origin_netloc = urlparse(origin).netloc
-        if origin_netloc and origin_netloc.lower() != host.lower():
+        if not origin_netloc or (host and origin_netloc.lower() != host.lower()):
             raise HTTPException(
                 status_code=403,
-                detail="Cross-origin action request rejected (Origin mismatch).",
+                detail="Cross-origin or null-origin action request rejected.",
             )
+    else:
+        referer = request.headers.get("referer")
+        if referer:
+            ref_netloc = urlparse(referer).netloc
+            if not ref_netloc or (host and ref_netloc.lower() != host.lower()):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cross-origin Referer on action request rejected.",
+                )
     if request.headers.get("x-amberindex-action") != "1":
         raise HTTPException(
             status_code=403,

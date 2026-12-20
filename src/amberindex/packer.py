@@ -25,6 +25,11 @@ from amberindex.scanner import (
     compute_sha256,
     detect_mime_type,
 )
+from amberindex.storage_guard import (
+    ReadOnlyStorageViolation,
+    assert_not_readonly_storage,
+    paths_overlap,
+)
 
 DEFAULT_TAR_TARGET_MAX_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB
 DEFAULT_SMALL_FILE_THRESHOLD_BYTES = 100 * 1024 * 1024  # 100 MiB
@@ -290,8 +295,13 @@ def stage_path(
     remote_tier0_policy: str = "block",
     exclude_dir_names: Sequence[str] = (),
     include_top_dirs: Sequence[str] | None = None,
+    readonly_roots: Sequence[tuple[str, Path]] = (),
 ) -> StagingResult:
-    """Stage a file or directory tree into a new staging batch with optional `.tar` packing."""
+    """Stage a file or directory tree into a new staging batch with optional `.tar` packing.
+
+    Strictly READ-ONLY on `source_path`: files are only hashed and copied into `staging_root`,
+    never moved, edited, or deleted from the source storage backend.
+    """
     if (
         not ignore_circuit_breaker
         and circuit_breaker_flag_file is not None
@@ -307,6 +317,18 @@ def stage_path(
         raise FileNotFoundError(f"Source path does not exist: {src}")
 
     stg_root = Path(staging_root).resolve()
+    # Guard against recursive self-packing AND against writing staging into a read-only source.
+    if src == stg_root or stg_root in src.parents:
+        raise ValueError(
+            f"Refusing to stage source_path ({src}) that lies inside staging_root ({stg_root})."
+        )
+    if src in stg_root.parents or paths_overlap(stg_root, src):
+        raise ReadOnlyStorageViolation(
+            f"Refusing to write staging_root ({stg_root}) inside read-only source_path ({src})."
+        )
+    assert_not_readonly_storage(
+        stg_root, readonly_roots=readonly_roots, operation="write staging batch"
+    )
     stg_root.mkdir(parents=True, exist_ok=True)
 
     if store.get_volume("STAGING") is None:
@@ -320,16 +342,16 @@ def stage_path(
 
     resolved_batch_id = validate_safe_batch_id(batch_id or _generate_batch_id(store))
     batches_root = (stg_root / "batches").resolve()
-    batch_dir = (batches_root / resolved_batch_id).resolve()
+    raw_batch_dir = stg_root / "batches" / resolved_batch_id
+    if raw_batch_dir.is_symlink():
+        raise ValueError(f"Refusing symlink staging batch directory: {raw_batch_dir}")
+    batch_dir = raw_batch_dir.resolve()
     if not batch_dir.is_relative_to(batches_root) or batch_dir == batches_root:
         raise ValueError(f"Refusing staging batch outside staging batches root: {batch_dir}")
+    assert_not_readonly_storage(
+        batch_dir, readonly_roots=readonly_roots, operation="write staging batch"
+    )
     batch_dir.mkdir(parents=True, exist_ok=True)
-
-    # Guard against recursive self-packing if `staging_root` is inside `source_path`
-    if src == stg_root or stg_root in src.parents:
-        raise ValueError(
-            f"Refusing to stage source_path ({src}) that lies inside staging_root ({stg_root})."
-        )
 
     # Collect candidate `(abs_path, rel_path)` pairs.
     # If `rel_base` is provided and `src` is inside or equal to `rel_base`, compute paths

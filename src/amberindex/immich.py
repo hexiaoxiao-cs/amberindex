@@ -30,6 +30,7 @@ from amberindex.notify import Notifier
 from amberindex.packer import StagingResult, stage_path
 from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
 from amberindex.scanner import Scanner, ScanStats, compute_sha256
+from amberindex.storage_guard import assert_not_readonly_storage, collect_readonly_storage_roots
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
@@ -291,6 +292,7 @@ class ImmichBackupManager:
             allow_sensitive_on_local=priv.allow_sensitive_on_local,
             tika_locality=self.config.tika.locality,
             remote_tier0_policy=priv.remote_tier0_policy,
+            readonly_roots=collect_readonly_storage_roots(self.config),
         )
         stats = scanner.scan_volume(
             volume_id=icfg.volume_id,
@@ -323,22 +325,56 @@ class ImmichBackupManager:
         dsn = self.config.immich.database_dsn
         if not dsn:
             raise ValueError("`immich.database_dsn` is not configured for on-demand pg_dump.")
+        assert_not_readonly_storage(
+            dest_dir, config=self.config, operation="write Immich pg_dump"
+        )
         if not shutil.which("pg_dump") and self._run_cmd is _default_run_cmd:
             raise RuntimeError("`pg_dump` executable not found on PATH.")
 
         dest_dir.mkdir(parents=True, exist_ok=True)
         ts = self._now().strftime("%Y%m%dT%H%M%SZ")
         out_path = dest_dir / f"immich-pg-dump-{ts}.dump"
-        self._run_cmd(
-            [
-                "pg_dump",
-                "--format=custom",
-                "--no-owner",
-                "--no-privileges",
-                f"--file={out_path}",
-                dsn,
-            ]
-        )
+        if self._run_cmd is _default_run_cmd:
+            # Strip password from process argv and pass it via `PGPASSWORD` env only
+            from urllib.parse import urlparse, urlunparse
+
+            parsed = urlparse(dsn)
+            env = dict(os.environ)
+            safe_dsn = dsn
+            if parsed.password:
+                env["PGPASSWORD"] = parsed.password
+                netloc = parsed.hostname or ""
+                if parsed.username:
+                    netloc = f"{parsed.username}@{netloc}"
+                if parsed.port:
+                    netloc = f"{netloc}:{parsed.port}"
+                safe_dsn = urlunparse(parsed._replace(netloc=netloc))
+            subprocess.run(
+                [
+                    "pg_dump",
+                    "--format=custom",
+                    "--no-owner",
+                    "--no-privileges",
+                    f"--file={out_path}",
+                    safe_dsn,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=1800,
+                env=env,
+            )
+        else:
+            self._run_cmd(
+                [
+                    "pg_dump",
+                    "--format=custom",
+                    "--no-owner",
+                    "--no-privileges",
+                    f"--file={out_path}",
+                    dsn,
+                ]
+            )
         if not out_path.is_file():
             raise RuntimeError(f"pg_dump completed without creating expected file: {out_path}")
         return out_path
@@ -558,6 +594,7 @@ class ImmichBackupManager:
             remote_tier0_policy=cfg.privacy.remote_tier0_policy,
             include_top_dirs=icfg.include_dirs,
             exclude_dir_names=icfg.exclude_dirs,
+            readonly_roots=collect_readonly_storage_roots(cfg),
         )
 
         # Optional on-demand pg_dump written directly into the new staging batch (strictly Tier 0!)

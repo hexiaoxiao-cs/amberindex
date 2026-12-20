@@ -16,12 +16,20 @@ from typing import Any
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
+from amberindex.storage_guard import (
+    ReadOnlyStorageViolation,
+    assert_not_readonly_storage,
+    paths_overlap,
+)
 from amberindex.tape.driver import DiskUsage, get_filesystem_usage
 from amberindex.tape.manifest import export_tape_manifest
 from amberindex.tape.watermark import EvictionEngine
 from amberindex.targets.base import TargetFlushResult, write_and_verify_batch_to_directory
 
 VOLUME_MARKER_FILENAME = ".amberindex_volume.json"
+_BENIGN_EMPTY_DISK_ENTRIES = frozenset(
+    {"lost+found", "System Volume Information", "$RECYCLE.BIN", ".DS_Store"}
+)
 
 
 class RemovableDiskTarget:
@@ -56,6 +64,18 @@ class RemovableDiskTarget:
     def restore_root(self) -> Path:
         return self.mountpoint
 
+    def _assert_safe_mountpoint(self, root: Path, *, operation: str) -> None:
+        assert_not_readonly_storage(root, config=self.config, operation=operation)
+        for label, internal_dir in (
+            ("STAGING", self.config.paths.staging_root),
+            ("ARTIFACTS", self.config.paths.artifacts_root),
+        ):
+            if paths_overlap(root, internal_dir):
+                raise ReadOnlyStorageViolation(
+                    f"Refusing to {operation} at {root}: overlaps internal {label} directory "
+                    f"({internal_dir})."
+                )
+
     def init_volume(
         self,
         *,
@@ -66,6 +86,7 @@ class RemovableDiskTarget:
         root = self.mountpoint.resolve()
         if not root.is_dir():
             raise FileNotFoundError(f"Removable disk mountpoint does not exist: {root}")
+        self._assert_safe_mountpoint(root, operation="initialize cold disk")
 
         marker = root / VOLUME_MARKER_FILENAME
         if marker.is_file() and not force:
@@ -74,6 +95,27 @@ class RemovableDiskTarget:
                 raise RuntimeError(
                     f"Mountpoint {root} is already initialized as volume "
                     f"{existing_meta.get('volume_id')!r}; pass force=True only if intentional."
+                )
+        elif not marker.is_file() and not force:
+            # Data-safety guard matching `tape init`: refuse initializing a non-empty disk
+            non_trivial = [
+                p.name for p in root.iterdir() if p.name not in _BENIGN_EMPTY_DISK_ENTRIES
+            ]
+            if non_trivial:
+                raise RuntimeError(
+                    f"Refusing to initialize non-empty mountpoint {root} as cold volume "
+                    f"{self.volume_id!r} (contains {len(non_trivial)} existing item(s), e.g. "
+                    f"{non_trivial[0]!r}). Use a dedicated empty cold disk or pass force=True."
+                )
+
+        existing_vol = self.store.get_volume(self.volume_id)
+        if existing_vol is not None and not force:
+            active_locs = self.store.list_locations_for_volume(self.volume_id, active_only=True)
+            if active_locs or existing_vol.get("status") == "sealed":
+                raise RuntimeError(
+                    f"Volume {self.volume_id!r} already exists in catalog "
+                    f"(status={existing_vol['status']}, active_files={len(active_locs)}). "
+                    "Refusing to overwrite; pass force=True only if intentional."
                 )
 
         usage = self.capacity_usage()
@@ -111,6 +153,7 @@ class RemovableDiskTarget:
         root = self.mountpoint.resolve()
         if not root.is_dir():
             raise FileNotFoundError(f"Removable disk mountpoint does not exist: {root}")
+        self._assert_safe_mountpoint(root, operation="flush to cold disk")
 
         vol = self.store.get_volume(self.volume_id)
         if vol is None:
@@ -123,13 +166,17 @@ class RemovableDiskTarget:
             raise RuntimeError(f"Volume {self.volume_id!r} is SEALED (read-only); refusing write.")
 
         marker = root / VOLUME_MARKER_FILENAME
-        if marker.is_file():
-            meta = json.loads(marker.read_text(encoding="utf-8"))
-            if meta.get("volume_id") != self.volume_id:
-                raise RuntimeError(
-                    f"Mounted disk label mismatch: expected {self.volume_id!r}, "
-                    f"found {meta.get('volume_id')!r} at {root}."
-                )
+        if not marker.is_file():
+            raise RuntimeError(
+                f"Missing {VOLUME_MARKER_FILENAME} on {root}; refusing write to unverified disk "
+                f"(expected volume {self.volume_id!r}). Run `amberctl target init-disk` first."
+            )
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+        if meta.get("volume_id") != self.volume_id:
+            raise RuntimeError(
+                f"Mounted disk label mismatch: expected {self.volume_id!r}, "
+                f"found {meta.get('volume_id')!r} at {root}."
+            )
 
         copy_col = "copy_a_verified" if slot == "A" else "copy_b_verified"
         pending_batches = [
@@ -169,6 +216,7 @@ class RemovableDiskTarget:
                 volume_id=self.volume_id,
                 copy_slot=slot,
                 target_mountpoint=root,
+                config=self.config,
             )
             written_ids.append(bid)
 

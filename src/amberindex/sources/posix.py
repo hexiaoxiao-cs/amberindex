@@ -13,6 +13,7 @@ from amberindex.packer import StagingResult, stage_path
 from amberindex.policy import PrivacyPolicy
 from amberindex.scanner import Scanner, ScanStats
 from amberindex.sources.base import SourceInspection
+from amberindex.storage_guard import collect_readonly_storage_roots
 
 
 def compute_volume_cold_coverage(
@@ -124,6 +125,7 @@ class PosixDirectorySource:
             allow_sensitive_on_local=priv.allow_sensitive_on_local,
             tika_locality=self.config.tika.locality,
             remote_tier0_policy=priv.remote_tier0_policy,
+            readonly_roots=collect_readonly_storage_roots(self.config),
         )
         return scanner.scan_volume(
             volume_id=self.volume_id,
@@ -157,4 +159,5 @@ class PosixDirectorySource:
             tika_locality=cfg.tika.locality,
             remote_tier0_policy=cfg.privacy.remote_tier0_policy,
             exclude_dir_names=self.exclude_dir_names,
+            readonly_roots=collect_readonly_storage_roots(cfg),
         )

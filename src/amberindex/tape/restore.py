@@ -19,6 +19,11 @@ from typing import Any
 
 from amberindex.catalog import CatalogStore
 from amberindex.scanner import DEFAULT_CHUNK_BYTES
+from amberindex.storage_guard import (
+    ReadOnlyStorageViolation,
+    assert_not_readonly_storage,
+    paths_overlap,
+)
 
 
 class RestoreError(RuntimeError):
@@ -74,7 +79,10 @@ def _safe_contained_path(root: Path, raw_rel: str, *, label: str) -> Path:
     if not parts or any(part in ("..", "") for part in parts):
         raise RestoreError(f"Refusing path traversal in {label}: {raw_rel!r}")
     resolved_root = root.resolve()
-    candidate = (resolved_root / Path(*parts)).resolve()
+    raw_candidate = resolved_root / Path(*parts)
+    if raw_candidate.is_symlink():
+        raise RestoreError(f"Refusing to overwrite symlink at {label}: {raw_rel!r}")
+    candidate = raw_candidate.resolve()
     if not candidate.is_relative_to(resolved_root) or candidate == resolved_root:
         raise RestoreError(
             f"Refusing {label} escaping root ({resolved_root}): {raw_rel!r}"
@@ -175,14 +183,23 @@ class ElevatorRestorer:
         items: Sequence[RestorePlanItem],
         out_dir: str | Path,
         preserve_rel_path: bool = True,
+        readonly_roots: Sequence[tuple[str, Path]] = (),
     ) -> RestoreReport:
         """Extract elevator-sorted items from a mounted volume root and verify every SHA-256.
 
         For `.tar` members (`container_path != ''`), performs raw `fh.seek(data_offset)` and
         reads exactly `data_size` bytes without instantiating `tarfile`.
+        Refuses writing into `volume_root` or any configured read-only storage backend.
         """
         vol_root = Path(volume_root).resolve()
-        destination_root = Path(out_dir).resolve()
+        destination_root = assert_not_readonly_storage(
+            out_dir, readonly_roots=readonly_roots, operation="restore files"
+        )
+        if paths_overlap(destination_root, vol_root):
+            raise ReadOnlyStorageViolation(
+                f"Refusing to restore into {destination_root}: overlaps source volume root "
+                f"({vol_root}). Restore to a separate recovery directory."
+            )
         destination_root.mkdir(parents=True, exist_ok=True)
 
         sorted_items = sorted(items, key=elevator_sort_key)
@@ -204,6 +221,10 @@ class ElevatorRestorer:
                     basename = PurePosixPath(item.rel_path.replace("\\", "/")).name
                     out_path = _safe_contained_path(
                         destination_root, basename, label="restore output filename"
+                    )
+                if out_path.is_symlink():
+                    raise RestoreError(
+                        f"Refusing to overwrite symlink at restore target: {out_path}"
                     )
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 # Write to a sibling temp file and atomically replace ONLY after SHA-256 passes

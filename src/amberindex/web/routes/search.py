@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,19 @@ from amberindex.web.deps import (
 )
 
 router = APIRouter(tags=["search"])
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ARTIFACT_TYPE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_ARTIFACT_MEDIA_TYPES: dict[str, str] = {
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".opus": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+}
 
 
 @router.get("/api/search", dependencies=[Depends(require_auth)])
@@ -119,6 +133,8 @@ def api_object_detail(
     sha256: str,
     svc: ServicesDep,
 ) -> dict[str, Any]:
+    if not _SHA256_RE.match(sha256):
+        raise HTTPException(status_code=400, detail="Invalid sha256 identifier format")
     obj = svc.store.get_object(sha256)
     if obj is None:
         raise HTTPException(status_code=404, detail=f"Object not found: {sha256}")
@@ -230,6 +246,8 @@ def api_artifact_file(
     artifact_type: str,
     svc: ServicesDep,
 ) -> FileResponse:
+    if not _SHA256_RE.match(sha256) or not _ARTIFACT_TYPE_RE.match(artifact_type):
+        raise HTTPException(status_code=400, detail="Invalid artifact identifier format")
     obj = svc.store.get_object(sha256)
     if obj is None:
         raise HTTPException(status_code=404, detail="Object not found")
@@ -249,21 +267,23 @@ def api_artifact_file(
         raise HTTPException(status_code=404, detail="Artifact not found")
 
     root = svc.config.paths.artifacts_root.resolve()
-    target = (root / str(matching[0]["rel_path"])).resolve()
+    raw_target = root / str(matching[0]["rel_path"])
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=404, detail="Artifact file unavailable on disk")
+    target = raw_target.resolve()
     if root not in target.parents or not target.is_file():
         raise HTTPException(status_code=404, detail="Artifact file unavailable on disk")
 
-    media_type = None
-    if target.suffix.lower() == ".webp":
-        media_type = "image/webp"
-    elif target.suffix.lower() == ".opus":
-        media_type = "audio/ogg"
-    elif target.suffix.lower() in {".jpg", ".jpeg"}:
-        media_type = "image/jpeg"
+    media_type = _SAFE_ARTIFACT_MEDIA_TYPES.get(target.suffix.lower())
+    if media_type is None:
+        raise HTTPException(status_code=403, detail="Disallowed artifact media type")
 
     cache_ctrl = "no-store" if is_tier0 else "private, max-age=3600"
     return FileResponse(
         target,
         media_type=media_type,
-        headers={"Cache-Control": cache_ctrl},
+        headers={
+            "Cache-Control": cache_ctrl,
+            "X-Content-Type-Options": "nosniff",
+        },
     )

@@ -23,6 +23,7 @@ from amberindex.policy import PrivacyDecision, PrivacyPolicy, PrivacyTier
 from amberindex.projector import MeilisearchProjector, SearchIndexClient
 from amberindex.scanner import Scanner
 from amberindex.sources import SourceRegistry, build_default_source_registry
+from amberindex.storage_guard import collect_readonly_storage_roots
 from amberindex.tape.driver import DiskUsage, get_filesystem_usage
 from amberindex.tape.watermark import EvictionEngine
 
@@ -73,6 +74,7 @@ class AmberindexServices:
             allow_sensitive_on_local=priv.allow_sensitive_on_local,
             tika_locality=self.config.tika.locality,
             remote_tier0_policy=priv.remote_tier0_policy,
+            readonly_roots=collect_readonly_storage_roots(self.config),
         )
 
     def build_projector(self) -> MeilisearchProjector:

@@ -40,8 +40,14 @@ id -u amberindex >/dev/null 2>&1 || useradd --system --home "${APP_DIR}" --shell
 id -u meilisearch >/dev/null 2>&1 || useradd --system --home /var/lib/meilisearch --shell /usr/sbin/nologin meilisearch
 id -u ntfy >/dev/null 2>&1 || useradd --system --home /var/cache/ntfy --shell /usr/sbin/nologin ntfy
 
-mkdir -p "${APP_DIR}" "${CFG_DIR}" /opt/tika /var/backups/amberindex /run/amberindex
+mkdir -p "${APP_DIR}" "${CFG_DIR}" /opt/tika /var/backups/amberindex /run/amberindex \
+  /mnt/nas_hot /mnt/immich /mnt/bacula_backup /mnt/nas_artifacts /mnt/tape_staging /mnt/ltfs
 chown postgres:postgres /var/backups/amberindex
+# Primary storage backend mountpoints MUST stay read-only to the `amberindex` user
+chown root:amberindex /mnt/nas_hot /mnt/immich /mnt/bacula_backup
+chmod 0550 /mnt/nas_hot /mnt/immich /mnt/bacula_backup
+chown amberindex:amberindex /mnt/nas_artifacts /run/amberindex
+chmod 0750 /mnt/nas_artifacts /run/amberindex
 
 echo "==> [3/7] Installing uv and AmberIndex Python environment..."
 if ! command -v uv >/dev/null 2>&1; then

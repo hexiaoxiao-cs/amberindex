@@ -88,8 +88,14 @@ services:
     volumes:
       - ./deploy/config:/etc/amberindex:ro
       - ${NAS_HOT_HOST_PATH:-./.data/nas_hot}:/mnt/nas_hot:ro
+      - ${IMMICH_HOST_PATH:-./.data/immich}:/mnt/immich:ro
+      - ${BACULA_HOST_PATH:-./.data/bacula_backup}:/mnt/bacula_backup:ro
       - ${STAGING_HOST_PATH:-./.data/tape_staging}:/mnt/tape_staging:ro
       - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -115,6 +121,10 @@ services:
     volumes:
       - ./deploy/config:/etc/amberindex:ro
       - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -135,6 +145,10 @@ services:
       AMBERINDEX_MEILISEARCH__API_KEY: ${MEILI_MASTER_KEY:-amberindex-dev-master-key-16chars}
     volumes:
       - ./deploy/config:/etc/amberindex:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -162,8 +176,14 @@ services:
     volumes:
       - ./deploy/config:/etc/amberindex:ro
       - ${NAS_HOT_HOST_PATH:-./.data/nas_hot}:/mnt/nas_hot:ro
-      - ${STAGING_HOST_PATH:-./.data/tape_staging}:/mnt/tape_staging
+      - ${IMMICH_HOST_PATH:-./.data/immich}:/mnt/immich:ro
+      - ${BACULA_HOST_PATH:-./.data/bacula_backup}:/mnt/bacula_backup:ro
+      - ${STAGING_HOST_PATH:-./.data/tape_staging}:/mnt/tape_staging:${STAGING_WEB_MODE:-ro}
       - ${ARTIFACTS_HOST_PATH:-./.data/nas_artifacts}:/mnt/nas_artifacts:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -178,6 +198,10 @@ services:
     image: mcr.microsoft.com/presidio-analyzer:latest
     profiles: ["presidio"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "${AMBERINDEX_BIND_ADDR:-127.0.0.1}:${PRESIDIO_PORT:-3000}:3000"
     networks:

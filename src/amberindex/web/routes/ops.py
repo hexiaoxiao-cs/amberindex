@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.tape.watermark import query_bareos_uncopied_jobs
 from amberindex.web.deps import (
     ScanActionRequest,
@@ -242,6 +243,7 @@ def api_action_reindex(svc: ServicesDep) -> dict[str, Any]:
 @router.post("/api/actions/abort", dependencies=[Depends(require_csrf_action)])
 def api_action_abort(svc: ServicesDep) -> dict[str, Any]:
     flag = svc.config.paths.abort_flag_file
+    assert_not_readonly_storage(flag, config=svc.config, operation="write abort flag")
     flag.parent.mkdir(parents=True, exist_ok=True)
     flag.write_text("abort\n", encoding="utf-8")
     return {"ok": True, "abort_flag_file": str(flag)}

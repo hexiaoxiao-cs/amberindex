@@ -106,9 +106,20 @@ class ScanStats:
     enqueued_stage1_jobs: int = 0
 
 
-def _unlink_purged_artifacts(artifacts_root: Path | None, rel_paths: Sequence[str]) -> None:
+def _unlink_purged_artifacts(
+    artifacts_root: Path | None,
+    rel_paths: Sequence[str],
+    *,
+    readonly_roots: Sequence[tuple[str, Path]] = (),
+) -> None:
     if artifacts_root is None:
         return
+    if readonly_roots:
+        from amberindex.storage_guard import assert_not_readonly_storage
+
+        assert_not_readonly_storage(
+            artifacts_root, readonly_roots=readonly_roots, operation="purge derived artifacts"
+        )
     resolved_root = artifacts_root.resolve()
     for rel_path in rel_paths:
         raw_target = resolved_root / rel_path
@@ -143,6 +154,7 @@ class Scanner:
         remote_tier0_policy: str = "block",
         registry: PluginRegistry | None = None,
         config: AmberindexConfig | None = None,
+        readonly_roots: Sequence[tuple[str, Path]] = (),
     ) -> None:
         self.store = store
         self.policy = policy
@@ -150,6 +162,7 @@ class Scanner:
         self.chunk_size = chunk_size
         self.registry = registry
         self.config = config
+        self.readonly_roots = tuple(readonly_roots)
         self.stage1_plugins = (
             tuple(registry.names_for_stage(1)) if registry is not None else tuple(stage1_plugins)
         )
@@ -295,7 +308,10 @@ class Scanner:
                     if upsert_res.downgraded_to_tier0:
                         stats.tier0_downgrades += 1
                         _unlink_purged_artifacts(
-                            self.artifacts_root, upsert_res.purged_artifact_paths
+                            self.artifacts_root,
+                            upsert_res.purged_artifact_paths,
+                            readonly_roots=self.readonly_roots
+                            + ((volume_id, root),),
                         )
                         self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
                     continue
@@ -321,7 +337,9 @@ class Scanner:
                 if upsert_res.downgraded_to_tier0:
                     stats.tier0_downgrades += 1
                     _unlink_purged_artifacts(
-                        self.artifacts_root, upsert_res.purged_artifact_paths
+                        self.artifacts_root,
+                        upsert_res.purged_artifact_paths,
+                        readonly_roots=self.readonly_roots + ((volume_id, root),),
                     )
 
                 self.store.upsert_location(

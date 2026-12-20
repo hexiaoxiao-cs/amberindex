@@ -9,17 +9,22 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from amberindex.catalog import CatalogStore
 from amberindex.packer import validate_safe_batch_id
 from amberindex.policy import normalize_rel_path
 from amberindex.scanner import compute_sha256
+from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.tape.driver import DiskUsage
+
+if TYPE_CHECKING:
+    from amberindex.config import AmberindexConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +74,20 @@ def write_and_verify_batch_to_directory(
     volume_id: str,
     copy_slot: str,
     target_mountpoint: Path,
+    config: AmberindexConfig | None = None,
+    readonly_roots: Sequence[tuple[str, Path]] = (),
 ) -> int:
     """Sequentially copy a staged batch to any POSIX-mounted cold target (LTFS or HDD),
     drop OS page cache, readback-verify every SHA-256, cross-check against catalog locations,
     and record verified cold locations in PostgreSQL SoT.
     """
     validate_safe_batch_id(batch_id)
+    assert_not_readonly_storage(
+        target_mountpoint,
+        config=config,
+        readonly_roots=readonly_roots,
+        operation="flush cold archive batch",
+    )
     staging_batches_root = (staging_root / "batches").resolve()
     staging_batch_dir = (staging_batches_root / batch_id).resolve()
     if (
@@ -92,7 +105,15 @@ def write_and_verify_batch_to_directory(
             f"Refusing to flush batch {batch_id!r}: no active STAGING locations in catalog."
         )
 
-    target_batch_dir = target_mountpoint / "batches" / batch_id
+    target_batches_root = (target_mountpoint / "batches").resolve()
+    raw_target_batch_dir = target_mountpoint / "batches" / batch_id
+    if raw_target_batch_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlink cold target batch directory: {raw_target_batch_dir}")
+    target_batch_dir = raw_target_batch_dir.resolve()
+    if not target_batch_dir.is_relative_to(target_batches_root) or (
+        target_batch_dir == target_batches_root
+    ):
+        raise RuntimeError(f"Unsafe target batch directory escaping mount: {target_batch_dir}")
     target_batch_dir.mkdir(parents=True, exist_ok=True)
 
     # Collect physical files in staging batch (both `.tar` bundles and loose files)
@@ -104,7 +125,14 @@ def write_and_verify_batch_to_directory(
             if not src.is_symlink() and src.is_file():
                 rel_under_batch = src.relative_to(staging_batch_dir)
                 target_rel = normalize_rel_path(Path("batches") / batch_id / rel_under_batch)
-                files_to_copy.append((src, target_batch_dir / rel_under_batch, target_rel))
+                dst_candidate = target_batch_dir / rel_under_batch
+                if dst_candidate.is_symlink() or not dst_candidate.resolve().is_relative_to(
+                    target_batch_dir
+                ):
+                    raise RuntimeError(
+                        f"Refusing unsafe cold target file destination: {dst_candidate}"
+                    )
+                files_to_copy.append((src, dst_candidate, target_rel))
 
     # 1. Sequential stream write to cold target
     written_bytes = 0

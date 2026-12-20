@@ -14,6 +14,12 @@ Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Zero filesystem write access: projects PostgreSQL SoT into Meilisearch only
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/mnt/tape_staging -/mnt/nas_artifacts -/mnt/ltfs
+CapabilityBoundingSet=
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

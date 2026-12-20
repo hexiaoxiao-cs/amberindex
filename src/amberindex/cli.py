@@ -22,6 +22,7 @@ from amberindex.packer import stage_path
 from amberindex.policy import PrivacyPolicy, load_policy
 from amberindex.projector import MeilisearchAdapter, SearchIndexClient
 from amberindex.services import AmberindexServices
+from amberindex.storage_guard import assert_not_readonly_storage, collect_readonly_storage_roots
 from amberindex.tape.agent import TapeAgent, TapeWatcher
 from amberindex.tape.bareos import verify_bareos_dir_config, verify_bareos_sd_config
 from amberindex.tape.driver import DiskUsage, RealLtoDriver, TapeDriver, get_filesystem_usage
@@ -333,6 +334,7 @@ def stage(
             allow_sensitive_on_local=cfg.privacy.allow_sensitive_on_local,
             tika_locality=cfg.tika.locality,
             remote_tier0_policy=cfg.privacy.remote_tier0_policy,
+            readonly_roots=collect_readonly_storage_roots(cfg),
         )
         console.print(
             f"[green]Staged {result.batch_id}[/green] -> pair={result.pair_id}, "
@@ -503,6 +505,7 @@ def restore(
                 volume_root=vol_root,
                 items=items,
                 out_dir=out,
+                readonly_roots=collect_readonly_storage_roots(rt.config),
             )
             total_files += len(report.items)
             total_bytes += report.total_bytes
@@ -707,6 +710,7 @@ def abort(
     """Touch `/run/amberindex/abort` to cancel an active 30s auto-flush countdown."""
     with _get_runtime(config) as rt:
         flag = rt.config.paths.abort_flag_file
+        assert_not_readonly_storage(flag, config=rt.config, operation="write abort flag")
         flag.parent.mkdir(parents=True, exist_ok=True)
         flag.write_text("abort\n", encoding="utf-8")
         console.print(f"[yellow]Abort signal written:[/yellow] {flag}")

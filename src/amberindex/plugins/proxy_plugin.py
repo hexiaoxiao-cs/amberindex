@@ -18,6 +18,7 @@ from amberindex.plugins.base import (
     mime_matches,
 )
 from amberindex.policy import PrivacyTier
+from amberindex.storage_guard import assert_not_readonly_storage
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
@@ -268,6 +269,10 @@ class ProxyPlugin:
             return ExtractionResult(skipped=True, skip_reason=f"Unsupported mime {ctx.mime_type}")
         if ctx.source_path is None or not ctx.source_path.is_file():
             return ExtractionResult(skipped=True, skip_reason="No online source file available")
+
+        assert_not_readonly_storage(
+            ctx.artifacts_root, config=ctx.config, operation="write proxy artifact"
+        )
 
         norm_mime = ctx.mime_type.split(";", 1)[0].strip().lower()
         if norm_mime.startswith("image/"):

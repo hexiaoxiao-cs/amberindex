@@ -7,5 +7,8 @@ Type=oneshot
 User=root
 Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
 ExecStart=/opt/amberindex/.venv/bin/amberctl watermark
+# Eviction operates ONLY on staging batches; primary storage backends stay strictly read-only
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup
+UMask=0027
 StandardOutput=journal
 StandardError=journal

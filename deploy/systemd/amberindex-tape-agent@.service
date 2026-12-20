@@ -9,5 +9,8 @@ User=root
 Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
 ExecStart=/opt/amberindex/.venv/bin/amberctl tape run-once
 TimeoutStartSec=0
+# Even the root tape hardware plane MUST NEVER write to primary storage backends
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup
+UMask=0027
 StandardOutput=journal
 StandardError=journal

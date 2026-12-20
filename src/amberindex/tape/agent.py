@@ -154,6 +154,7 @@ class TapeAgent:
             volume_id=volume_id,
             copy_slot=copy_slot,
             target_mountpoint=mountpoint,
+            config=self.config,
         )
 
     def handle_tape_insertion(self) -> TapeAgentResult:

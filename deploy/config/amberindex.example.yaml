@@ -9,6 +9,8 @@ paths:
   artifacts_root: /mnt/nas_artifacts
   ltfs_mountpoint: /mnt/ltfs
   bacula_backup_root: /mnt/bacula_backup
+  # Optional extra primary storage backend roots enforced strictly read-only
+  readonly_storage_roots: []
   policy_file: /etc/amberindex/policy.yaml
   abort_flag_file: /run/amberindex/abort
   drive_lock_file: /var/lock/lto9.lock
@@ -140,3 +142,5 @@ web:
   # Optional bearer token (strongly recommended when exposing outside trusted LAN)
   auth_token: null
   csrf_protect_actions: true
+  # Set true to disable all mutating `/api/actions/*` endpoints in Web UI (pure read-only UI)
+  read_only_mode: false
