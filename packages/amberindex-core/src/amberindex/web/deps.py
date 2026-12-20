@@ -17,12 +17,11 @@ from pydantic import BaseModel, Field
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.db import Database
+from amberindex.fs_utils import BaculaUncopiedSummary, DiskUsage, get_filesystem_usage
 from amberindex.notify import Notifier
 from amberindex.policy import PrivacyPolicy
 from amberindex.projector import SearchIndexClient
 from amberindex.services import AmberindexServices
-from amberindex.tape.driver import DiskUsage, get_filesystem_usage
-from amberindex.tape.watermark import BaculaUncopiedSummary
 
 
 class PolicyCheckRequest(BaseModel):

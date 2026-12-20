@@ -9,12 +9,12 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from amberindex.bareos_sync import (
+from amberindex.compliance import infer_volume_topology
+from amberindex.desensitize import build_desensitizer
+from amberindex.location_fmt import (
     format_bareos_restore_command,
     parse_bareos_container_path,
 )
-from amberindex.compliance import infer_volume_topology
-from amberindex.desensitize import build_desensitizer
 from amberindex.policy import PrivacyTier
 from amberindex.web.deps import (
     ServicesDep,

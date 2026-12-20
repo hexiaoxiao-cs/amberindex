@@ -71,7 +71,14 @@ def api_action_source_scan(source_name: str, svc: ServicesDep) -> dict[str, Any]
 def api_immich_status(svc: ServicesDep) -> dict[str, Any]:
     """Backwards-compatible Immich status endpoint powered by `SourceRegistry`."""
     reg = svc.as_core_services().build_source_registry()
-    insp = reg.get("immich").inspect()
+    try:
+        src = reg.get("immich")
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=501,
+            detail="Immich connector is not installed (install package `amberindex-connectors`).",
+        ) from exc
+    insp = src.inspect()
     extra = insp.extra
     return {
         "enabled": bool(extra.get("enabled", False)),

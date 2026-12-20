@@ -6,10 +6,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from amberindex.bareos_sync import BareosCatalogSyncer
 from amberindex.compliance import ComplianceEvaluator
 from amberindex.storage_guard import assert_not_readonly_storage
-from amberindex.tape.watermark import query_bareos_uncopied_jobs
 from amberindex.web.deps import (
     ScanActionRequest,
     ServicesDep,
@@ -109,19 +107,28 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
             "oldest_job_age_days": round(b.oldest_job_age_days, 2),
         }
     elif cfg.database.track1_catalog_dsn:
+        query_fn = None
         try:
-            b = query_bareos_uncopied_jobs(
-                cfg.database.track1_catalog_dsn,
-                disk_pool=cfg.tape.track1_disk_pool,
-            )
-            bareos_info = {
-                "engine": cfg.tape.track1_engine,
-                "job_count": b.job_count,
-                "total_bytes": b.total_bytes,
-                "oldest_job_age_days": round(b.oldest_job_age_days, 2),
-            }
-        except Exception as exc:
-            bareos_info = {"engine": cfg.tape.track1_engine, "error": type(exc).__name__}
+            from amberindex.bareos_sync import query_bareos_uncopied_jobs as query_fn
+        except ModuleNotFoundError:
+            try:
+                from amberindex.tape.watermark import query_bareos_uncopied_jobs as query_fn
+            except ModuleNotFoundError:
+                query_fn = None
+        if query_fn is not None:
+            try:
+                b = query_fn(
+                    cfg.database.track1_catalog_dsn,
+                    disk_pool=cfg.tape.track1_disk_pool,
+                )
+                bareos_info = {
+                    "engine": cfg.tape.track1_engine,
+                    "job_count": b.job_count,
+                    "total_bytes": b.total_bytes,
+                    "oldest_job_age_days": round(b.oldest_job_age_days, 2),
+                }
+            except Exception as exc:
+                bareos_info = {"engine": cfg.tape.track1_engine, "error": type(exc).__name__}
 
     return {
         "app_title": cfg.web.title,
@@ -179,11 +186,17 @@ def api_volumes(svc: ServicesDep) -> dict[str, Any]:
 
 @router.get("/api/batches", dependencies=[Depends(require_auth)])
 def api_batches(svc: ServicesDep) -> dict[str, Any]:
-    engine = svc.as_core_services().build_eviction_engine()
+    try:
+        engine = svc.as_core_services().build_eviction_engine()
+    except RuntimeError:
+        engine = None
     items: list[dict[str, Any]] = []
     for batch in svc.store.list_staging_batches(unevicted_only=False):
         bid = str(batch["batch_id"])
-        can_evict, reason = engine.evaluate_batch_eviction(bid)
+        if engine is not None:
+            can_evict, reason = engine.evaluate_batch_eviction(bid)
+        else:
+            can_evict, reason = False, "archiver_not_installed"
         under_rep = svc.store.count_under_replicated_files_in_batch(bid)
         items.append(
             {
@@ -263,7 +276,11 @@ def api_action_abort(svc: ServicesDep) -> dict[str, Any]:
 
 @router.post("/api/actions/evict", dependencies=[Depends(require_csrf_action)])
 def api_action_evict(svc: ServicesDep) -> dict[str, Any]:
-    res = svc.as_core_services().build_eviction_engine().evict_eligible_batches()
+    try:
+        engine = svc.as_core_services().build_eviction_engine()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    res = engine.evict_eligible_batches()
     return {
         "evicted_batches": list(res.evicted_batches),
         "blocked_batches": dict(res.blocked_batches),
@@ -273,6 +290,13 @@ def api_action_evict(svc: ServicesDep) -> dict[str, Any]:
 
 @router.post("/api/actions/bareos/sync", dependencies=[Depends(require_csrf_action)])
 def api_action_bareos_sync(svc: ServicesDep) -> dict[str, Any]:
+    try:
+        from amberindex.bareos_sync import BareosCatalogSyncer
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=501,
+            detail="Bareos catalog sync requires the `amberindex-connectors` package.",
+        ) from exc
     dsn = svc.config.bareos.catalog_dsn or svc.config.database.track1_catalog_dsn
     if not dsn:
         raise HTTPException(

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amberindex-archiver"
+version = "0.1.0"
+description = "Cold archive executors: tar packer, O(1) elevator restore, LTO-9 LTFS tape automation, Blu-ray WORM, Cold HDD & offsite remote NAS"
+requires-python = ">=3.12"
+dependencies = [
+    "amberindex-core",
+    "zstandard>=0.23.0",
+]
+
+[project.entry-points."amberindex.cli"]
+archiver = "amberindex.archiver.cli:register_cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/amberindex"]

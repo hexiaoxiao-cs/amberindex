@@ -1,16 +1,23 @@
-"""Plug-and-play backup sources package (`nas-hot`, `immich`, and entry-point extensions)."""
+"""Plug-and-play backup sources (`nas-hot`, NAS volumes & entry-point connector plugins)."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
 from amberindex.policy import PrivacyPolicy
 from amberindex.sources.base import BackupSource, SourceInspection, SourceRegistry
-from amberindex.sources.immich import ImmichSource
 from amberindex.sources.posix import PosixDirectorySource
+
+try:
+    from amberindex.connectors.immich_source import ImmichSource as _ImmichSource
+except ModuleNotFoundError:
+    _ImmichSource = None  # type: ignore[assignment,misc]
+
+ImmichSource: Any = _ImmichSource
 
 
 def build_default_source_registry(
@@ -20,9 +27,9 @@ def build_default_source_registry(
     policy: PrivacyPolicy,
     notifier: Notifier | None = None,
     volume_roots: dict[str, Path] | None = None,
-    discover_entry_points: bool = False,
+    discover_entry_points: bool = True,
 ) -> SourceRegistry:
-    """Create a `SourceRegistry` populated with `nas-hot` and `immich` sources."""
+    """Create a `SourceRegistry` populated with POSIX NAS sources plus installed connectors."""
     registry = SourceRegistry()
     nas_root = (volume_roots or {}).get("NAS-HOT", config.paths.nas_hot_root)
     registry.register(
@@ -50,14 +57,6 @@ def build_default_source_registry(
                 label=nas_vol.label,
             )
         )
-    registry.register(
-        ImmichSource(
-            store=store,
-            config=config,
-            policy=policy,
-            notifier=notifier,
-        )
-    )
     if discover_entry_points:
         registry.discover_entry_points(
             factory_kwargs={
@@ -66,6 +65,16 @@ def build_default_source_registry(
                 "policy": policy,
                 "notifier": notifier,
             }
+        )
+    # Fallback when `amberindex-connectors` is on PYTHONPATH without installed entry-point dist-info
+    if "immich" not in registry.names() and _ImmichSource is not None:
+        registry.register(
+            _ImmichSource(
+                store=store,
+                config=config,
+                policy=policy,
+                notifier=notifier,
+            )
         )
     return registry
 

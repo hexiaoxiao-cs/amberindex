@@ -20,17 +20,19 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.notify import Notifier
-from amberindex.packer import StagingResult, stage_path
 from amberindex.policy import PrivacyPolicy, PrivacyTier, normalize_rel_path
 from amberindex.scanner import Scanner, ScanStats, compute_sha256
 from amberindex.storage_guard import assert_not_readonly_storage, collect_readonly_storage_roots
+
+if TYPE_CHECKING:
+    from amberindex.packer import StagingResult
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
@@ -554,6 +556,13 @@ class ImmichBackupManager:
         scan_stats = self.scan()
         target_pair = pair_id or icfg.default_tape_pair
         cfg = self.config
+
+        try:
+            from amberindex.packer import stage_path
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "Staging Immich cold archive batches requires the `amberindex-archiver` package."
+            ) from exc
 
         staging_res = stage_path(
             source_path=icfg.upload_location,

@@ -32,6 +32,12 @@ from psycopg.rows import dict_row
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
+from amberindex.fs_utils import BaculaUncopiedSummary
+from amberindex.location_fmt import (
+    format_bareos_container_path,
+    format_bareos_restore_command,
+    parse_bareos_container_path,
+)
 from amberindex.policy import PrivacyPolicy, normalize_rel_path
 from amberindex.scanner import detect_mime_type
 
@@ -41,10 +47,6 @@ _BAREOS_B64_ALPHABET = (
 )
 _BAREOS_B64_MAP: dict[str, int] = {ch: idx for idx, ch in enumerate(_BAREOS_B64_ALPHABET)}
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_BAREOS_CONTAINER_RE = re.compile(
-    r"^bareos:job=(?P<job_id>\d+):client=(?P<client>[^:]*):files=(?P<files>[^:]*)"
-    r":part=(?P<part>\d+/\d+)(?::type=(?P<job_type>[^:]*))?(?::pool=(?P<pool>.*))?$"
-)
 
 
 def decode_bareos_sha256(raw_md5_col: str | None) -> str | None:
@@ -155,45 +157,55 @@ def decode_bareos_lstat(lstat: str | None) -> BareosLStat:
     )
 
 
-def format_bareos_container_path(
+def query_bareos_uncopied_jobs(
+    catalog_dsn: str,
     *,
-    job_id: int,
-    client_name: str,
-    start_file: int,
-    end_file: int,
-    part_index: int,
-    total_parts: int,
-    job_type: str = "B",
-    pool_name: str = "",
-) -> str:
-    """Encode Bareos job & physical tape position into deterministic `locations.container_path`."""
-    safe_client = client_name.replace(":", "_")
-    safe_pool = pool_name.replace(":", "_")
-    return (
-        f"bareos:job={job_id}:client={safe_client}:files={start_file}-{end_file}"
-        f":part={part_index}/{total_parts}:type={job_type}:pool={safe_pool}"
-    )
+    disk_pool: str | None = None,
+) -> BaculaUncopiedSummary:
+    """Query Bareos/Bacula PostgreSQL Catalog read-only for uncopied DiskPool backup jobs."""
+    with psycopg.connect(
+        catalog_dsn,
+        row_factory=dict_row,
+        options="-c default_transaction_read_only=on",
+    ) as conn:
+        conn.read_only = True
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS job_count,
+                    COALESCE(SUM(j.jobbytes), 0) AS total_bytes,
+                    EXTRACT(EPOCH FROM (now() - MIN(j.endtime))) / 86400.0 AS oldest_age_days
+                FROM job j
+                JOIN pool p ON p.poolid = j.poolid
+                WHERE j.type = 'B'
+                  AND j.jobstatus IN ('T', 'W')
+                  AND (%(disk_pool)s::text IS NULL OR p.name = %(disk_pool)s)
+                  AND j.jobid NOT IN (
+                      SELECT priorjobid FROM job WHERE priorjobid IS NOT NULL AND priorjobid > 0
+                  )
+                """,
+                {"disk_pool": disk_pool},
+            )
+            row = cur.fetchone()
+            if not row:
+                return BaculaUncopiedSummary()
+            return BaculaUncopiedSummary(
+                job_count=int(row["job_count"] or 0),
+                total_bytes=int(row["total_bytes"] or 0),
+                oldest_job_age_days=float(row["oldest_age_days"] or 0.0),
+            )
 
 
-def parse_bareos_container_path(container_path: str) -> dict[str, Any] | None:
-    """Parse structured Bareos metadata from `locations.container_path` for UI/CLI display."""
-    match = _BAREOS_CONTAINER_RE.match(container_path or "")
-    if not match:
-        return None
-    return {
-        "job_id": int(match.group("job_id")),
-        "client": match.group("client"),
-        "tape_files": match.group("files"),
-        "part": match.group("part"),
-        "job_type": match.group("job_type") or "B",
-        "pool": match.group("pool") or "",
-    }
+query_bacula_uncopied_jobs = query_bareos_uncopied_jobs
 
 
-def format_bareos_restore_command(*, job_id: int, full_path: str) -> str:
-    """Generate a safe, copyable `bconsole` restore command hint (read-only suggestion)."""
-    escaped = full_path.replace("\\", "\\\\").replace('"', '\\"')
-    return f'bconsole <<< \'restore jobid={job_id} file="{escaped}" yes\''
+# Re-exported from `amberindex.location_fmt` for backward compatibility.
+__all_formatters__ = (
+    format_bareos_container_path,
+    parse_bareos_container_path,
+    format_bareos_restore_command,
+)
 
 
 @dataclass(frozen=True, slots=True)

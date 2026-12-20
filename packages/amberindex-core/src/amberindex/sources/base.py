@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from amberindex.packer import StagingResult
 from amberindex.scanner import ScanStats
+
+if TYPE_CHECKING:
+    from amberindex.packer import StagingResult
 
 
 @dataclass(frozen=True, slots=True)

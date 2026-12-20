@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.immich import ImmichBackupManager
 from amberindex.notify import Notifier
-from amberindex.packer import StagingResult
 from amberindex.policy import PrivacyPolicy
 from amberindex.scanner import ScanStats
 from amberindex.sources.base import SourceInspection
+
+if TYPE_CHECKING:
+    from amberindex.packer import StagingResult
 
 
 class ImmichSource:
@@ -93,3 +95,14 @@ class ImmichSource:
     ) -> StagingResult:
         res = self.manager.stage_backup(pair_id=pair_id, pack_small=pack_small)
         return res.staging_result
+
+
+def create_immich_source(
+    *,
+    store: CatalogStore,
+    config: AmberindexConfig,
+    policy: PrivacyPolicy,
+    notifier: Notifier | None = None,
+) -> ImmichSource:
+    """Entry-point factory for `amberindex.sources` (`immich`)."""
+    return ImmichSource(store=store, config=config, policy=policy, notifier=notifier)

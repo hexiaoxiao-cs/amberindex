@@ -15,6 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from amberindex.fs_utils import (
+    DiskUsage as DiskUsage,
+)
+from amberindex.fs_utils import (
+    get_filesystem_usage as get_filesystem_usage,
+)
+
 TapeFormat = Literal["ltfs", "bareos", "bacula", "blank", "unknown"]
 
 _ARC_LABEL_RE = re.compile(r"\b(ARC-\d{3,}[AB])\b")
@@ -52,30 +59,7 @@ class EncryptionStatus:
     ckod: bool
 
 
-@dataclass(frozen=True, slots=True)
-class DiskUsage:
-    total_bytes: int
-    used_bytes: int
-    free_bytes: int
-
-    @property
-    def usage_ratio(self) -> float:
-        if self.total_bytes <= 0:
-            return 0.0
-        return self.used_bytes / self.total_bytes
-
-    @property
-    def usage_percent(self) -> float:
-        return self.usage_ratio * 100.0
-
-
-def get_filesystem_usage(path: str | Path) -> DiskUsage:
-    """Query POSIX filesystem disk usage via `os.statvfs`."""
-    st = os.statvfs(str(path))
-    total = int(st.f_frsize * st.f_blocks)
-    free = int(st.f_frsize * st.f_bavail)
-    used = max(0, total - int(st.f_frsize * st.f_bfree))
-    return DiskUsage(total_bytes=total, used_bytes=used, free_bytes=free)
+# `DiskUsage` and `get_filesystem_usage` are re-exported from `amberindex.fs_utils`.
 
 
 class TapeDriver(Protocol):

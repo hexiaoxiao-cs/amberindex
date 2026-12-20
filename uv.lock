@@ -6,10 +6,89 @@ resolution-markers = [
     "python_full_version < '3.14'",
 ]
 
+[manifest]
+members = [
+    "amberindex",
+    "amberindex-archiver",
+    "amberindex-connectors",
+    "amberindex-core",
+]
+
 [[package]]
 name = "amberindex"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
+dependencies = [
+    { name = "amberindex-archiver" },
+    { name = "amberindex-connectors" },
+    { name = "amberindex-core" },
+]
+
+[package.optional-dependencies]
+presidio = [
+    { name = "amberindex-core", extra = ["presidio"] },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "amberindex-archiver", editable = "packages/amberindex-archiver" },
+    { name = "amberindex-connectors", editable = "packages/amberindex-connectors" },
+    { name = "amberindex-core", editable = "packages/amberindex-core" },
+    { name = "amberindex-core", extras = ["presidio"], marker = "extra == 'presidio'", editable = "packages/amberindex-core" },
+]
+provides-extras = ["presidio"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.3.0" },
+    { name = "ruff", specifier = ">=0.8.0" },
+]
+
+[[package]]
+name = "amberindex-archiver"
+version = "0.1.0"
+source = { editable = "packages/amberindex-archiver" }
+dependencies = [
+    { name = "amberindex-core" },
+    { name = "zstandard" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "amberindex-core", editable = "packages/amberindex-core" },
+    { name = "zstandard", specifier = ">=0.23.0" },
+]
+
+[[package]]
+name = "amberindex-connectors"
+version = "0.1.0"
+source = { editable = "packages/amberindex-connectors" }
+dependencies = [
+    { name = "amberindex-core" },
+]
+
+[package.optional-dependencies]
+presidio = [
+    { name = "amberindex-core", extra = ["presidio"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "amberindex-core", editable = "packages/amberindex-core" },
+    { name = "amberindex-core", extras = ["presidio"], marker = "extra == 'presidio'", editable = "packages/amberindex-core" },
+]
+provides-extras = ["presidio"]
+
+[[package]]
+name = "amberindex-core"
+version = "0.1.0"
+source = { editable = "packages/amberindex-core" }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
@@ -24,7 +103,6 @@ dependencies = [
     { name = "rich" },
     { name = "typer" },
     { name = "uvicorn", extra = ["standard"] },
-    { name = "zstandard" },
 ]
 
 [package.optional-dependencies]
@@ -32,12 +110,6 @@ presidio = [
     { name = "presidio-analyzer" },
     { name = "presidio-anonymizer" },
     { name = "spacy" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
 ]
 
 [package.metadata]
@@ -58,15 +130,8 @@ requires-dist = [
     { name = "spacy", marker = "extra == 'presidio'", specifier = ">=3.7.0" },
     { name = "typer", specifier = ">=0.15.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
-    { name = "zstandard", specifier = ">=0.23.0" },
 ]
 provides-extras = ["presidio"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.3.0" },
-    { name = "ruff", specifier = ">=0.8.0" },
-]
 
 [[package]]
 name = "annotated-doc"

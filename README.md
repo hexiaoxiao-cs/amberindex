@@ -113,15 +113,28 @@ flowchart LR
 
 ---
 
+## Modular Workspace Architecture (3 Independent Packages)
+
+AmberIndex is organized as a single-repo **`uv` Workspace** with three cleanly separated PEP 420 packages sharing the `amberindex.*` namespace—so a read-only Search/Web node never even installs tape, optical, or disk-writing code:
+
+| Package | Role & Responsibility | Install Command |
+| --- | --- | --- |
+| **`amberindex-core`** | Strictly read-only Universal Search & Catalog Brain: PostgreSQL 17 + `pgvector` SoT, fast `os.scandir()` + parallel SHA-256 scanner, Stage 1/2 plugin workers, Microsoft Presidio desensitization, 3-2-1-1-0 `ProtectionProfiles` compliance radar, Meilisearch projector, FastAPI Web UI & core `amberctl`. **Zero storage-writing code.** | `uv sync --no-dev --package amberindex-core` |
+| **`amberindex-connectors`** | Strictly read-only external catalog & source connectors: **Immich** library/DB/API sync + **Bareos** PostgreSQL catalog SHA-256 → physical tape volume sync. Auto-registers via `amberindex.sources` & `amberindex.cli` entry points. | `uv sync --no-dev --package amberindex-connectors [--extra presidio]` |
+| **`amberindex-archiver`** | Cold media hardware & mover executors: uncompressed PAX `.tar` packer, O(1) `lseek` elevator restore, LTO-9 LTFS `stenc` automation, removable cold HDDs, Blu-ray/M-DISC WORM (`par2` + UDF 2.50 ISO), offsite/remote NAS `rclone` verification/sync. Auto-registers via `amberindex.cli`. | `uv sync --no-dev --package amberindex-archiver` |
+
+---
+
 ## Modular Extension Points
 
-AmberIndex is structured around four clean `Protocol` contracts—all discoverable via standard Python `entry_points` so new capabilities plug in without editing core engine files:
+AmberIndex is structured around five clean `Protocol` / `entry_points` contracts so new capabilities plug in without editing core engine files:
 
 | Extension Point | Package | `entry_points` Group | Built-in Implementations |
 | --- | --- | --- | --- |
+| **CLI Command Plugins** | `amberindex.cli` | `amberindex.cli` | `amberindex-connectors` (`immich`, `bareos`), `amberindex-archiver` (`stage`, `restore`, `tape`, `target`, `optical`, `remote`) |
 | **Metadata / AI Extractors** | `amberindex.plugins` | `amberindex.plugins` | `ExifToolPlugin`, `TikaPlugin`, `ProxyPlugin`, `Qwen4UnderstandPlugin`, `EmbedderPlugin` |
-| **Backup Sources** | `amberindex.sources` | `amberindex.sources` | `PosixDirectorySource` (`nas-hot`), `ImmichSource` (`immich`) |
-| **Cold Archive Targets** | `amberindex.targets` | `amberindex.targets` | `LtfsTapeTarget` (`ltfs`), `RemovableDiskTarget` (`disk`) |
+| **Backup Sources** | `amberindex.sources` | `amberindex.sources` | `PosixDirectorySource` (`nas-hot`, multi-NAS `nas_volumes`), `ImmichSource` (`immich`) |
+| **Cold Archive Targets** | `amberindex.targets` | `amberindex.targets` | `LtfsTapeTarget`, `RemovableDiskTarget`, `OpticalDiscTarget` (Blu-ray WORM), `RemoteNasTarget` (offsite/China NAS) |
 | **Redaction Backends** | `amberindex.desensitize` | Composable via `extra_backends` | `DeterministicSecretBackend`, `PresidioLocalBackend`, `PresidioHttpBackend` |
 
 Plugins are self-describing: an `ExtractorPlugin` declares its own `stage`, `depends_on`, `endpoint_locality(config)`, and `to_search_fields(payload)` hook—the `Worker` DAG runner and `MeilisearchProjector` automatically wire upstream dependencies, privacy gating, and search index projection with zero hardcoded plugin names.
@@ -180,11 +193,15 @@ For deploying `tape-agent`, `udev` rules, `stenc` AES-256 key setup, and Bareos/
 ### Local CLI Setup (`uv`, Python 3.12+)
 
 ```bash
-# Base install
+# Full all-in-one developer install (core + connectors + archiver + dev tools)
 uv sync
 
-# With in-process Microsoft Presidio NER (optional)
-uv sync --extra presidio
+# Or install only what a specific node needs:
+uv sync --no-dev --package amberindex-core                          # Read-only search brain only
+uv sync --no-dev --package amberindex-connectors --extra presidio   # Search + Immich/Bareos + Presidio
+uv sync --no-dev --package amberindex-archiver                      # Cold media control node
+
+# Optional spaCy language models for in-process Microsoft Presidio NER:
 uv run python -m spacy download en_core_web_sm
 # Optional Chinese NER support:
 # uv run python -m spacy download zh_core_web_sm
@@ -215,32 +232,36 @@ Launch the lightweight built-in FastAPI Web UI (`amberctl web --host 127.0.0.1 -
 
 ## CLI Reference (`amberctl`)
 
-### Catalog, Search & Indexing
+### Catalog, Search, Compliance & Indexing (`amberindex-core`)
 ```bash
 amberctl migrate                                        # Apply PostgreSQL 17 + pgvector migrations
-amberctl status                                         # Watermark, batches, Bareos queue, volumes, jobs
-amberctl scan --volume NAS-HOT                          # Read-only incremental stat_cache + SHA-256 scan
-amberctl search "kyoto sunset" --hybrid --vol ARC-001A  # Hybrid search enriched with live PG locations
+amberctl status                                         # Watermark, batches, Track 1 queue, volumes, jobs
+amberctl scan --volume NAS-HOT                          # Read-only incremental scandir + parallel SHA-256 scan
+amberctl search "kyoto sunset" --hybrid --vol ARC-001A  # Universal hybrid search + Where-to-Find locations
 amberctl locate <sha256>                                # Full 1:N location ledger & derived lineage
+amberctl compliance                                     # 3-2-1-1-0 Protection Profiles gap radar
 amberctl reindex --full                                 # Rebuild Meilisearch completely from PostgreSQL SoT
 amberctl link-av1 <source_sha256> <derived_sha256>      # Record raw-on-tape <-> online AV1 lineage
 amberctl web --host 127.0.0.1 --port 8080               # Start FastAPI Web UI
 ```
 
-### Backup Sources & Immich (Read-Only)
+### Read-Only External Connectors (`amberindex-connectors`)
 ```bash
 amberctl source list                                    # List all BackupSource plugins & 2x cold coverage
 amberctl source status <nas-hot|immich>                 # Inspect source files, caches & cold coverage
 amberctl source scan <nas-hot|immich>                   # Read-only incremental scan of a source
-amberctl source backup <nas-hot|immich> --pair ARC-001  # Stage source into a Dual-Copy batch
+amberctl source backup <nas-hot|immich> --pair ARC-001  # Stage source (requires amberindex-archiver)
 
-amberctl immich status                                  # Originals, skipped caches, DB dump freshness & 2x LTO %
+amberctl immich status                                  # Originals, skipped caches, DB dump freshness & 2x cold %
 amberctl immich scan                                    # Read-only scan (skips thumbs/ & encoded-video/)
 amberctl immich sync-meta                               # Sync Immich albums, people & favorites into search
 amberctl immich backup --pair ARC-001 [--pg-dump]       # Stage Immich originals + DB snapshot (Tier 0)
+
+amberctl bareos sync [--min-job-id N]                   # Read-only Bareos catalog SHA-256 -> physical tape sync
+amberctl bareos status                                  # List synced Bareos volumes & tracked file counts
 ```
 
-### Cold Archiving, Removable Disks, LTO-9 & O(1) Restore
+### Cold Archiving, Blu-ray WORM, Offsite NAS, LTO-9 & O(1) Restore (`amberindex-archiver`)
 ```bash
 amberctl stage /mnt/nas_hot/photos --pair ARC-001       # Read-only copy & pack small files into .tar batch
 amberctl restore <sha256...> --out ./restored           # Elevator-sorted O(1) seek restore + SHA-256 verify
@@ -248,6 +269,16 @@ amberctl restore <sha256...> --out ./restored           # Elevator-sorted O(1) s
 # Media-agnostic offline cold HDD target (can be Copy A or Copy B alongside LTO-9!)
 amberctl target init-disk DISK-001B --pair ARC-001 --mount /mnt/cold_hdd
 amberctl target flush-disk DISK-001B --pair ARC-001 --mount /mnt/cold_hdd --slot B
+
+# Blu-ray / M-DISC WORM optical disc archiving (PAR2 Reed-Solomon + UDF 2.50 ISO)
+amberctl optical plan BD-001 --media mdisc-25g --par2 10
+amberctl optical build BD-001 --out-iso /mnt/tape_staging/BD-001.iso --geo-zone home
+amberctl optical verify BD-001 --mount /mnt/bluray
+
+# Offsite / China remote NAS read-only hashsum verification & policy-driven rclone push
+amberctl remote list
+amberctl remote verify CN-NAS [--manifest SHA256SUMS]
+amberctl remote sync CN-NAS --source-volume NAS-HOT --dry-run
 
 # LTO-9 LTFS & Bareos / Bacula coexistence
 amberctl tape init ARC-001A --pair ARC-001              # Verify blank tape + stenc AES-256 + mkltfs
@@ -340,28 +371,39 @@ AMBERINDEX_TEST_DB_DSN="postgresql://amberindex:amberindex-dev-password@127.0.0.
 
 ```text
 amberindex/
-├── migrations/001_initial_schema.sql  # PostgreSQL 17 + pgvector SoT DDL
-├── docker-compose.yml                 # Isolated PG17, Meilisearch, Tika, ntfy, workers, Presidio
+├── pyproject.toml                       # Root uv workspace manifest (amberindex-core/connectors/archiver)
+├── migrations/001_initial_schema.sql    # PostgreSQL 17 + pgvector SoT DDL
+├── docker-compose.yml                   # Isolated PG17, Meilisearch, Tika, ntfy, workers, Presidio
 ├── deploy/
-│   ├── config/                        # amberindex.example.yaml, policy.example.yaml
-│   ├── lxc/                           # Zero-Docker Proxmox LXC installers, units & guide
-│   ├── systemd/                       # Hardened systemd units (ProtectSystem=strict, ReadOnlyPaths)
-│   ├── bareos/ & bacula/              # Single-drive coexistence config snippets & ntfy hook
-│   ├── tika/tika-config.xml           # Apache Tika config (skipOcr=true)
-│   └── udev/                          # LTO-9 SCSI change trigger rules
-├── src/amberindex/
-│   ├── config.py                      # Pydantic v2 config loader + locality & path overlap checks
-│   ├── storage_guard.py               # Application-layer Read-Only Storage Backend guard
-│   ├── policy.py                      # Strict 3-tier Default-Deny & endpoint locality engine
-│   ├── catalog/                       # CatalogStore Protocol, PostgresCatalogStore, InMemoryCatalogStore
-│   ├── desensitize/                   # RedactionBackend Protocol, Presidio local/HTTP, secret scrubber
-│   ├── plugins/                       # Self-describing ExtractorPlugin registry (ExifTool, Tika, Proxy, AI)
-│   ├── sources/                       # Plug-and-play BackupSource registry (Posix, Immich)
-│   ├── targets/                       # Media-agnostic ArchiveTarget registry (LTFS tape, removable HDD)
-│   ├── tape/                          # TapeDriver (Real/Mock), TapeAgent, Watermark, Manifest, O(1) Restore
-│   ├── scanner.py, packer.py, worker.py, projector.py, services.py, immich.py, cli.py
-│   └── web/                           # FastAPI app factory, CSRF/auth deps, modular routes & SPA UI
-└── tests/                             # 155+ automated unit, security, read-only & E2E tests
+│   ├── config/                          # amberindex.example.yaml, policy.example.yaml
+│   ├── lxc/                             # Zero-Docker Proxmox LXC installers, units & guide
+│   ├── systemd/                         # Hardened systemd units (ProtectSystem=strict, ReadOnlyPaths)
+│   ├── bareos/ & bacula/                # Single-drive coexistence & read-only Bareos catalog SQL role
+│   ├── tika/tika-config.xml             # Apache Tika config (skipOcr=true)
+│   └── udev/                            # LTO-9 SCSI change trigger rules
+├── packages/
+│   ├── amberindex-core/                 # Read-only Universal Search & Catalog Brain (zero writers!)
+│   │   └── src/amberindex/
+│   │       ├── config.py, db.py, fs_utils.py, location_fmt.py, storage_guard.py
+│   │       ├── policy.py, compliance.py, notify.py, scanner.py, worker.py, projector.py
+│   │       ├── services.py, cli.py      # Lean core CLI + dynamic `amberindex.cli` entry-point loader
+│   │       ├── catalog/                 # CatalogStore Protocol, PostgresCatalogStore, InMemoryCatalogStore
+│   │       ├── desensitize/             # RedactionBackend Protocol, lazy Presidio local/HTTP, scrubber
+│   │       ├── plugins/                 # Self-describing ExtractorPlugin registry (ExifTool/Tika/Proxy/AI)
+│   │       ├── sources/                 # BackupSource registry (`nas-hot`, `nas_volumes`, entry points)
+│   │       └── web/                     # FastAPI app factory, CSRF/auth deps, modular routes & SPA UI
+│   ├── amberindex-connectors/           # Strictly read-only external connectors
+│   │   └── src/amberindex/
+│   │       ├── immich.py                # Read-only Immich library, DB freshness & album/people API sync
+│   │       ├── bareos_sync.py           # Read-only Bareos catalog SHA-256 -> physical tape volume sync
+│   │       └── connectors/              # `ImmichSource` (`amberindex.sources`) & `immich`/`bareos` CLI
+│   └── amberindex-archiver/             # Cold media hardware & mover executors
+│       └── src/amberindex/
+│           ├── packer.py                # Uncompressed PAX .tar bundler recording O(1) `offset_data`
+│           ├── tape/                    # TapeDriver (Real/Mock), TapeAgent, Watermark, Manifest, Restore
+│           ├── targets/                 # LtfsTape, RemovableDisk, OpticalDisc (Blu-ray WORM), RemoteNas
+│           └── archiver/cli.py          # `stage`, `restore`, `abort`, `watermark`, `tape`, `target`, `optical`, `remote`
+└── tests/                               # 165+ automated unit, security, isolation, read-only & E2E tests
 ```
 
 For the original design specification and schema details, see [PLAN.md](PLAN.md).

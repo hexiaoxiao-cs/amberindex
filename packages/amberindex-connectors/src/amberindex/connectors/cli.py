@@ -1,0 +1,193 @@
+"""CLI plugin registering read-only connector commands (`immich`, `bareos`) on `amberctl`."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.table import Table
+
+from amberindex.bareos_sync import BareosCatalogSyncer
+from amberindex.cli import console, format_bytes, get_runtime
+from amberindex.immich import ImmichBackupManager
+
+immich_app = typer.Typer(
+    help="Read-only Immich library backup, DB freshness checks & album/people metadata sync."
+)
+bareos_app = typer.Typer(
+    help="Strictly read-only Bareos catalog file-hash -> physical tape volume sync."
+)
+
+
+@bareos_app.command("sync")
+def bareos_sync(
+    min_job_id: Annotated[
+        int, typer.Option("--min-job-id", help="Sync only Bareos JobIds strictly greater than this")
+    ] = 0,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only sync of Bareos file SHA-256 digests -> physical tape volumes (`BAR-xxx`)."""
+    with get_runtime(config) as rt:
+        syncer = BareosCatalogSyncer(rt.store, rt.config, rt.policy)
+        res = syncer.sync(min_job_id=min_job_id)
+        console.print(
+            f"[green]Bareos catalog sync complete:[/green] rows={res.rows_scanned} "
+            f"sha256_matched={res.matched_by_sha256} lstat_matched={res.matched_by_lstat_path} "
+            f"offline_created={res.offline_objects_created} locations={res.locations_upserted} "
+            f"spanning={res.spanning_files_mapped} volumes={res.volumes_registered} "
+            f"evicted={', '.join(res.stale_volumes_evicted) or 'none'}"
+        )
+
+
+@bareos_app.command("status")
+def bareos_status(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Show synced Bareos volumes and read-only uncopied DiskPool summary."""
+    with get_runtime(config) as rt:
+        bareos_vols = [v for v in rt.store.list_volumes() if v.get("driver") == "bareos"]
+        tbl = Table(title="Synced Bareos Volumes (Read-Only)")
+        tbl.add_column("Volume")
+        tbl.add_column("Tier")
+        tbl.add_column("Status")
+        tbl.add_column("Pool")
+        tbl.add_column("Media Type")
+        tbl.add_column("Tracked Files", justify="right")
+        for vol in bareos_vols:
+            vid = str(vol["volume_id"])
+            meta = dict(vol.get("meta") or {})
+            active_count = len(rt.store.list_locations_for_volume(vid, active_only=True))
+            tbl.add_row(
+                vid,
+                str(vol["tier"]),
+                str(vol["status"]),
+                str(meta.get("pool") or "-"),
+                str(meta.get("media_type") or "-"),
+                str(active_count),
+            )
+        console.print(tbl)
+
+
+@immich_app.command("status")
+def immich_status(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Inspect Immich backup directories, DB dump freshness, cache savings & 2-copy coverage."""
+    with get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        insp = mgr.inspect()
+
+        console.print(
+            f"[bold]Immich Upload Location:[/bold] {insp.upload_location} "
+            f"({'exists' if insp.exists else 'MISSING'})"
+        )
+        inc_dirs = ", ".join(insp.present_include_dirs) or "-"
+        console.print(
+            f"[bold]Critical Data to Back Up:[/bold] {insp.included_files} file(s) "
+            f"({format_bytes(insp.included_bytes)}) in {inc_dirs}"
+        )
+        console.print(
+            f"[bold]Excluded Regenerable Caches:[/bold] {insp.excluded_cache_files} file(s) "
+            f"({format_bytes(insp.excluded_cache_bytes)} saved from tape)"
+        )
+        if insp.latest_db_backup is not None:
+            db_b = insp.latest_db_backup
+            fresh_tag = "[green]FRESH[/green]" if db_b.is_fresh else "[red]STALE[/red]"
+            console.print(
+                f"[bold]Latest DB Dump:[/bold] {db_b.rel_path} "
+                f"({format_bytes(db_b.size_bytes)}, age={db_b.age_hours:.1f}h) {fresh_tag}"
+            )
+        else:
+            console.print("[bold]Latest DB Dump:[/bold] [yellow]None found under backups/[/yellow]")
+
+        cov = insp.coverage
+        console.print(
+            f"[bold]Cold 3-2-1 Coverage:[/bold] tracked={cov.total_tracked_files} "
+            f"2x_verified={cov.dual_copy_verified} ({cov.dual_copy_percent:.1f}%) "
+            f"1x_only={cov.single_copy_verified} hot_only={cov.hot_only_unarchived}"
+        )
+        for warn in insp.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warn}")
+
+
+@immich_app.command("scan")
+def immich_scan(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only incremental scan of Immich critical directories (skips thumbs/encoded-video)."""
+    with get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        stats = mgr.scan()
+        console.print(
+            f"[green]Immich scan complete ({stats.volume_id}):[/green] "
+            f"scanned={stats.scanned_files} new={stats.new_objects} "
+            f"cache_hits={stats.cache_hits} tier0={stats.tier0_files} "
+            f"stage1_jobs={stats.enqueued_stage1_jobs}"
+        )
+
+
+@immich_app.command("sync-meta")
+def immich_sync_meta(
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Read-only sync of Immich albums, people, favorites & descriptions into AmberIndex."""
+    with get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        res = mgr.sync_metadata()
+        console.print(
+            f"[green]Immich metadata sync complete:[/green] "
+            f"albums={res.albums_fetched} people={res.people_fetched} "
+            f"matched={res.assets_matched} unmatched={res.assets_unmatched} "
+            f"enrichments={res.enrichments_written}"
+        )
+
+
+@immich_app.command("backup")
+def immich_backup(
+    pair: Annotated[
+        str | None, typer.Option("--pair", help="Target tape pair ID (default: immich config)")
+    ] = None,
+    pack_small: Annotated[
+        bool,
+        typer.Option(
+            "--pack-small/--no-pack-small",
+            help="Pack small files into uncompressed .tar",
+        ),
+    ] = True,
+    pg_dump: Annotated[
+        bool,
+        typer.Option("--pg-dump", help="Also run on-demand pg_dump using immich.database_dsn"),
+    ] = False,
+    force_stale_db: Annotated[
+        bool,
+        typer.Option("--force-stale-db", help="Proceed even if Immich DB backup is missing/stale"),
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Stage critical Immich library + DB dumps into a Dual-Copy LTO-9 batch (read-only)."""
+    with get_runtime(config) as rt:
+        mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
+        try:
+            res = mgr.stage_backup(
+                pair_id=pair,
+                pack_small=pack_small,
+                run_pg_dump=pg_dump,
+                force_stale_db=force_stale_db,
+            )
+        except RuntimeError as exc:
+            console.print(f"[red]Immich backup staging unavailable:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        st = res.staging_result
+        console.print(
+            f"[green]Staged Immich backup {st.batch_id}[/green] -> pair={st.pair_id}, "
+            f"bundles={len(st.bundles)}, loose={len(st.loose_files)}, "
+            f"size={format_bytes(st.total_bytes)}, "
+            f"skipped_cache={format_bytes(res.inspection.excluded_cache_bytes)}"
+        )
+
+
+def register_cli(root_app: typer.Typer) -> None:
+    """Entry-point hook (`amberindex.cli`) registering connector subcommands."""
+    root_app.add_typer(immich_app, name="immich")
+    root_app.add_typer(bareos_app, name="bareos")

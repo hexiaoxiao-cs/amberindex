@@ -55,7 +55,8 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 rsync -a --delete --exclude='.git' --exclude='.venv' "${REPO_DIR}/" "${APP_DIR}/"
 cd "${APP_DIR}"
-uv sync --no-dev
+# Install strictly read-only core + connectors (NEVER install cold-media writers on Search LXC)
+uv sync --no-dev --package amberindex-connectors
 chown -R amberindex:amberindex "${APP_DIR}"
 
 echo "==> [4/7] Installing Meilisearch (${MEILI_VERSION}) native binary..."

@@ -16,14 +16,13 @@ from typing import Any
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
 from amberindex.desensitize import build_desensitizer, get_desensitizer_status
+from amberindex.fs_utils import DiskUsage, get_filesystem_usage
 from amberindex.notify import Notifier
 from amberindex.policy import PrivacyDecision, PrivacyPolicy, PrivacyTier
 from amberindex.projector import MeilisearchProjector, SearchIndexClient
 from amberindex.scanner import Scanner
 from amberindex.sources import SourceRegistry, build_default_source_registry
 from amberindex.storage_guard import collect_readonly_storage_roots
-from amberindex.tape.driver import DiskUsage, get_filesystem_usage
-from amberindex.tape.watermark import EvictionEngine
 
 
 def embed_query_via_ai(cfg: AmberindexConfig, query: str) -> list[float] | None:
@@ -102,7 +101,14 @@ class AmberindexServices:
             privacy_config=priv,
         )
 
-    def build_eviction_engine(self) -> EvictionEngine:
+    def build_eviction_engine(self) -> Any:
+        try:
+            from amberindex.tape.watermark import EvictionEngine
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "EvictionEngine requires the `amberindex-archiver` package "
+                "(not installed on read-only search nodes)."
+            ) from exc
         return EvictionEngine(
             self.store,
             self.config,

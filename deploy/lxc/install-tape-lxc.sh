@@ -23,7 +23,8 @@ fi
 mkdir -p "${APP_DIR}" "${CFG_DIR}" /etc/stenc /mnt/ltfs /mnt/tape_staging /run/amberindex
 rsync -a --delete --exclude='.git' --exclude='.venv' "${REPO_DIR}/" "${APP_DIR}/"
 cd "${APP_DIR}"
-uv sync --no-dev
+# Install core + cold media archiver executors (LTO-9 LTFS, Blu-ray WORM, Cold HDD, Remote NAS)
+uv sync --no-dev --package amberindex-archiver
 
 echo "==> [3/4] Installing config templates & Bareos notification wrapper..."
 [ -f "${CFG_DIR}/amberindex.yaml" ] || cp "${APP_DIR}/deploy/config/amberindex.example.yaml" "${CFG_DIR}/amberindex.yaml"

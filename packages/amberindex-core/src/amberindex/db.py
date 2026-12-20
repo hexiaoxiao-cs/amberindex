@@ -29,8 +29,17 @@ class PrivacyUpdateResult:
 
 
 def default_migrations_dir() -> Path:
-    """Return the repository `migrations/` directory relative to the installed package."""
-    return Path(__file__).resolve().parents[2] / "migrations"
+    """Locate the `migrations/` directory across workspace, repo, or installed layouts."""
+    here = Path(__file__).resolve()
+    candidates = [
+        *(parent / "migrations" for parent in here.parents[:6]),
+        Path.cwd() / "migrations",
+        Path("/opt/amberindex/migrations"),
+    ]
+    for candidate in candidates:
+        if candidate.is_dir() and any(candidate.glob("*.sql")):
+            return candidate
+    return here.parents[4] / "migrations" if len(here.parents) > 4 else Path.cwd() / "migrations"
 
 
 class Database:

@@ -14,19 +14,12 @@ from psycopg.rows import dict_row
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
+from amberindex.fs_utils import BaculaUncopiedSummary, DiskUsage, get_filesystem_usage
 from amberindex.notify import Notifier
 from amberindex.packer import validate_safe_batch_id
 from amberindex.storage_guard import ReadOnlyStorageViolation, assert_not_readonly_storage
-from amberindex.tape.driver import DiskUsage, get_filesystem_usage
 
 WatermarkLevel = Literal["green", "warn", "high", "circuit_breaker"]
-
-
-@dataclass(frozen=True, slots=True)
-class BaculaUncopiedSummary:
-    job_count: int = 0
-    total_bytes: int = 0
-    oldest_job_age_days: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

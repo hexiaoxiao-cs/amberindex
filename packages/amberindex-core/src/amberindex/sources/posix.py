@@ -5,15 +5,17 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig
-from amberindex.packer import StagingResult, stage_path
 from amberindex.policy import PrivacyPolicy
 from amberindex.scanner import Scanner, ScanStats
 from amberindex.sources.base import SourceInspection
 from amberindex.storage_guard import collect_readonly_storage_roots
+
+if TYPE_CHECKING:
+    from amberindex.packer import StagingResult
 
 
 def compute_volume_cold_coverage(
@@ -139,6 +141,12 @@ class PosixDirectorySource:
         pair_id: str | None = None,
         pack_small: bool = True,
     ) -> StagingResult:
+        try:
+            from amberindex.packer import stage_path
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "Staging cold archive batches requires the `amberindex-archiver` package."
+            ) from exc
         cfg = self.config
         return stage_path(
             source_path=self.root_dir,

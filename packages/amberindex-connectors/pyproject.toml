@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amberindex-connectors"
+version = "0.1.0"
+description = "Strictly read-only external catalog & source connectors (Immich library/metadata & Bareos tape catalog sync)"
+requires-python = ">=3.12"
+dependencies = [
+    "amberindex-core",
+]
+
+[project.optional-dependencies]
+presidio = [
+    "amberindex-core[presidio]",
+]
+
+[project.entry-points."amberindex.sources"]
+immich = "amberindex.connectors.immich_source:create_immich_source"
+
+[project.entry-points."amberindex.cli"]
+connectors = "amberindex.connectors.cli:register_cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/amberindex"]
