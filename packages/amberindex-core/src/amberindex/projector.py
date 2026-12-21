@@ -18,9 +18,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from amberindex.catalog import CatalogStore, PostgresCatalogStore
+from amberindex.catalog import CatalogStore
 from amberindex.config import EndpointLocality, PrivacyRuntimeConfig, load_config
-from amberindex.db import Database
 from amberindex.desensitize import build_desensitizer
 from amberindex.plugins import PluginRegistry, build_default_registry
 from amberindex.policy import PrivacyTier, sanitize_search_document
@@ -628,10 +627,11 @@ def _main() -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     cfg = load_config(args.config)
-    adapter = MeilisearchAdapter(cfg.meilisearch.url, cfg.meilisearch.api_key)
+    from amberindex.factories import build_catalog_store, build_search_client
 
-    with Database.from_config(cfg.database) as db:
-        store = PostgresCatalogStore(db)
+    adapter = build_search_client(cfg)
+    store, db = build_catalog_store(cfg, open_pool=True)
+    try:
         projector = MeilisearchProjector(
             store,
             adapter,
@@ -665,6 +665,9 @@ def _main() -> None:
         while not stop_event.is_set():
             if projector.run_batch(batch_size=cfg.worker.projector_batch_size) == 0:
                 stop_event.wait(cfg.worker.poll_interval_seconds)
+    finally:
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":

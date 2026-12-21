@@ -32,7 +32,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 from amberindex.bareos_sync import (
     BareosCatalogReader,
@@ -229,6 +229,66 @@ def _resolve_extracted_file(extract_root: Path, bareos_full_path: str) -> Path |
     return candidate
 
 
+class DiskPoolExtractor(Protocol):
+    """Plug-and-play read-only batch extractor for backup DiskPool volumes.
+
+    Default implementation: `BextractDiskPoolExtractor` (Bareos `bextract -b <job.bsr>`).
+    Swap in custom extractors (e.g., Restic, Borg, PBS) to reuse the entire `sha256` bypass,
+    Tier 0 hard gate, bounded batching, and atomic Stage 1/2/3 pipeline.
+    """
+
+    def extract_batch(
+        self,
+        candidates: Sequence[BareosExtractCandidate],
+        *,
+        batch_dir: Path,
+        files_dir: Path,
+        allowed_media_types: Sequence[str],
+    ) -> None: ...
+
+
+class BextractDiskPoolExtractor:
+    """Bareos read-only `bextract -b <job.bsr>` DiskPool batch extractor."""
+
+    def __init__(
+        self,
+        *,
+        device_name: str,
+        sd_conf_path: Path | None = None,
+        cmd_runner: CommandRunner | None = None,
+    ) -> None:
+        if not _SAFE_DEVICE_RE.match(device_name):
+            raise ValueError(f"Unsafe Bareos extract device name: {device_name!r}")
+        self.device_name = device_name
+        self.sd_conf_path = sd_conf_path
+        self._run_cmd = cmd_runner or _default_bextract_runner
+
+    def ensure_available(self) -> str:
+        bextract_bin = shutil.which("bextract") or "/usr/sbin/bextract"
+        if self._run_cmd is _default_bextract_runner and not Path(bextract_bin).is_file():
+            raise RuntimeError("`bextract` executable not found on PATH or /usr/sbin/bextract.")
+        return bextract_bin
+
+    def extract_batch(
+        self,
+        candidates: Sequence[BareosExtractCandidate],
+        *,
+        batch_dir: Path,
+        files_dir: Path,
+        allowed_media_types: Sequence[str],
+    ) -> None:
+        bextract_bin = self.ensure_available()
+        bsr_path = batch_dir / "extract.bsr"
+        bsr_text = build_bareos_bootstrap(candidates, allowed_media_types=allowed_media_types)
+        bsr_path.write_text(bsr_text, encoding="utf-8")
+
+        cmd = [bextract_bin, "-b", str(bsr_path)]
+        if self.sd_conf_path and Path(self.sd_conf_path).exists():
+            cmd.extend(["-c", str(self.sd_conf_path)])
+        cmd.extend([self.device_name, str(files_dir)])
+        self._run_cmd(cmd)
+
+
 class BareosBatchUnderstander:
     """Orchestrates `sha256` Bypass + bounded single-pass `bextract` Stage 1 understanding."""
 
@@ -240,6 +300,7 @@ class BareosBatchUnderstander:
         *,
         reader: BareosCatalogReader | None = None,
         registry: PluginRegistry | None = None,
+        extractor: DiskPoolExtractor | None = None,
         cmd_runner: CommandRunner | None = None,
         volume_roots: Mapping[str, Path] | None = None,
     ) -> None:
@@ -257,6 +318,7 @@ class BareosBatchUnderstander:
                 )
             self.reader = PostgresBareosCatalogReader(dsn)
         self._registry = registry
+        self._extractor = extractor
         self._run_cmd = cmd_runner or _default_bextract_runner
         self._volume_roots: dict[str, Path] = {
             "NAS-HOT": config.paths.nas_hot_root,
@@ -669,12 +731,22 @@ class BareosBatchUnderstander:
         if cur_batch:
             batches.append(cur_batch)
 
-        # Verify `bextract` binary exists when using real runner
-        bextract_bin = shutil.which("bextract") or "/usr/sbin/bextract"
-        if self._run_cmd is _default_bextract_runner and not Path(bextract_bin).is_file():
-            if owned_registry:
-                _close_registry(registry)
-            raise RuntimeError("`bextract` executable not found on PATH or /usr/sbin/bextract.")
+        # Build or reuse injected `DiskPoolExtractor` (defaults to Bareos `bextract -b`)
+        if self._extractor is not None:
+            active_extractor: DiskPoolExtractor = self._extractor
+        else:
+            bextract_ext = BextractDiskPoolExtractor(
+                device_name=resolved_device,
+                sd_conf_path=self.config.tape.track1_sd_config_path,
+                cmd_runner=self._run_cmd,
+            )
+            try:
+                bextract_ext.ensure_available()
+            except RuntimeError:
+                if owned_registry:
+                    _close_registry(registry)
+                raise
+            active_extractor = bextract_ext
 
         ro_roots = collect_readonly_storage_roots(self.config)
         temp_root = assert_not_readonly_storage(
@@ -686,7 +758,6 @@ class BareosBatchUnderstander:
         with contextlib.suppress(OSError):
             os.chmod(temp_root, 0o700)
 
-        sd_conf = self.config.tape.track1_sd_config_path
         batches_extracted = 0
         files_extracted = 0
         files_understood = 0
@@ -704,20 +775,15 @@ class BareosBatchUnderstander:
                 with contextlib.suppress(OSError):
                     os.chmod(batch_dir, 0o700)
                 try:
-                    bsr_path = batch_dir / "extract.bsr"
                     files_dir = batch_dir / "files"
                     files_dir.mkdir(mode=0o700)
 
-                    bsr_text = build_bareos_bootstrap(
-                        batch, allowed_media_types=bcfg.allowed_extract_media_types
+                    active_extractor.extract_batch(
+                        batch,
+                        batch_dir=batch_dir,
+                        files_dir=files_dir,
+                        allowed_media_types=bcfg.allowed_extract_media_types,
                     )
-                    bsr_path.write_text(bsr_text, encoding="utf-8")
-
-                    cmd = [bextract_bin, "-b", str(bsr_path)]
-                    if sd_conf and Path(sd_conf).exists():
-                        cmd.extend(["-c", str(sd_conf)])
-                    cmd.extend([resolved_device, str(files_dir)])
-                    self._run_cmd(cmd)
                     batches_extracted += 1
 
                     for cand in batch:

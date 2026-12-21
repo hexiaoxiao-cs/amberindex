@@ -41,18 +41,75 @@ class TargetFlushResult:
     manifest_sha256: str | None = None
 
 
-class ArchiveTarget(Protocol):
-    """Plug-and-play cold archive media contract (LTFS tape, removable disk, S3, etc.)."""
+class MediaTarget(Protocol):
+    """Common identity metadata shared by every cold/offsite archive target implementation."""
+
+    driver_name: str
+    media_class: str
+
+
+class ArchiveTarget(MediaTarget, Protocol):
+    """Batch-flush sequential cold archive contract (LTFS tape, removable cold disk, etc.)."""
 
     volume_id: str
     pair_id: str
-    driver_name: str
 
     def capacity_usage(self) -> DiskUsage: ...
 
     def flush_pending_batches(self, *, copy_slot: str) -> TargetFlushResult: ...
 
     def restore_root(self) -> Path: ...
+
+
+class OpticalArchiveTarget(MediaTarget, Protocol):
+    """WORM optical disc archive contract (Blu-ray BD-R / BDXL / M-DISC + PAR2 + UDF ISO)."""
+
+    def plan_disc(
+        self,
+        *,
+        volume_id: str,
+        media_profile: str = "bdr-25g",
+        par2_redundancy_percent: int = 10,
+        profile_filter: str | None = None,
+    ) -> Any: ...
+
+    def build_iso(
+        self,
+        plan: Any,
+        *,
+        work_dir: Path,
+        output_iso: Path | None = None,
+        generate_par2: bool = True,
+        geo_zone: str = "home",
+    ) -> Any: ...
+
+    def verify_burned_disc(
+        self,
+        *,
+        volume_id: str,
+        mountpoint: Path,
+        geo_zone: str | None = None,
+    ) -> Any: ...
+
+
+class RemoteSyncTarget(MediaTarget, Protocol):
+    """Offsite / geo-redundant remote storage sync & verification contract."""
+
+    volume_id: str
+    geo_zone: str
+
+    def verify_manifest_text(self, manifest_text: str) -> Any: ...
+
+    def verify_via_rclone_hashsum(self) -> Any: ...
+
+    def push_missing_files(
+        self,
+        *,
+        source_volume_id: str = "NAS-HOT",
+        profile_filter: str | None = None,
+        dry_run: bool = False,
+        verify_after: bool = True,
+    ) -> Any: ...
 
 
 def drop_page_cache(path: Path) -> None:

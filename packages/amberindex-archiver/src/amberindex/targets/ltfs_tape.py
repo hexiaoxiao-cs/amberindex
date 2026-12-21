@@ -19,6 +19,7 @@ class LtfsTapeTarget:
     """First-class LTO-9 LTFS hardware tape target conforming to `ArchiveTarget`."""
 
     driver_name: str = "ltfs"
+    media_class: str = "tape_ltfs"
 
     def __init__(
         self,

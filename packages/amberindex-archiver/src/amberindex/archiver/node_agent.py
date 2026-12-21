@@ -17,8 +17,9 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -37,6 +38,39 @@ class ExecutedNodeTask:
     status: str
     result: dict[str, Any] | None = None
     error: str | None = None
+
+
+class NodeControlPlaneClient(Protocol):
+    """Transport-agnostic contract between an Archiver node daemon and the Control Plane.
+
+    Default implementation: `MtlsNodeClient` (outbound TLS 1.3 Mutual TLS over `:8443`).
+    Custom implementations (e.g., gRPC, NATS, in-memory test doubles) can be injected into
+    `ArchiverNodeAgent` with zero changes to task lifecycle or keepalive logic.
+    """
+
+    def whoami(self) -> dict[str, Any]: ...
+
+    def heartbeat(
+        self,
+        *,
+        node_id: str,
+        display_name: str,
+        capabilities: list[str],
+        geo_zone: str = "home",
+        hostname: str | None = None,
+        version: str = "0.1.0",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def claim_task(self, *, capabilities: list[str] | None = None) -> dict[str, Any] | None: ...
+
+    def extend_task_lease(self, task_id: int) -> dict[str, Any]: ...
+
+    def complete_task(
+        self, task_id: int, *, result: dict[str, Any] | None = None
+    ) -> dict[str, Any]: ...
+
+    def fail_task(self, task_id: int, *, error: str) -> dict[str, Any]: ...
 
 
 class MtlsNodeClient:
@@ -166,7 +200,7 @@ class ArchiverNodeAgent:
         self,
         *,
         config: AmberindexConfig,
-        client: MtlsNodeClient,
+        client: NodeControlPlaneClient,
         handlers: Mapping[str, TaskHandler] | None = None,
         meta_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
@@ -278,8 +312,26 @@ class ArchiverNodeAgent:
                 time.sleep(na.poll_interval_seconds)
 
 
-def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
-    """Wire built-in local Archiver execution handlers for a live Archiver node."""
+def discover_node_handler_entry_points(
+    rt: Any, *, group: str = "amberindex.node_handlers"
+) -> dict[str, TaskHandler]:
+    """Load custom Archiver task handlers from `amberindex.node_handlers` entry points."""
+    discovered: dict[str, TaskHandler] = {}
+    for ep in importlib_metadata.entry_points(group=group):
+        obj = ep.load()
+        res = obj(rt) if callable(obj) else obj
+        if isinstance(res, Mapping):
+            for k, v in res.items():
+                discovered[str(k)] = v
+        elif callable(res):
+            discovered[ep.name] = res
+    return discovered
+
+
+def build_default_archiver_handlers(
+    rt: Any, *, discover_entry_points: bool = True
+) -> dict[str, TaskHandler]:
+    """Wire built-in local Archiver execution handlers plus installed entry-point handlers."""
     from amberindex.storage_guard import collect_readonly_storage_roots
     from amberindex.tape.agent import TapeAgent
     from amberindex.tape.driver import RealLtoDriver
@@ -498,7 +550,7 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
             "dry_run": res.dry_run,
         }
 
-    return {
+    handlers: dict[str, TaskHandler] = {
         "tape_flush": _tape_flush,
         "optical_plan": _optical_plan,
         "optical_build": _optical_build,
@@ -509,12 +561,17 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
         "restore": _restore,
         "bareos_understand": _bareos_understand,
     }
+    if discover_entry_points:
+        handlers.update(discover_node_handler_entry_points(rt))
+    return handlers
 
 
 __all__ = [
     "ArchiverNodeAgent",
     "ExecutedNodeTask",
     "MtlsNodeClient",
+    "NodeControlPlaneClient",
     "TaskHandler",
     "build_default_archiver_handlers",
+    "discover_node_handler_entry_points",
 ]

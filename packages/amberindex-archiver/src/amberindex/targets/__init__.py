@@ -2,6 +2,9 @@
 
 from amberindex.targets.base import (
     ArchiveTarget,
+    MediaTarget,
+    OpticalArchiveTarget,
+    RemoteSyncTarget,
     TargetFlushResult,
     TargetRegistry,
     drop_page_cache,
@@ -29,6 +32,8 @@ __all__ = [
     "VOLUME_MARKER_FILENAME",
     "ArchiveTarget",
     "LtfsTapeTarget",
+    "MediaTarget",
+    "OpticalArchiveTarget",
     "OpticalBuildResult",
     "OpticalDiscPlan",
     "OpticalDiscTarget",
@@ -36,6 +41,7 @@ __all__ = [
     "OpticalVerifyResult",
     "RemoteNasTarget",
     "RemotePushResult",
+    "RemoteSyncTarget",
     "RemoteVerifyResult",
     "RemovableDiskTarget",
     "TargetFlushResult",

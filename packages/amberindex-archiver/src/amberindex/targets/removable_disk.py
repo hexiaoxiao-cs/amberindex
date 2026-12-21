@@ -36,6 +36,7 @@ class RemovableDiskTarget:
     """POSIX-mounted offline/removable cold disk implementing `ArchiveTarget`."""
 
     driver_name: str = "disk"
+    media_class: str = "hdd_offline"
 
     def __init__(
         self,

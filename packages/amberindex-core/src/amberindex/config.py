@@ -88,6 +88,7 @@ class PathsConfig(BaseModel):
 
 
 class DatabaseConfig(BaseModel):
+    provider: str = "postgres"
     dsn: str = "postgresql://amberindex:amberindex-dev-password@127.0.0.1:5432/amberindex"
     pool_min_size: int = Field(default=2, ge=1)
     pool_max_size: int = Field(default=10, ge=1)
@@ -136,6 +137,7 @@ def _validate_endpoint_locality(
 
 
 class MeilisearchConfig(BaseModel):
+    provider: str = "meilisearch"
     url: str = "http://127.0.0.1:7700"
     api_key: str = ""
     index_name: str = "archive_files"
@@ -201,6 +203,7 @@ class Qwen4Config(BaseModel):
 
 
 class NtfyConfig(BaseModel):
+    provider: str = "ntfy"
     url: str = "http://127.0.0.1:8090"
     topic: str = "amberindex-tape"
     token: str | None = None

@@ -9,6 +9,7 @@ from amberindex.desensitize.base import (
 from amberindex.desensitize.pipeline import (
     Desensitizer,
     build_desensitizer,
+    discover_redaction_entry_points,
     get_desensitizer_status,
 )
 from amberindex.desensitize.presidio_http import PresidioHttpBackend
@@ -25,5 +26,6 @@ __all__ = [
     "PresidioLocalBackend",
     "RedactionBackend",
     "build_desensitizer",
+    "discover_redaction_entry_points",
     "get_desensitizer_status",
 ]

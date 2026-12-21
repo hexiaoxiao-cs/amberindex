@@ -9,12 +9,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from amberindex.catalog import PostgresCatalogStore
 from amberindex.config import load_config
-from amberindex.db import Database
-from amberindex.notify import NtfyNotifier
+from amberindex.factories import build_catalog_store, build_notifier, build_search_client
 from amberindex.policy import load_policy
-from amberindex.projector import MeilisearchAdapter
 from amberindex.web.deps import WebServices
 from amberindex.web.routes import nodes, ops, privacy, search, sources
 
@@ -37,18 +34,13 @@ def _build_lifespan(
 
         cfg = load_config(config_path)
         policy = load_policy(cfg.paths.policy_file)
-        db = Database.from_config(cfg.database, open_pool=True)
-        notifier = NtfyNotifier(
-            cfg.ntfy,
-            desensitize_remote=cfg.privacy.desensitize_remote_requests,
-            custom_redact_patterns=cfg.privacy.custom_redact_patterns,
-            privacy_config=cfg.privacy,
-        )
+        store, db = build_catalog_store(cfg, open_pool=True)
+        notifier = build_notifier(cfg)
         app_inst.state.web_services = WebServices(
             config=cfg,
             policy=policy,
-            store=PostgresCatalogStore(db),
-            search_client=MeilisearchAdapter(cfg.meilisearch.url, cfg.meilisearch.api_key),
+            store=store,
+            search_client=build_search_client(cfg),
             notifier=notifier,
             volume_roots={
                 "NAS-HOT": cfg.paths.nas_hot_root,
@@ -60,8 +52,11 @@ def _build_lifespan(
         try:
             yield
         finally:
-            notifier.close()
-            db.close()
+            close_notifier = getattr(notifier, "close", None)
+            if callable(close_notifier):
+                close_notifier()
+            if db is not None:
+                db.close()
 
     return lifespan
 

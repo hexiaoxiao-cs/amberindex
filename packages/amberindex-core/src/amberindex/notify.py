@@ -123,6 +123,20 @@ class NtfyNotifier:
         resp.raise_for_status()
 
 
+class NullNotifier:
+    """No-op `Notifier` implementation used when alerts are disabled (`provider: 'null'`)."""
+
+    def send(
+        self,
+        message: str,
+        *,
+        title: str | None = None,
+        priority: Priority = "default",
+        tags: Sequence[str] = (),
+    ) -> None:
+        return None
+
+
 class RecordingNotifier:
     """In-memory notifier recording every emitted alert for deterministic testing."""
 

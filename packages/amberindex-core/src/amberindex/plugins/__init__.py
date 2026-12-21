@@ -14,8 +14,8 @@ from amberindex.plugins.qwen4_plugin import Qwen4EmbedderPlugin, Qwen4Understand
 from amberindex.plugins.tika_plugin import TikaPlugin
 
 
-def build_default_registry(*, discover_entry_points: bool = False) -> PluginRegistry:
-    """Build a `PluginRegistry` populated with all built-in extractors and search mappers."""
+def build_default_registry(*, discover_entry_points: bool = True) -> PluginRegistry:
+    """Build a `PluginRegistry` with all built-in extractors plus installed entry-point plugins."""
     registry = PluginRegistry()
     registry.register(ExifToolPlugin())
     registry.register(TikaPlugin())

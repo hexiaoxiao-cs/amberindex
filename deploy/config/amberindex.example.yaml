@@ -17,13 +17,26 @@ paths:
   circuit_breaker_flag_file: /run/amberindex/staging_paused
 
 database:
+  # Pluggable CatalogStore provider (default: 'postgres'; register custom via `amberindex.catalog_stores`)
+  provider: postgres
   dsn: postgresql://amberindex:change-me-strong-pg-password@127.0.0.1:5432/amberindex
   pool_min_size: 2
   pool_max_size: 10
+  # Optional native PostgreSQL 17 TLS 1.3 mTLS client auth (for remote Archiver nodes):
+  # ssl_mode: verify-full           # 'disable'|'allow'|'prefer'|'require'|'verify-ca'|'verify-full'
+  # ssl_root_cert: /etc/amberindex/pki/ca.crt
+  # ssl_cert: /etc/amberindex/pki/archiver-lto9-01.crt
+  # ssl_key: /etc/amberindex/pki/archiver-lto9-01.key
+  ssl_mode: null
+  ssl_root_cert: null
+  ssl_cert: null
+  ssl_key: null
   # Optional: Bareos PostgreSQL catalog DSN for monitoring uncopied DiskPool jobs
   bareos_dsn: null
 
 meilisearch:
+  # Pluggable SearchIndexClient provider (default: 'meilisearch'; custom via `amberindex.search_clients`)
+  provider: meilisearch
   url: http://127.0.0.1:7700
   api_key: change-me-at-least-16-bytes-master-key
   index_name: archive_files
@@ -38,8 +51,9 @@ tika:
   locality: local
 
 qwen4:
+  # Generic OpenAI-compatible VLM & Embeddings endpoint (also configurable under `ai:`).
   # Set locality: 'local' for on-box/LAN inference (full data allowed) or
-  # locality: 'remote' for off-box/cloud APIs (mandatory PII/secret desensitization).
+  # locality: 'remote' for off-box/cloud APIs (mandatory Presidio + secret desensitization).
   base_url: http://10.0.0.10:8000/v1
   api_key: local-no-key
   vlm_model: qwen4-vl-local
@@ -59,6 +73,8 @@ qwen4:
   embedding_base_url: null
 
 ntfy:
+  # Pluggable Notifier provider (default: 'ntfy' | 'null'; custom via `amberindex.notifiers`)
+  provider: ntfy
   url: http://127.0.0.1:8090
   topic: amberindex-tape
   token: null
@@ -149,18 +165,26 @@ immich:
   locality: local
   default_tape_pair: ARC-001
 
-# Strictly read-only Bareos PostgreSQL catalog file-hash -> physical tape sync
+# Strictly read-only Bareos PostgreSQL catalog sync & DiskPool `sha256` Bypass + `bextract` understanding
 # Requires ONLY SELECT on file/path/job/jobmedia/media/pool/client (`amberindex_ro`).
 bareos:
   enabled: false
   catalog_dsn: null
   tape_media_types: ["LTO-9", "LTO-8", "LTO-7", "LTO-6", "LTO", "Tape"]
   tape_pool_names: ["TapePool", "OffsiteTape", "FullTape"]
-  # Optional client mount prefix stripping for fallback non-SHA256 matching:
+  # Optional client mount prefix stripping so client paths match `policy.yaml` rules:
   # client_path_prefixes:
   #   nas-fd: /volume1
   client_path_prefixes: {}
   index_offline_files: true
+  # DiskPool read-only single-pass `bextract -b` understanding (Invariant 2: tape media hard-blocked):
+  extract_device_name: FileStorage
+  allowed_extract_media_types: ["File"]
+  extract_temp_root: /tmp/amberindex_bextract
+  understand_min_privacy_tier: 2             # 2 = AI-allowlisted paths only; 1 = include Tier 1 metadata
+  understand_max_file_size_mb: 512           # Per-file extraction cap
+  understand_batch_max_mb: 2048              # Ephemeral disk cap per single-pass bextract batch
+  understand_batch_max_files: 500
 
 # Optional additional read-only NAS disks / shares for Universal Search
 # Each volume is enforced read-only and displayed by its friendly `label` in search results.
@@ -173,7 +197,7 @@ nas_volumes: []
 # Optional offsite / China remote NAS targets for 3-2-1-1-0 geo-redundancy
 remote_targets: []
 #  - volume_id: CN-NAS
-#    label: "China Home Synology NAS"
+#    label: "Offsite Home NAS"
 #    geo_zone: offsite_cn
 #    mode: verify_only           # 'verify_only' (safest) | 'rclone_push'
 #    rclone_remote: "cn-nas-crypt:/amberindex"
@@ -183,12 +207,12 @@ remote_targets: []
 #    rclone_config_file: /etc/amberindex/rclone.conf  # chmod 0600
 
 web:
-  # Bind 0.0.0.0 inside a trusted LAN/VLAN LXC, or keep 127.0.0.1 behind a reverse proxy.
-  host: 0.0.0.0
+  # Default safe bind is 127.0.0.1 (behind reverse proxy); set 0.0.0.0 inside a trusted LAN/VLAN LXC.
+  host: 127.0.0.1
   port: 8080
   title: AmberIndex
   locality: local
-  # Optional bearer token (strongly recommended when exposing outside trusted LAN)
+  # Optional bearer token (strongly recommended when exposing beyond loopback)
   auth_token: null
   csrf_protect_actions: true
   # Set true to disable all mutating `/api/actions/*` endpoints in Web UI (pure read-only UI)
@@ -208,16 +232,19 @@ mtls:
   node_api_host: 0.0.0.0
   node_api_port: 8443
   min_tls_version: TLSv1.3
+  # Optional reverse-proxy mTLS forwarding (ONLY trusted when source IP matches `trusted_proxies`):
   trust_proxy_headers: false
+  trusted_proxies: ["127.0.0.1", "::1"]
+  proxy_cert_header: X-SSL-Client-Cert
   heartbeat_timeout_seconds: 180
   task_lock_seconds: 1800
 
 # Archiver Node identity & capabilities (configured on each Tape / Blu-ray / Offsite node)
 node_agent:
-  node_id: archiver-tape-01                       # MUST match client cert CN
-  display_name: "Proxmox LTO-9 Tape Node"
-  control_plane_url: https://127.0.0.1:8443       # Strictly HTTPS + mTLS
-  capabilities: ["tape_ltfs", "hdd_offline", "restore", "watermark_evict"]
+  node_id: archiver-lto9-01                       # MUST match client cert CN
+  display_name: "Proxmox LTO-9 & Bareos Archiver Node"
+  control_plane_url: https://10.0.0.10:8443       # Strictly HTTPS + mTLS
+  capabilities: ["tape_ltfs", "hdd_offline", "restore", "watermark_evict", "bareos_understand"]
   geo_zone: home
   poll_interval_seconds: 10.0
   heartbeat_interval_seconds: 30.0

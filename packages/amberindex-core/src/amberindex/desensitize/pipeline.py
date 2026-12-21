@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Sequence
+from importlib import metadata as importlib_metadata
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -30,6 +31,18 @@ if TYPE_CHECKING:
     from amberindex.config import PresidioConfig, PrivacyRuntimeConfig
 
 
+def discover_redaction_entry_points(
+    *, group: str = "amberindex.redaction_backends"
+) -> tuple[RedactionBackend, ...]:
+    """Load optional third-party `RedactionBackend` plugins from installed Python entry points."""
+    loaded: list[RedactionBackend] = []
+    for ep in importlib_metadata.entry_points(group=group):
+        obj = ep.load()
+        backend = obj() if callable(obj) else obj
+        loaded.append(backend)
+    return tuple(loaded)
+
+
 class Desensitizer:
     """Runs Layer 1 deterministic secret scrubbing + optional pluggable NER `RedactionBackend`s."""
 
@@ -41,6 +54,7 @@ class Desensitizer:
         presidio_config: PresidioConfig | None = None,
         http_client: httpx.Client | None = None,
         extra_backends: Sequence[RedactionBackend] = (),
+        discover_entry_points: bool = True,
     ) -> None:
         self._regex_backend = DeterministicRegexBackend(custom_patterns=custom_patterns)
         self.configured_engine = engine
@@ -54,6 +68,9 @@ class Desensitizer:
                 presidio_config=presidio_config,
                 http_client=http_client,
             )
+
+        if discover_entry_points:
+            self._backends.extend(discover_redaction_entry_points())
 
         for backend in extra_backends:
             self._backends.append(backend)

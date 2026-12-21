@@ -23,22 +23,23 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from amberindex.catalog import CatalogStore, PostgresCatalogStore
+from amberindex.catalog import CatalogStore
 from amberindex.cli_node import register_node_cli
 from amberindex.cli_pki import register_pki_cli
 from amberindex.compliance import ComplianceEvaluator
 from amberindex.config import AmberindexConfig, load_config
 from amberindex.db import Database
 from amberindex.desensitize import get_desensitizer_status
+from amberindex.factories import build_catalog_store, build_notifier, build_search_client
 from amberindex.fs_utils import (
     BaculaUncopiedSummary,
     DiskUsage,
     get_filesystem_usage,
     query_bareos_uncopied_jobs,
 )
-from amberindex.notify import Notifier, NtfyNotifier
+from amberindex.notify import Notifier
 from amberindex.policy import PrivacyPolicy, load_policy
-from amberindex.projector import MeilisearchAdapter, SearchIndexClient
+from amberindex.projector import SearchIndexClient
 from amberindex.services import AmberindexServices
 
 logger = logging.getLogger(__name__)
@@ -133,19 +134,14 @@ def get_runtime(config_path: Path | None = None):
 
     cfg = load_config(config_path)
     policy = load_policy(cfg.paths.policy_file)
-    db = Database.from_config(cfg.database, open_pool=True)
+    store, db = build_catalog_store(cfg, open_pool=True)
     rt = CliRuntime(
         config=cfg,
         policy=policy,
-        store=PostgresCatalogStore(db),
-        search_client=MeilisearchAdapter(cfg.meilisearch.url, cfg.meilisearch.api_key),
+        store=store,
+        search_client=build_search_client(cfg),
         tape_driver=_build_optional_tape_driver(cfg),
-        notifier=NtfyNotifier(
-            cfg.ntfy,
-            desensitize_remote=cfg.privacy.desensitize_remote_requests,
-            custom_redact_patterns=cfg.privacy.custom_redact_patterns,
-            privacy_config=cfg.privacy,
-        ),
+        notifier=build_notifier(cfg),
         volume_roots={
             "NAS-HOT": cfg.paths.nas_hot_root,
             "STAGING": cfg.paths.staging_root,

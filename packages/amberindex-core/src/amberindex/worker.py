@@ -13,9 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from amberindex.catalog import CatalogStore, PostgresCatalogStore
+from amberindex.catalog import CatalogStore
 from amberindex.config import AmberindexConfig, EndpointLocality, load_config
-from amberindex.db import Database
+from amberindex.factories import build_catalog_store
 from amberindex.plugins import build_default_registry
 from amberindex.plugins.base import ExtractionContext, ExtractorPlugin, PluginRegistry
 from amberindex.policy import PrivacyPolicy, PrivacyTier, load_policy
@@ -408,18 +408,19 @@ def _main() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    with Database.from_config(cfg.database) as db:
-        store = PostgresCatalogStore(db)
-        worker = Worker(store, registry, cfg, policy)
-        stage: Literal[1, 2] = 1 if args.stage == 1 else 2
-        try:
-            if args.once:
-                count = worker.drain_stage(stage, concurrency=cfg.worker.concurrency)
-                logger.info("Drained %d Stage %d jobs.", count, stage)
-            else:
-                worker.run_forever(stage, stop_event=stop_event)
-        finally:
-            worker.close()
+    store, db = build_catalog_store(cfg, open_pool=True)
+    worker = Worker(store, registry, cfg, policy)
+    stage: Literal[1, 2] = 1 if args.stage == 1 else 2
+    try:
+        if args.once:
+            count = worker.drain_stage(stage, concurrency=cfg.worker.concurrency)
+            logger.info("Drained %d Stage %d jobs.", count, stage)
+        else:
+            worker.run_forever(stage, stop_event=stop_event)
+    finally:
+        worker.close()
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":

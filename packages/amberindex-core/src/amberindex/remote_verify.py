@@ -14,6 +14,7 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Protocol
 
 from amberindex.catalog import CatalogStore
 from amberindex.config import RemoteNasConfig
@@ -33,6 +34,19 @@ class RemoteVerifyResult:
     unmatched_remote_files: int
     evicted_vanished_locations: int
     projector_jobs_enqueued: int
+
+
+class RemoteObserver(Protocol):
+    """Strictly read-only contract for verifying offsite/remote NAS copies into the catalog."""
+
+    volume_id: str
+    geo_zone: str
+    driver_name: str
+    media_class: str
+
+    def verify_manifest_text(self, manifest_text: str) -> RemoteVerifyResult: ...
+
+    def verify_via_rclone_hashsum(self) -> RemoteVerifyResult: ...
 
 
 def parse_sha256sums_lines(text: str) -> list[tuple[str, str]]:
@@ -179,6 +193,7 @@ def reconcile_remote_sha256_manifest(
 
 
 __all__ = [
+    "RemoteObserver",
     "RemoteVerifyResult",
     "build_rclone_base_cmd",
     "default_rclone_runner",
