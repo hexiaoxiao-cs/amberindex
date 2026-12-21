@@ -450,6 +450,54 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
             "volumes": sorted(plan.keys()),
         }
 
+    def _bareos_understand(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            from amberindex.bareos_understand import BareosBatchUnderstander
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "`bareos_understand` requires the `amberindex-connectors` package on this node."
+            ) from exc
+        understander = BareosBatchUnderstander(
+            rt.store,
+            rt.config,
+            rt.policy,
+            volume_roots=rt.volume_roots,
+        )
+        raw_plugins = payload.get("stage1_plugins")
+        plugins_arg = [str(p) for p in raw_plugins] if isinstance(raw_plugins, list) else None
+        res = understander.understand(
+            job_id=int(payload["job_id"]) if payload.get("job_id") is not None else None,
+            min_job_id=int(payload.get("min_job_id", 0)),
+            sync_first=bool(payload.get("sync_first", True)),
+            dry_run=bool(payload.get("dry_run", False)),
+            max_files=int(payload["max_files"]) if payload.get("max_files") is not None else None,
+            max_file_size_mb=(
+                int(payload["max_file_size_mb"])
+                if payload.get("max_file_size_mb") is not None
+                else None
+            ),
+            batch_max_mb=(
+                int(payload["batch_max_mb"]) if payload.get("batch_max_mb") is not None else None
+            ),
+            device_name=str(payload["device_name"]) if payload.get("device_name") else None,
+            stage1_plugins=plugins_arg,
+        )
+        return {
+            "rows_inspected": res.rows_inspected,
+            "files_extracted": res.files_extracted,
+            "files_understood": res.files_understood,
+            "batches_extracted": res.batches_extracted,
+            "bypassed_already_understood": res.bypassed_already_understood,
+            "bypassed_tier0": res.bypassed_tier0,
+            "bypassed_policy_tier": res.bypassed_policy_tier,
+            "skipped_tape_media": res.skipped_tape_media,
+            "enqueued_online_direct": res.enqueued_online_direct,
+            "stage2_jobs_enqueued": res.stage2_jobs_enqueued,
+            "stage3_jobs_enqueued": res.stage3_jobs_enqueued,
+            "extraction_mismatches": res.extraction_mismatches,
+            "dry_run": res.dry_run,
+        }
+
     return {
         "tape_flush": _tape_flush,
         "optical_plan": _optical_plan,
@@ -459,6 +507,7 @@ def build_default_archiver_handlers(rt: Any) -> dict[str, TaskHandler]:
         "hdd_flush": _hdd_flush,
         "watermark_evict": _watermark_evict,
         "restore": _restore,
+        "bareos_understand": _bareos_understand,
     }
 
 

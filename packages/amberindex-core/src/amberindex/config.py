@@ -385,7 +385,7 @@ class NasVolumeConfig(BaseModel):
 
 
 class BareosSyncConfig(BaseModel):
-    """Strictly read-only Bareos PostgreSQL catalog file-hash -> tape volume sync settings."""
+    """Strictly read-only Bareos PostgreSQL catalog sync & DiskPool batch understanding settings."""
 
     enabled: bool = False
     catalog_dsn: str | None = None
@@ -400,6 +400,14 @@ class BareosSyncConfig(BaseModel):
     # When True, SHA-256 files existing only on Bareos tapes (deleted from NAS) stay searchable
     index_offline_files: bool = True
     sync_batch_limit: int = Field(default=50_000, ge=1)
+    # DiskPool batch `bextract` understanding (HARD-BLOCKED on tape media & Tier 0!)
+    extract_device_name: str = "FileStorage"
+    allowed_extract_media_types: list[str] = Field(default_factory=lambda: ["File"])
+    extract_temp_root: Path = Path("/var/tmp/amberindex-extract")
+    understand_min_privacy_tier: int = Field(default=2, ge=1, le=2)
+    understand_max_file_size_mb: int = Field(default=500, ge=1)
+    understand_batch_max_mb: int = Field(default=2048, ge=16)
+    understand_batch_max_files: int = Field(default=500, ge=1)
 
 
 class RemoteNasConfig(BaseModel):

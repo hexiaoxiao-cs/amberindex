@@ -9,6 +9,7 @@ import typer
 from rich.table import Table
 
 from amberindex.bareos_sync import BareosCatalogSyncer
+from amberindex.bareos_understand import BareosBatchUnderstander
 from amberindex.cli import (
     console,
     format_bytes,
@@ -32,12 +33,15 @@ def bareos_sync(
     min_job_id: Annotated[
         int, typer.Option("--min-job-id", help="Sync only Bareos JobIds strictly greater than this")
     ] = 0,
+    job_id: Annotated[
+        int | None, typer.Option("--job-id", help="Sync only a single specific Bareos JobId")
+    ] = None,
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
-    """Read-only sync of Bareos file SHA-256 digests -> physical tape volumes (`BAR-xxx`)."""
+    """Read-only sync of Bareos file SHA-256 digests -> physical tape/disk volumes."""
     with get_runtime(config) as rt:
         syncer = BareosCatalogSyncer(rt.store, rt.config, rt.policy)
-        res = syncer.sync(min_job_id=min_job_id)
+        res = syncer.sync(min_job_id=min_job_id, job_id=job_id)
         console.print(
             f"[green]Bareos catalog sync complete:[/green] rows={res.rows_scanned} "
             f"sha256_matched={res.matched_by_sha256} lstat_matched={res.matched_by_lstat_path} "
@@ -45,6 +49,94 @@ def bareos_sync(
             f"spanning={res.spanning_files_mapped} volumes={res.volumes_registered} "
             f"evicted={', '.join(res.stale_volumes_evicted) or 'none'}"
         )
+
+
+@bareos_app.command("understand")
+def bareos_understand(
+    job_id: Annotated[
+        int | None,
+        typer.Option("--job-id", help="Target a specific Bareos JobId (ideal for Run After Job)"),
+    ] = None,
+    min_job_id: Annotated[
+        int,
+        typer.Option("--min-job-id", help="Inspect Bareos JobIds strictly greater than this"),
+    ] = 0,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Run SHA-256 bypass & policy filters only (no bextract or catalog writes)",
+        ),
+    ] = False,
+    no_sync: Annotated[
+        bool,
+        typer.Option("--no-sync", help="Skip running `bareos sync` before extraction"),
+    ] = False,
+    max_files: Annotated[
+        int | None,
+        typer.Option("--max-files", help="Optional cap on number of files extracted this run"),
+    ] = None,
+    max_file_mb: Annotated[
+        int | None,
+        typer.Option("--max-file-mb", help="Override max individual file size in MiB"),
+    ] = None,
+    batch_mb: Annotated[
+        int | None,
+        typer.Option("--batch-mb", help="Override max temporary batch extraction size in MiB"),
+    ] = None,
+    device: Annotated[
+        str | None,
+        typer.Option("--device", help="Bareos DiskPool SD device name (default: FileStorage)"),
+    ] = None,
+    plugins: Annotated[
+        str | None,
+        typer.Option(
+            "--plugins",
+            help="Comma-separated Stage 1 plugins to run (e.g. exiftool,tika,proxy)",
+        ),
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """SHA-256 bypass + single-pass DiskPool `bextract` batch understanding (never touches tape)."""
+    with get_runtime(config) as rt:
+        plugin_list = (
+            [p.strip() for p in plugins.split(",") if p.strip()]
+            if plugins is not None
+            else None
+        )
+        understander = BareosBatchUnderstander(
+            rt.store,
+            rt.config,
+            rt.policy,
+            volume_roots=rt.volume_roots,
+        )
+        res = understander.understand(
+            job_id=job_id,
+            min_job_id=min_job_id,
+            sync_first=not no_sync,
+            dry_run=dry_run,
+            max_files=max_files,
+            max_file_size_mb=max_file_mb,
+            batch_max_mb=batch_mb,
+            device_name=device,
+            stage1_plugins=plugin_list,
+        )
+        mode_tag = "[yellow]DRY-RUN[/yellow] " if res.dry_run else ""
+        console.print(
+            f"{mode_tag}[green]Bareos DiskPool understanding complete:[/green] "
+            f"rows={res.rows_inspected} understood={res.files_understood} "
+            f"extracted={res.files_extracted} batches={res.batches_extracted} "
+            f"bypassed_understood={res.bypassed_already_understood} "
+            f"bypassed_tier0={res.bypassed_tier0} bypassed_policy={res.bypassed_policy_tier} "
+            f"skipped_tape={res.skipped_tape_media} skipped_no_sha256={res.skipped_no_sha256} "
+            f"online_direct={res.enqueued_online_direct} "
+            f"stage2_enqueued={res.stage2_jobs_enqueued} stage3_enqueued={res.stage3_jobs_enqueued}"
+        )
+        if res.dry_run and res.selected_candidates:
+            console.print(
+                f"Would extract {len(res.selected_candidates)} candidate(s), e.g.: "
+                + ", ".join(res.selected_candidates[:10])
+            )
 
 
 @bareos_app.command("status")

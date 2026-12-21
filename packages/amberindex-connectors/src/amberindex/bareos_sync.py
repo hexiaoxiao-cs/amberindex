@@ -61,6 +61,15 @@ def _guess_mime_from_rel_path(rel_path: str) -> str:
     return guessed or "application/octet-stream"
 
 
+def _decode_pg_text(value: Any) -> str:
+    """Decode Bareos PostgreSQL `SQL_ASCII` text columns (returned as `bytes` by psycopg3)."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
 def decode_bareos_sha256(raw_md5_col: str | None) -> str | None:
     """Decode Bareos `File.Md5` (`BinToBase64(..., true)`) to 64-hex `sha256` if SHA-256.
 
@@ -203,6 +212,10 @@ class BareosCatalogRow:
     vol_index: int
     start_file: int
     end_file: int
+    vol_session_id: int = 0
+    vol_session_time: int = 0
+    start_block: int = 0
+    end_block: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +290,7 @@ class PostgresBareosCatalogReader:
         limit: int = 50_000,
         after_job_id: int = 0,
         after_file_index: int = 0,
+        job_id: int | None = None,
     ) -> list[BareosCatalogRow]:
         with self._connect_readonly() as conn, conn.cursor() as cur:
             modern = self._has_modern_file_name_column(cur)
@@ -289,7 +303,14 @@ class PostgresBareosCatalogReader:
                 filename_join = "JOIN filename fn ON fn.filenameid = f.filenameid"
                 name_filter = "AND fn.name <> ''"
 
-            if after_job_id > 0:
+            if job_id is not None:
+                if after_job_id > 0:
+                    cursor_predicate = (
+                        "f.jobid = %(job_id)s AND f.fileindex > %(after_file_index)s"
+                    )
+                else:
+                    cursor_predicate = "f.jobid = %(job_id)s"
+            elif after_job_id > 0:
                 cursor_predicate = (
                     "(f.jobid > %(after_job_id)s "
                     "OR (f.jobid = %(after_job_id)s AND f.fileindex > %(after_file_index)s))"
@@ -311,15 +332,19 @@ class PostgresBareosCatalogReader:
                     j.level      AS job_level,
                     COALESCE(j.priorjobid, 0) AS prior_job_id,
                     j.endtime    AS job_end_time,
+                    COALESCE(j.volsessionid, 0)   AS vol_session_id,
+                    COALESCE(j.volsessiontime, 0) AS vol_session_time,
                     c.name       AS client_name,
                     pl.name      AS pool_name,
                     m.volumename AS volume_name,
                     m.mediatype  AS media_type,
                     COALESCE(m.slot, 0) AS slot,
                     m.volstatus  AS vol_status,
-                    COALESCE(jm.volindex, 0)  AS vol_index,
-                    COALESCE(jm.startfile, 0) AS start_file,
-                    COALESCE(jm.endfile, 0)   AS end_file
+                    COALESCE(jm.volindex, 0)   AS vol_index,
+                    COALESCE(jm.startfile, 0)  AS start_file,
+                    COALESCE(jm.endfile, 0)    AS end_file,
+                    COALESCE(jm.startblock, 0) AS start_block,
+                    COALESCE(jm.endblock, 0)   AS end_block
                 FROM file f
                 JOIN path p ON p.pathid = f.pathid
                 {filename_join}
@@ -342,6 +367,7 @@ class PostgresBareosCatalogReader:
                 """,
                 {
                     "min_job_id": min_job_id,
+                    "job_id": job_id,
                     "after_job_id": after_job_id,
                     "after_file_index": after_file_index,
                     "limit": limit,
@@ -354,23 +380,27 @@ class PostgresBareosCatalogReader:
                 file_id=int(r["fileid"]),
                 job_id=int(r["jobid"]),
                 file_index=int(r["fileindex"]),
-                md5=str(r["md5"] or ""),
-                lstat=str(r["lstat"] or ""),
-                full_path=str(r["full_path"] or ""),
-                job_name=str(r["job_name"] or ""),
-                job_type=str(r["job_type"] or "B"),
-                job_level=str(r["job_level"] or ""),
+                md5=_decode_pg_text(r["md5"]),
+                lstat=_decode_pg_text(r["lstat"]),
+                full_path=_decode_pg_text(r["full_path"]),
+                job_name=_decode_pg_text(r["job_name"]),
+                job_type=_decode_pg_text(r["job_type"]) or "B",
+                job_level=_decode_pg_text(r["job_level"]),
                 prior_job_id=int(r["prior_job_id"] or 0),
                 job_end_time=r["job_end_time"],
-                client_name=str(r["client_name"] or ""),
-                pool_name=str(r["pool_name"] or ""),
-                volume_name=str(r["volume_name"] or ""),
-                media_type=str(r["media_type"] or ""),
+                client_name=_decode_pg_text(r["client_name"]),
+                pool_name=_decode_pg_text(r["pool_name"]),
+                volume_name=_decode_pg_text(r["volume_name"]),
+                media_type=_decode_pg_text(r["media_type"]),
                 slot=int(r["slot"] or 0),
-                vol_status=str(r["vol_status"] or ""),
+                vol_status=_decode_pg_text(r["vol_status"]),
                 vol_index=int(r["vol_index"] or 0),
                 start_file=int(r["start_file"] or 0),
                 end_file=int(r["end_file"] or 0),
+                vol_session_id=int(r["vol_session_id"] or 0),
+                vol_session_time=int(r["vol_session_time"] or 0),
+                start_block=int(r["start_block"] or 0),
+                end_block=int(r["end_block"] or 0),
             )
             for r in rows
         ]
@@ -394,10 +424,10 @@ class PostgresBareosCatalogReader:
             rows = cur.fetchall()
         return [
             BareosVolumeStatus(
-                volume_name=str(r["volume_name"]),
-                media_type=str(r["media_type"] or ""),
-                pool_name=str(r["pool_name"] or ""),
-                vol_status=str(r["vol_status"] or ""),
+                volume_name=_decode_pg_text(r["volume_name"]),
+                media_type=_decode_pg_text(r["media_type"]),
+                pool_name=_decode_pg_text(r["pool_name"]),
+                vol_status=_decode_pg_text(r["vol_status"]),
                 enabled=bool(r["enabled"]),
                 slot=int(r["slot"] or 0),
             )
@@ -449,6 +479,10 @@ class BareosCatalogSyncer:
         sig = inspect.signature(self.reader.fetch_file_volume_rows)
         return "after_job_id" in sig.parameters and "after_file_index" in sig.parameters
 
+    def _reader_supports_job_id(self) -> bool:
+        sig = inspect.signature(self.reader.fetch_file_volume_rows)
+        return "job_id" in sig.parameters
+
     def _evict_purged_bareos_volumes(
         self, volume_statuses: Sequence[BareosVolumeStatus]
     ) -> tuple[list[str], set[str]]:
@@ -491,13 +525,14 @@ class BareosCatalogSyncer:
             )
         return evicted_vols, affected_shas
 
-    def sync(self, *, min_job_id: int = 0) -> BareosSyncResult:
+    def sync(self, *, min_job_id: int = 0, job_id: int | None = None) -> BareosSyncResult:
         """Execute a paginated read-only sync mapping Bareos file hashes to physical volumes."""
         vol_statuses = self.reader.fetch_volume_statuses()
         evicted_vols, dirty_shas = self._evict_purged_bareos_volumes(vol_statuses)
 
         page_limit = max(1, int(self.config.bareos.sync_batch_limit))
         supports_keyset = self._reader_supports_keyset()
+        supports_job_id = self._reader_supports_job_id()
         after_job_id = 0
         after_file_index = 0
         ro_roots = collect_readonly_storage_roots(self.config)
@@ -513,18 +548,19 @@ class BareosCatalogSyncer:
         skipped_unmatched = 0
 
         while True:
+            fetch_kwargs: dict[str, Any] = {
+                "min_job_id": min_job_id,
+                "limit": page_limit,
+            }
+            if supports_job_id and job_id is not None:
+                fetch_kwargs["job_id"] = job_id
             if supports_keyset and after_job_id > 0:
-                page = self.reader.fetch_file_volume_rows(  # type: ignore[call-arg]
-                    min_job_id=min_job_id,
-                    limit=page_limit,
-                    after_job_id=after_job_id,
-                    after_file_index=after_file_index,
-                )
-            else:
-                page = self.reader.fetch_file_volume_rows(
-                    min_job_id=min_job_id,
-                    limit=page_limit,
-                )
+                fetch_kwargs["after_job_id"] = after_job_id
+                fetch_kwargs["after_file_index"] = after_file_index
+
+            page = self.reader.fetch_file_volume_rows(**fetch_kwargs)
+            if job_id is not None and not supports_job_id:
+                page = [r for r in page if r.job_id == job_id]
             if not page:
                 break
 

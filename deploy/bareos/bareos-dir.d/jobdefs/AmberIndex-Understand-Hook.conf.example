@@ -1,0 +1,17 @@
+# Reference snippet for Bareos DiskPool Jobs (`Storage = File`)
+# Automatically triggers AmberIndex incremental SHA-256 bypass + batch `bextract` understanding
+# immediately after a DiskPool client backup finishes — zero client SMB/NFS mounts required!
+#
+# Prerequisites:
+# 1. FileSet must use `Signature = SHA256`.
+# 2. Target Storage MUST be a DiskPool (`MediaType = File`). Tape media is hard-blocked in code.
+# 3. `bareos.catalog_dsn` configured on this host with read-only `amberindex_ro` PostgreSQL role.
+#
+# Add inside your DiskPool JobDefs (e.g. `Template-macOS-Workstation.conf`):
+#
+#   RunScript {
+#     RunsWhen = After
+#     RunsOnClient = no
+#     FailJobOnError = no
+#     Command = "/opt/amberindex/.venv/bin/amberctl bareos understand --job-id %i --config /etc/amberindex/amberindex.yaml"
+#   }

@@ -257,7 +257,8 @@ amberctl immich scan                                    # Read-only scan (skips 
 amberctl immich sync-meta                               # Sync Immich albums, people & favorites into search
 amberctl immich backup --pair ARC-001 [--pg-dump]       # Stage Immich originals + DB snapshot (Tier 0)
 
-amberctl bareos sync [--min-job-id N]                   # Read-only Bareos catalog SHA-256 -> physical tape sync
+amberctl bareos sync [--min-job-id N] [--job-id ID]     # Read-only Bareos catalog SHA-256 -> volume sync
+amberctl bareos understand [--job-id ID] [--dry-run]    # SHA-256 bypass + single-pass DiskPool bextract understanding
 amberctl bareos status                                  # List synced Bareos volumes & tracked file counts
 
 amberctl remote list                                    # List configured offsite / China remote NAS targets
@@ -421,6 +422,7 @@ amberindex/
 │   │   └── src/amberindex/
 │   │       ├── immich.py                # Read-only Immich library, DB freshness & album/people API sync
 │   │       ├── bareos_sync.py           # Read-only Bareos catalog SHA-256 -> physical tape volume sync
+│   │       ├── bareos_understand.py     # SHA-256 bypass + single-pass DiskPool `bextract` batch understanding
 │   │       ├── remote_nas_observer.py   # Read-only offsite/China NAS SHA256SUMS / rclone hashsum verifier
 │   │       └── connectors/              # `ImmichSource` (`amberindex.sources`) & `immich`/`bareos`/`remote` CLI
 │   └── amberindex-archiver/             # Cold media hardware & mover executors
@@ -429,7 +431,7 @@ amberindex/
 │           ├── tape/                    # TapeDriver (Real/Mock), TapeAgent, Watermark, Manifest, Restore
 │           ├── targets/                 # LtfsTape, RemovableDisk, OpticalDisc (Blu-ray WORM), RemoteNas
 │           └── archiver/cli.py          # `stage`, `restore`, `abort`, `watermark`, `tape`, `target`, `optical`, `remote`
-└── tests/                               # 165+ automated unit, security, isolation, read-only & E2E tests
+└── tests/                               # 190+ automated unit, security, isolation, read-only & E2E tests
 ```
 
 For the original design specification and schema details, see [PLAN.md](PLAN.md).
