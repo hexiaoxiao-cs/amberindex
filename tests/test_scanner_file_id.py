@@ -199,3 +199,45 @@ def test_scanner_refuses_cold_ltfs_volume(tmp_path: Path, policy) -> None:
         scanner.scan_volume(volume_id="ARC-001A", root_dir=tmp_path, tier="cold")
     with pytest.raises(ValueError, match="Invariant 2"):
         scanner.scan_volume(volume_id="ARC-001A", root_dir=tmp_path, tier="hot")
+
+
+def test_scanner_skips_os_nas_junk_and_scopes_include_top_dirs(tmp_path: Path, policy) -> None:
+    """Scanner skips .DS_Store/.smbdelete*/@eaDir/#recycle and preserves sibling subdirs."""
+    nas = tmp_path / "nas_hot"
+    (nas / "scanner" / "@eaDir").mkdir(parents=True)
+    (nas / "scanner" / "#recycle").mkdir(parents=True)
+    (nas / "photos").mkdir(parents=True)
+
+    real_pdf = nas / "scanner" / "doc.pdf"
+    real_pdf.write_bytes(b"%PDF-1.7 real-scan")
+    (nas / "scanner" / ".DS_Store").write_bytes(b"junk")
+    (nas / "scanner" / ".smbdeleteAAA12c").write_bytes(b"junk")
+    (nas / "scanner" / "._doc.pdf").write_bytes(b"junk")
+    (nas / "scanner" / "@eaDir" / "SYNOFILE_THUMB_S.jpg").write_bytes(b"junk")
+    (nas / "scanner" / "#recycle" / "deleted.pdf").write_bytes(b"junk")
+
+    real_photo = nas / "photos" / "sunset.jpg"
+    real_photo.write_bytes(b"\xff\xd8\xff\xe0photo-bytes")
+
+    store = InMemoryCatalogStore()
+    scanner = Scanner(store, policy)
+
+    # 1. Scan only `scanner` subdir
+    s1 = scanner.scan_volume(
+        volume_id="NAS-HOT", root_dir=nas, tier="hot", include_top_dirs=["scanner"]
+    )
+    assert s1.scanned_files == 1
+    assert s1.new_objects == 1
+    locs_after_s1 = store.list_locations_for_volume("NAS-HOT", active_only=True)
+    assert [loc["rel_path"] for loc in locs_after_s1] == ["scanner/doc.pdf"]
+
+    # 2. Now scan only `photos` subdir -> `scanner/doc.pdf` MUST NOT be marked deleted!
+    s2 = scanner.scan_volume(
+        volume_id="NAS-HOT", root_dir=nas, tier="hot", include_top_dirs=["photos"]
+    )
+    assert s2.scanned_files == 1
+    assert s2.vanished_files == 0
+    active_paths = sorted(
+        loc["rel_path"] for loc in store.list_locations_for_volume("NAS-HOT", active_only=True)
+    )
+    assert active_paths == ["photos/sunset.jpg", "scanner/doc.pdf"]

@@ -292,6 +292,13 @@ def scan(
     root: Annotated[
         Path | None, typer.Option("--root", help="Override root directory to scan")
     ] = None,
+    subdir: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--subdir",
+            help="Scan only selected top-level subdirectory(s) while preserving canonical paths.",
+        ),
+    ] = None,
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Run incremental `stat_cache` + `sha256` scan and enqueue Stage 1 jobs."""
@@ -308,7 +315,12 @@ def scan(
 
         tier = "staging" if vol_id == "STAGING" else "hot"
         scanner = rt.as_core_services().build_scanner()
-        stats = scanner.scan_volume(volume_id=vol_id, root_dir=scan_root, tier=tier)
+        stats = scanner.scan_volume(
+            volume_id=vol_id,
+            root_dir=scan_root,
+            tier=tier,
+            include_top_dirs=subdir if subdir else None,
+        )
         console.print(
             f"[green]Scan complete ({vol_id}):[/green] "
             f"scanned={stats.scanned_files} cache_hits={stats.cache_hits} "

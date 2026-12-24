@@ -35,6 +35,26 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_STAGE1_PLUGINS: tuple[str, ...] = ("exiftool", "tika", "proxy")
 
+# OS / NAS / SMB transient metadata & recycle artifacts skipped by default during scans
+DEFAULT_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "@eaDir",
+        "#recycle",
+        "@Recycle",
+        ".Spotlight-V100",
+        ".Trashes",
+        ".fseventsd",
+    }
+)
+DEFAULT_EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
+    {
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+    }
+)
+DEFAULT_EXCLUDED_FILE_PREFIXES: tuple[str, ...] = ("._", ".smbdelete")
+
 _MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xd8\xff", "image/jpeg"),
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -246,6 +266,7 @@ class Scanner:
         *,
         excluded_names: set[str],
         allowed_top: set[str] | None,
+        skip_os_junk: bool = True,
     ) -> Iterator[tuple[Path, str, os.stat_result]]:
         """Fast recursive `os.scandir()` traversal avoiding redundant `stat()` syscalls."""
 
@@ -275,6 +296,11 @@ class Scanner:
                     continue
                 if is_root and allowed_top is not None:
                     # Only traverse selected top-level directories (skip loose root files)
+                    continue
+                if skip_os_junk and (
+                    name in DEFAULT_EXCLUDED_FILE_NAMES
+                    or name.startswith(DEFAULT_EXCLUDED_FILE_PREFIXES)
+                ):
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=False):
@@ -410,6 +436,7 @@ class Scanner:
         mark_missing_deleted: bool = True,
         exclude_dir_names: Sequence[str] = (),
         include_top_dirs: Sequence[str] | None = None,
+        skip_os_junk: bool = True,
         empty_mount_guard_threshold: int = 10,
         allow_empty_wipe: bool = False,
     ) -> ScanStats:
@@ -455,7 +482,16 @@ class Scanner:
 
         seen_paths: set[str] = set()
         excluded_names = {"_catalog", *exclude_dir_names}
-        allowed_top = set(include_top_dirs) if include_top_dirs is not None else None
+        if skip_os_junk:
+            excluded_names.update(DEFAULT_EXCLUDED_DIR_NAMES)
+        allowed_top = (
+            {d.strip("/") for d in include_top_dirs if d.strip("/")}
+            if include_top_dirs is not None
+            else None
+        )
+        if allowed_top is not None:
+            top_prefixes = tuple(f"{d}/" for d in allowed_top)
+            previous_paths = {p for p in previous_paths if p.startswith(top_prefixes)}
         purge_existing = not self.allow_sensitive_on_local
         pending_chunk: list[tuple[Path, str, os.stat_result, dict[str, Any] | None]] = []
         chunk_limit = 256
@@ -465,7 +501,10 @@ class Scanner:
         )
         try:
             for full_path, rel_path, st in self._iter_scandir_files(
-                root, excluded_names=excluded_names, allowed_top=allowed_top
+                root,
+                excluded_names=excluded_names,
+                allowed_top=allowed_top,
+                skip_os_junk=skip_os_junk,
             ):
                 seen_paths.add(rel_path)
                 stats.scanned_files += 1
