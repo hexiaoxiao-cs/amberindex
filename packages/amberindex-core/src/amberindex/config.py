@@ -178,6 +178,18 @@ class Qwen4Config(BaseModel):
     trust_env: bool = False
     # Reasoning effort for reasoning-capable VLMs (e.g. Qwen 4); keeps JSON responses fast & intact
     reasoning_effort: Literal["low", "medium", "high", "xhigh"] | None = "low"
+    # Native PDF deep extraction: send online PDFs directly (no multi-page proxy bloat)
+    # with higher reasoning effort & output budget for full Markdown + structured JSON extraction.
+    pdf_send_original: bool = True
+    pdf_max_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
+    pdf_reasoning_effort: Literal["low", "medium", "high", "xhigh"] | None = "high"
+    pdf_max_tokens: int = Field(default=24576, ge=256)
+    pdf_timeout_seconds: float = Field(default=360.0, gt=0)
+    # Optional dedicated PDF model/endpoint (e.g., Glimmer 1.5, dots.ocr, olmOCR)
+    pdf_base_url: str | None = None
+    pdf_api_key: str | None = None
+    pdf_vlm_model: str | None = None
+    pdf_ca_cert_file: Path | None = None
     # Optional dedicated/toggleable embeddings server (some VLM servers lack /embeddings)
     embedding_enabled: bool = True
     embedding_base_url: str | None = None
@@ -192,6 +204,13 @@ class Qwen4Config(BaseModel):
             self.locality,
             allow_non_private=self.allow_non_private_endpoints,
         )
+        if self.pdf_base_url:
+            _validate_endpoint_locality(
+                "qwen4.pdf_base_url",
+                self.pdf_base_url,
+                self.locality,
+                allow_non_private=self.allow_non_private_endpoints,
+            )
         if self.embedding_base_url:
             _validate_endpoint_locality(
                 "qwen4.embedding_base_url",

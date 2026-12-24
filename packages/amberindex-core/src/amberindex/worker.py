@@ -110,8 +110,20 @@ class Worker:
 
         rel_path, online_source = self._resolve_online_source(sha256)
 
-        # Stage 2 AI NEVER receives `source_path`; it operates strictly on online proxy artifacts!
-        source_path = online_source if stage == 1 else None
+        # Stage 2 AI normally operates strictly on online proxy artifacts (never raw multi-GB
+        # media). Exception: bounded online (`hot`/`staging`) PDFs when `pdf_send_original=True`
+        # so PDF-capable VLMs inspect original multi-page PDFs directly without proxy bloat
+        # (Invariant 2 still forbids cold/LTFS reads via `_resolve_online_source` & context guard).
+        norm_mime = str(resolved_obj["mime_type"]).split(";", 1)[0].strip().lower()
+        size_bytes = int(resolved_obj["size_bytes"])
+        allow_stage2_pdf = (
+            stage == 2
+            and norm_mime == "application/pdf"
+            and self.config.ai.pdf_send_original
+            and online_source is not None
+            and 0 < size_bytes <= self.config.ai.pdf_max_bytes
+        )
+        source_path = online_source if (stage == 1 or allow_stage2_pdf) else None
 
         existing_artifacts: dict[str, Path] = {}
         for art in self.store.list_artifacts(sha256):

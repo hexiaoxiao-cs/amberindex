@@ -540,3 +540,123 @@ def test_qwen4_reasoning_fenced_json_and_404_embeddings_graceful_skip(tmp_path: 
     empty_client = httpx.Client(transport=httpx.MockTransport(_empty_handler))
     with pytest.raises(ValueError, match="finish_reason='length'.*reasoning_tokens=2048"):
         Qwen4UnderstandPlugin(http_client=empty_client).run(ctx)
+
+
+def test_qwen4_native_pdf_direct_upload_high_effort_markdown_and_fallback(
+    tmp_path: Path,
+) -> None:
+    """Online PDFs send raw PDF via `type: file` with `pdf_reasoning_effort='high'` + Markdown."""
+    pdf_file = tmp_path / "invoice_2page.pdf"
+    pdf_file.write_bytes(b"%PDF-1.7 fake multi-page pdf bytes")
+    cover_webp = tmp_path / "vlm_proxy_1024.webp"
+    cover_webp.write_bytes(b"RIFF....WEBP")
+
+    cfg = AmberindexConfig()
+    cfg.paths.ltfs_mountpoint = tmp_path / "ltfs"
+    cfg.qwen4.base_url = "http://127.0.0.1:8000/v1"
+    cfg.qwen4.vlm_model = "qwen4"
+    cfg.qwen4.pdf_send_original = True
+    cfg.qwen4.pdf_reasoning_effort = "high"
+    cfg.qwen4.pdf_max_tokens = 24576
+    cfg.qwen4.pdf_vlm_model = "glimmer-1.5-pdf"
+    policy = load_policy(EXAMPLE_POLICY)
+
+    import json
+
+    captured: list[dict[str, Any]] = []
+
+    def _pdf_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "doc_type": "receipt",
+                                    "summary": "2-page transit ticket and terms.",
+                                    "entities": [
+                                        {"name": "Incheon Airport T2", "type": "location"},
+                                        "Yeonyeong Express",
+                                    ],
+                                    "tags": ["ticket", "korea"],
+                                    "inferred_date": "2025-09",
+                                    "extracted_key_text": "Seat 24 27,700 KRW",
+                                    "structured_fields": {
+                                        "ticket_id": "00071588",
+                                        "total_krw": 27700,
+                                    },
+                                    "extracted_markdown": (
+                                        "## Page 1\nDaejeon -> Incheon T2\n\n"
+                                        "## Page 2\nRefund Policy Terms"
+                                    ),
+                                }
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 500, "total_tokens": 800},
+            },
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(_pdf_handler))
+    plugin = Qwen4UnderstandPlugin(http_client=http_client)
+
+    # 1. Online PDF (`source_path` present) -> sends raw PDF via `type: file`, effort=high
+    ctx_online = ExtractionContext(
+        sha256="b" * 64,
+        rel_path="papers/invoice_2page.pdf",
+        mime_type="application/pdf",
+        size_bytes=pdf_file.stat().st_size,
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+        artifacts_root=tmp_path,
+        config=cfg,
+        policy=policy,
+        source_path=pdf_file,
+        existing_artifacts={"vlm_proxy_1024": cover_webp},
+    )
+    res = plugin.run(ctx_online)
+    assert res.model_id == "glimmer-1.5-pdf"
+    assert res.payload["entities"] == ["Incheon Airport T2", "Yeonyeong Express"]
+    assert res.payload["structured_fields"] == {"ticket_id": "00071588", "total_krw": 27700}
+    assert "## Page 2" in res.payload["extracted_markdown"]
+
+    sent = captured[0]
+    assert sent["model"] == "glimmer-1.5-pdf"
+    assert sent["reasoning_effort"] == "high"
+    assert sent["max_tokens"] == 24576
+    assert sent["response_format"] == {"type": "json_object"}
+    user_parts = sent["messages"][1]["content"]
+    assert any(
+        p.get("type") == "file"
+        and p["file"]["file_data"].startswith("data:application/pdf;base64,")
+        for p in user_parts
+    )
+
+    # Search projection includes Page 2 Markdown + structured_fields!
+    search_fields = plugin.to_search_fields(res.payload)
+    assert "Refund Policy Terms" in search_fields["extracted_key_text"]
+    assert "00071588" in search_fields["extracted_key_text"]
+
+    # 2. Offline PDF (`source_path=None`, e.g., on cold LTO-9 tape) -> falls back to cover proxy!
+    ctx_offline = ExtractionContext(
+        sha256="b" * 64,
+        rel_path="papers/invoice_2page.pdf",
+        mime_type="application/pdf",
+        size_bytes=pdf_file.stat().st_size,
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+        artifacts_root=tmp_path,
+        config=cfg,
+        policy=policy,
+        source_path=None,
+        existing_artifacts={"vlm_proxy_1024": cover_webp},
+    )
+    plugin.run(ctx_offline)
+    offline_parts = captured[1]["messages"][1]["content"]
+    assert any(p.get("type") == "image_url" for p in offline_parts)
+    assert not any(p.get("type") == "file" for p in offline_parts)

@@ -563,6 +563,7 @@
       }
 
       // Enrichments (AI Understanding, ExifTool, Tika, Immich)
+      const mdBlocks = [];
       if (!hideTier0 && data.enrichments.length) {
         const enrHtml = data.enrichments
           .map((e) => {
@@ -573,6 +574,46 @@
                   <h4>${escapeHtml(header)}</h4>
                   <pre class="text-box">${escapeHtml(e.payload.text_content.slice(0, 8000))}</pre>
                 </div>`;
+            }
+            if (e.plugin_name === "qwen4_understand") {
+              const parts = [];
+              if (e.payload.extracted_markdown) {
+                const mdIdx = mdBlocks.length;
+                mdBlocks.push(String(e.payload.extracted_markdown));
+                parts.push(`
+                  <div class="drawer-section">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+                      <h4 style="margin:0;">Extracted Markdown (${escapeHtml(e.model_id || "VLM")})</h4>
+                      <button type="button" class="btn btn-sm btn-secondary copy-md-btn" data-md-idx="${mdIdx}">Copy Markdown</button>
+                    </div>
+                    <pre class="text-box" style="max-height:380px;">${escapeHtml(e.payload.extracted_markdown)}</pre>
+                  </div>`);
+              }
+              const sf = e.payload.structured_fields;
+              if (sf && typeof sf === "object" && Object.keys(sf).length > 0) {
+                const sfRows = Object.entries(sf)
+                  .map(
+                    ([k, v]) => `
+                    <tr>
+                      <td class="mono small" style="white-space:nowrap;"><strong>${escapeHtml(k)}</strong></td>
+                      <td class="mono small" style="word-break:break-word;">${escapeHtml(typeof v === "object" ? JSON.stringify(v) : String(v))}</td>
+                    </tr>`
+                  )
+                  .join("");
+                parts.push(`
+                  <div class="drawer-section">
+                    <h4>Structured Fields (JSON)</h4>
+                    <div class="table-wrap"><table><tbody>${sfRows}</tbody></table></div>
+                  </div>`);
+              }
+              const restPayload = { ...e.payload };
+              delete restPayload.extracted_markdown;
+              parts.push(`
+                <div class="drawer-section">
+                  <h4>${escapeHtml(header)}</h4>
+                  <pre class="text-box">${escapeHtml(JSON.stringify(restPayload, null, 2))}</pre>
+                </div>`);
+              return parts.join("");
             }
             return `
               <div class="drawer-section">
@@ -590,6 +631,12 @@
       if (copyShaBtn) {
         copyShaBtn.addEventListener("click", () => copyText(obj.sha256, "SHA-256 copied"));
       }
+      bodyEl.querySelectorAll(".copy-md-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const md = mdBlocks[Number(btn.dataset.mdIdx)];
+          if (md) copyText(md, "Extracted Markdown copied");
+        });
+      });
       bodyEl.querySelectorAll(".copy-cmd-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           const item = data.restore_commands[Number(btn.dataset.idx)];

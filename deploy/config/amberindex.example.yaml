@@ -60,14 +60,24 @@ qwen4:
   embedding_model: qwen4-embed-local
   embedding_dimensions: 1536
   timeout_seconds: 120
-  max_tokens: 2048
+  max_tokens: 4096
   locality: local
   # Optional pinned CA/self-signed cert for LAN HTTPS servers (e.g. /etc/amberindex/qwen4-cert.pem)
   ca_cert_file: null
   # Bypass system HTTP_PROXY/HTTPS_PROXY on local/LAN inference calls
   trust_env: false
-  # Keep reasoning effort 'low' so structured JSON extraction stays fast and never truncates
+  # Keep general reasoning effort 'low' for fast image/media extraction
   reasoning_effort: low
+  # Native PDF deep extraction: send online PDFs directly (<= pdf_max_bytes) without multi-page
+  # proxy files, extracting complete Markdown + structured JSON using higher reasoning effort.
+  pdf_send_original: true
+  pdf_max_bytes: 67108864
+  pdf_reasoning_effort: high
+  pdf_max_tokens: 24576
+  pdf_timeout_seconds: 360
+  # Optional dedicated PDF model/endpoint (e.g. Glimmer 1.5, dots.ocr, olmOCR):
+  pdf_base_url: null
+  pdf_vlm_model: null
   # Disable or redirect to a dedicated embedding server if your VLM endpoint lacks /v1/embeddings
   embedding_enabled: true
   embedding_base_url: null

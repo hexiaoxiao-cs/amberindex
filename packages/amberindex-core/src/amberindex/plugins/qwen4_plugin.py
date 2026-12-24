@@ -56,24 +56,92 @@ QWEN4_SYSTEM_PROMPT = (
     "Never fabricate facts not grounded in the provided inputs."
 )
 
+QWEN4_PDF_SYSTEM_PROMPT = (
+    "You are AmberIndex's deep archival PDF analyst. Carefully inspect EVERY page of the attached "
+    "PDF (or cover preview + extracted text) and return ONLY a single valid JSON object "
+    "(no markdown fences, no extra prose) with these exact keys:\n"
+    '- "doc_type": one of "receipt", "paper", "photo", "screenshot", "video_clip", '
+    '"code_project", "note", "other"\n'
+    '- "summary": concise 1-2 sentence bilingual (English + Chinese) summary\n'
+    '- "entities": array of strings (people, places, organizations, institutions, projects)\n'
+    '- "tags": array of at most 8 normalized lowercase tags\n'
+    '- "inferred_date": "YYYY-MM" string or null\n'
+    '- "extracted_key_text": concise high-value search highlights (IDs, titles, totals, names)\n'
+    '- "structured_fields": JSON object of key-value extracted attributes (e.g. document_title, '
+    "issuer, recipient, dates, totals, currency, reference_numbers, addresses, line_items)\n"
+    '- "extracted_markdown": complete, faithful Markdown transcription of ALL readable information '
+    "across EVERY page using `## Page 1`, `## Page 2`, Markdown tables, headings, amounts, dates, "
+    "and verbatim text. Never fabricate illegible content (mark `[illegible]` if unreadable)."
+)
+
 PROMPT_HASH = hashlib.sha256(QWEN4_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
+PDF_PROMPT_HASH = hashlib.sha256(QWEN4_PDF_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
 
 
 def build_ai_http_client(
-    cfg: Qwen4Config, *, for_embeddings: bool = False, timeout: float | None = None
+    cfg: Qwen4Config,
+    *,
+    for_embeddings: bool = False,
+    for_pdf: bool = False,
+    timeout: float | None = None,
 ) -> httpx.Client:
     """Create an `httpx.Client` honoring pinned self-signed CA cert & proxy bypass (`trust_env`)."""
-    ca_path = (
-        (cfg.embedding_ca_cert_file or cfg.ca_cert_file) if for_embeddings else cfg.ca_cert_file
-    )
+    if for_embeddings:
+        ca_path = cfg.embedding_ca_cert_file or cfg.ca_cert_file
+    elif for_pdf:
+        ca_path = cfg.pdf_ca_cert_file or cfg.ca_cert_file
+    else:
+        ca_path = cfg.ca_cert_file
+    default_timeout = cfg.pdf_timeout_seconds if for_pdf else cfg.timeout_seconds
     verify: bool | ssl.SSLContext = True
     if ca_path is not None:
         verify = ssl.create_default_context(cafile=str(ca_path))
     return httpx.Client(
-        timeout=timeout if timeout is not None else cfg.timeout_seconds,
+        timeout=timeout if timeout is not None else default_timeout,
         verify=verify,
         trust_env=cfg.trust_env,
     )
+
+
+def _normalize_str_list(raw: Any, *, max_items: int | None = None) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            val = item.get("name") or item.get("value") or item.get("text")
+            s = str(val).strip() if val is not None else json.dumps(item, ensure_ascii=False)
+        elif item is None:
+            continue
+        else:
+            s = str(item).strip()
+        if s:
+            out.append(s)
+    return out[:max_items] if max_items is not None else out
+
+
+def _flatten_structured_fields_text(fields: Any, *, max_chars: int = 8000) -> str:
+    if not isinstance(fields, dict) or not fields:
+        return ""
+    parts: list[str] = []
+
+    def _walk(val: Any) -> None:
+        if val is None or isinstance(val, bool):
+            return
+        if isinstance(val, dict):
+            for k, v in val.items():
+                parts.append(str(k))
+                _walk(v)
+        elif isinstance(val, list):
+            for elem in val:
+                _walk(elem)
+        else:
+            s = str(val).strip()
+            if s:
+                parts.append(s)
+
+    _walk(fields)
+    return " ".join(parts)[:max_chars]
 
 
 def _parse_structured_understanding(raw_content: Any) -> Qwen4UnderstandingSchema:
@@ -106,13 +174,23 @@ def _parse_structured_understanding(raw_content: Any) -> Qwen4UnderstandingSchem
     data = dict(parsed_json)
     raw_doc_type = str(data.get("doc_type") or "other").strip().lower()
     data["doc_type"] = raw_doc_type if raw_doc_type in _ALLOWED_DOC_TYPES else "other"
-    if isinstance(data.get("tags"), list) and len(data["tags"]) > 8:
-        data["tags"] = [str(t) for t in data["tags"][:8]]
+    data["entities"] = _normalize_str_list(data.get("entities"))
+    data["tags"] = _normalize_str_list(data.get("tags"), max_items=8)
+    if not isinstance(data.get("structured_fields"), dict):
+        data["structured_fields"] = {}
+    if data.get("extracted_markdown") is None:
+        data["extracted_markdown"] = ""
+    elif not isinstance(data.get("extracted_markdown"), str):
+        data["extracted_markdown"] = str(data["extracted_markdown"])
+    if data.get("extracted_key_text") is None:
+        data["extracted_key_text"] = ""
+    elif not isinstance(data.get("extracted_key_text"), str):
+        data["extracted_key_text"] = str(data["extracted_key_text"])
     return Qwen4UnderstandingSchema.model_validate(data)
 
 
 class Qwen4UnderstandingSchema(BaseModel):
-    """Exact Structured Outputs JSON Schema defined in PLAN Section 7.2."""
+    """Exact Structured Outputs JSON Schema defined in PLAN Section 7.2 + deep PDF fields."""
 
     doc_type: Literal[
         "receipt",
@@ -139,6 +217,14 @@ class Qwen4UnderstandingSchema(BaseModel):
         default="",
         description="High-value text/OCR from screenshots, diagrams, or invoices",
     )
+    structured_fields: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Extracted key-value structured fields (dates, totals, IDs, line_items)",
+    )
+    extracted_markdown: str = Field(
+        default="",
+        description="Complete structured Markdown transcription across document pages",
+    )
 
 
 def _encode_proxy_data_uri(proxy_path: Path) -> str:
@@ -149,12 +235,20 @@ def _encode_proxy_data_uri(proxy_path: Path) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+def _encode_pdf_data_uri(pdf_path: Path) -> str:
+    b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
+    return f"data:application/pdf;base64,{b64}"
+
+
 def _build_metadata_prompt(
-    ctx: ExtractionContext, *, desensitizer: Desensitizer | None = None
+    ctx: ExtractionContext,
+    *,
+    desensitizer: Desensitizer | None = None,
+    max_tika_chars: int = 4000,
 ) -> str:
     exif = ctx.existing_enrichments.get("exiftool", {})
     tika = ctx.existing_enrichments.get("tika", {})
-    text_snippet = str(tika.get("text_content", "") or "")[:4000]
+    text_snippet = str(tika.get("text_content", "") or "")[:max_tika_chars]
 
     info: dict[str, Any] = {
         "rel_path": ctx.rel_path,
@@ -194,17 +288,21 @@ class _PooledAiHttpMixin:
         self._owned_client_key: tuple[str | None, float, bool] | None = None
         self._client_lock = threading.Lock()
 
-    def _get_client(self, cfg: Qwen4Config) -> httpx.Client:
+    def _get_client(self, cfg: Qwen4Config, *, for_pdf: bool = False) -> httpx.Client:
         if self._http_client is not None:
             return self._http_client
-        ca_path = (
-            (cfg.embedding_ca_cert_file or cfg.ca_cert_file)
-            if self._for_embeddings
-            else cfg.ca_cert_file
-        )
+        if self._for_embeddings:
+            ca_path = cfg.embedding_ca_cert_file or cfg.ca_cert_file
+            timeout_val = float(cfg.timeout_seconds)
+        elif for_pdf:
+            ca_path = cfg.pdf_ca_cert_file or cfg.ca_cert_file
+            timeout_val = float(cfg.pdf_timeout_seconds)
+        else:
+            ca_path = cfg.ca_cert_file
+            timeout_val = float(cfg.timeout_seconds)
         key = (
             str(ca_path) if ca_path is not None else None,
-            float(cfg.timeout_seconds),
+            timeout_val,
             bool(cfg.trust_env),
         )
         with self._client_lock:
@@ -212,7 +310,12 @@ class _PooledAiHttpMixin:
                 return self._owned_client
             if self._owned_client is not None:
                 self._owned_client.close()
-            self._owned_client = build_ai_http_client(cfg, for_embeddings=self._for_embeddings)
+            self._owned_client = build_ai_http_client(
+                cfg,
+                for_embeddings=self._for_embeddings,
+                for_pdf=for_pdf,
+                timeout=timeout_val,
+            )
             self._owned_client_key = key
             return self._owned_client
 
@@ -245,11 +348,19 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         if payload.get("summary"):
             fields["summary"] = str(payload["summary"])
         if payload.get("entities"):
-            fields["entities"] = list(payload["entities"])
+            fields["entities"] = _normalize_str_list(payload["entities"])
         if payload.get("tags"):
-            fields["tags"] = list(payload["tags"])
+            fields["tags"] = _normalize_str_list(payload["tags"], max_items=8)
+        key_parts: list[str] = []
         if payload.get("extracted_key_text"):
-            fields["extracted_key_text"] = str(payload["extracted_key_text"])
+            key_parts.append(str(payload["extracted_key_text"]))
+        if payload.get("extracted_markdown"):
+            key_parts.append(str(payload["extracted_markdown"]))
+        flat_fields = _flatten_structured_fields_text(payload.get("structured_fields"))
+        if flat_fields:
+            key_parts.append(flat_fields)
+        if key_parts:
+            fields["extracted_key_text"] = "\n\n".join(key_parts)[:50_000]
         return fields
 
     def _select_visual_proxy(self, ctx: ExtractionContext) -> Path | None:
@@ -275,11 +386,41 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         desensitizer = (
             build_desensitizer(privacy_config=priv) if decision.must_desensitize else None
         )
+        cfg = ctx.config.qwen4
+        norm_mime = ctx.mime_type.split(";", 1)[0].strip().lower()
+        is_pdf = norm_mime == "application/pdf"
+        use_native_pdf = (
+            is_pdf
+            and decision.allow_binary_or_images
+            and cfg.pdf_send_original
+            and ctx.source_path is not None
+            and ctx.source_path.is_file()
+            and 0 < ctx.size_bytes <= cfg.pdf_max_bytes
+        )
+
         user_content: list[dict[str, Any]] = [
-            {"type": "text", "text": _build_metadata_prompt(ctx, desensitizer=desensitizer)},
+            {
+                "type": "text",
+                "text": _build_metadata_prompt(
+                    ctx,
+                    desensitizer=desensitizer,
+                    max_tika_chars=24_000 if is_pdf else 4_000,
+                ),
+            },
         ]
-        # Only attach visual proxy image if binary/image transit is permitted for this locality
-        if decision.allow_binary_or_images:
+        # Attach original online PDF directly when permitted, or fall back to lightweight proxy
+        if use_native_pdf and ctx.source_path is not None:
+            pdf_name = Path(ctx.rel_path).name or f"{ctx.sha256[:12]}.pdf"
+            user_content.append(
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": pdf_name,
+                        "file_data": _encode_pdf_data_uri(ctx.source_path),
+                    },
+                }
+            )
+        elif decision.allow_binary_or_images:
             proxy_path = self._select_visual_proxy(ctx)
             if proxy_path is not None:
                 user_content.append(
@@ -289,39 +430,51 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                     }
                 )
 
+        target_model = (cfg.pdf_vlm_model or cfg.vlm_model) if is_pdf else cfg.vlm_model
+        target_base_url = (cfg.pdf_base_url or cfg.base_url) if is_pdf else cfg.base_url
+        target_api_key = (cfg.pdf_api_key or cfg.api_key) if is_pdf else cfg.api_key
+        target_max_tokens = cfg.pdf_max_tokens if is_pdf else cfg.max_tokens
+        target_timeout = cfg.pdf_timeout_seconds if is_pdf else cfg.timeout_seconds
+        target_effort = cfg.pdf_reasoning_effort if is_pdf else cfg.reasoning_effort
+        sys_prompt = QWEN4_PDF_SYSTEM_PROMPT if is_pdf else QWEN4_SYSTEM_PROMPT
+        prompt_hash = PDF_PROMPT_HASH if is_pdf else PROMPT_HASH
+
         body: dict[str, Any] = {
-            "model": ctx.config.qwen4.vlm_model,
-            "max_tokens": ctx.config.qwen4.max_tokens,
+            "model": target_model,
+            "max_tokens": target_max_tokens,
             "temperature": 0.1,
             "messages": [
-                {"role": "system", "content": QWEN4_SYSTEM_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_content},
             ],
-            "response_format": {
+        }
+        if is_pdf:
+            body["response_format"] = {"type": "json_object"}
+        else:
+            body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "amberindex_understanding",
                     "strict": True,
                     "schema": Qwen4UnderstandingSchema.model_json_schema(),
                 },
-            },
-        }
-        if ctx.config.qwen4.reasoning_effort is not None:
+            }
+        if target_effort is not None:
             # OpenAI Chat Completions standard field (honored by Splash, vLLM, OpenAI, Glimmer 1.5)
-            body["reasoning_effort"] = ctx.config.qwen4.reasoning_effort
+            body["reasoning_effort"] = target_effort
 
-        url = ctx.config.qwen4.base_url.rstrip("/") + "/chat/completions"
+        url = target_base_url.rstrip("/") + "/chat/completions"
         headers = {
-            "Authorization": f"Bearer {ctx.config.qwen4.api_key}",
+            "Authorization": f"Bearer {target_api_key}",
             "Content-Type": "application/json",
         }
 
-        client = self._get_client(ctx.config.qwen4)
+        client = self._get_client(cfg, for_pdf=is_pdf)
         resp = client.post(
             url,
             json=body,
             headers=headers,
-            timeout=ctx.config.qwen4.timeout_seconds,
+            timeout=target_timeout,
         )
         resp.raise_for_status()
 
@@ -342,7 +495,7 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
             raise ValueError(
                 f"VLM returned empty content (finish_reason={finish_reason!r}, "
                 f"completion_tokens={comp_toks}, reasoning_tokens={reason_toks}); "
-                "increase qwen4.max_tokens or lower reasoning_effort"
+                "increase qwen4.max_tokens / pdf_max_tokens or lower reasoning_effort"
             )
         validated = _parse_structured_understanding(raw_content)
         token_usage = (
@@ -357,8 +510,8 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
 
         return ExtractionResult(
             payload=validated.model_dump(),
-            model_id=str(data.get("model") or ctx.config.qwen4.vlm_model),
-            prompt_hash=PROMPT_HASH,
+            model_id=str(data.get("model") or target_model),
+            prompt_hash=prompt_hash,
             token_usage=token_usage,
         )
 
