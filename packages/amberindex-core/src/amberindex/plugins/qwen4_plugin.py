@@ -78,10 +78,27 @@ def build_ai_http_client(
 
 def _parse_structured_understanding(raw_content: Any) -> Qwen4UnderstandingSchema:
     """Parse & normalize VLM JSON output resiliently (strips <think>/fences & normalizes enum)."""
+    if isinstance(raw_content, list):
+        # Some OpenAI-compatible servers return structured content blocks (`[{type, text}]`)
+        parts = [
+            str(p.get("text", ""))
+            for p in raw_content
+            if isinstance(p, dict) and p.get("text") is not None
+        ]
+        raw_content = "".join(parts)
     if isinstance(raw_content, str):
         cleaned = _THINK_BLOCK_RE.sub("", raw_content).strip()
         cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
-        parsed_json = json.loads(cleaned)
+        try:
+            parsed_json = json.loads(cleaned)
+        except json.JSONDecodeError:
+            # Fallback: extract outermost JSON object if model prepended/appended brief text
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end > start:
+                parsed_json = json.loads(cleaned[start : end + 1])
+            else:
+                raise
     else:
         parsed_json = raw_content
     if not isinstance(parsed_json, dict):
@@ -290,7 +307,8 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
             },
         }
         if ctx.config.qwen4.reasoning_effort is not None:
-            body["reasoning"] = {"effort": ctx.config.qwen4.reasoning_effort}
+            # OpenAI Chat Completions standard field (honored by Splash, vLLM, OpenAI, Glimmer 1.5)
+            body["reasoning_effort"] = ctx.config.qwen4.reasoning_effort
 
         url = ctx.config.qwen4.base_url.rstrip("/") + "/chat/completions"
         headers = {
@@ -308,10 +326,25 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         resp.raise_for_status()
 
         data = resp.json()
-        raw_content = data["choices"][0]["message"]["content"]
-        validated = _parse_structured_understanding(raw_content)
-
+        choice = data["choices"][0]
+        raw_content = choice["message"].get("content")
         usage = data.get("usage")
+        if raw_content is None or (isinstance(raw_content, str) and not raw_content.strip()):
+            finish_reason = choice.get("finish_reason")
+            comp_toks = usage.get("completion_tokens") if isinstance(usage, dict) else None
+            details = (
+                usage.get("completion_tokens_details")
+                if isinstance(usage, dict)
+                and isinstance(usage.get("completion_tokens_details"), dict)
+                else {}
+            )
+            reason_toks = details.get("reasoning_tokens")
+            raise ValueError(
+                f"VLM returned empty content (finish_reason={finish_reason!r}, "
+                f"completion_tokens={comp_toks}, reasoning_tokens={reason_toks}); "
+                "increase qwen4.max_tokens or lower reasoning_effort"
+            )
+        validated = _parse_structured_understanding(raw_content)
         token_usage = (
             {
                 "prompt_tokens": usage.get("prompt_tokens"),

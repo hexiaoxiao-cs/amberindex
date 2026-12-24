@@ -169,7 +169,7 @@ class Qwen4Config(BaseModel):
     embedding_model: str = "qwen4-embed-local"
     embedding_dimensions: int = Field(default=1536, ge=1)
     timeout_seconds: float = Field(default=120.0, gt=0)
-    max_tokens: int = Field(default=2048, ge=1)
+    max_tokens: int = Field(default=4096, ge=1)
     locality: EndpointLocality = "local"
     allow_non_private_endpoints: bool = False
     # Optional pinned CA/self-signed TLS cert file for LAN HTTPS inference servers

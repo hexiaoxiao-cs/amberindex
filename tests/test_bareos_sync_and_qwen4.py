@@ -510,7 +510,7 @@ def test_qwen4_reasoning_fenced_json_and_404_embeddings_graceful_skip(tmp_path: 
     assert not u_res.skipped
     assert u_res.payload["doc_type"] == "other"  # normalized unknown enum safely
     assert u_res.payload["summary"] == "Kyoto sunset photo."
-    assert captured_bodies[0]["reasoning"] == {"effort": "low"}
+    assert captured_bodies[0]["reasoning_effort"] == "low"
 
     # 404 on /embeddings skips cleanly instead of crashing/retrying Stage 2 worker
     e_res = Qwen4EmbedderPlugin(http_client=http_client).run(ctx)
@@ -522,3 +522,21 @@ def test_qwen4_reasoning_fenced_json_and_404_embeddings_graceful_skip(tmp_path: 
     e_res2 = Qwen4EmbedderPlugin(http_client=http_client).run(ctx)
     assert e_res2.skipped
     assert "disabled" in (e_res2.skip_reason or "").lower()
+
+    # Truncated reasoning response with `content: None` yields clear actionable diagnostic
+    def _empty_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen4",
+                "choices": [{"finish_reason": "length", "message": {"content": None}}],
+                "usage": {
+                    "completion_tokens": 2048,
+                    "completion_tokens_details": {"reasoning_tokens": 2048},
+                },
+            },
+        )
+
+    empty_client = httpx.Client(transport=httpx.MockTransport(_empty_handler))
+    with pytest.raises(ValueError, match="finish_reason='length'.*reasoning_tokens=2048"):
+        Qwen4UnderstandPlugin(http_client=empty_client).run(ctx)
