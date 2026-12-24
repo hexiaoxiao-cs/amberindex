@@ -39,6 +39,12 @@ class ScanActionRequest(BaseModel):
     volume: str = "NAS-HOT"
 
 
+class RetryJobsRequest(BaseModel):
+    job_id: int | None = None
+    stage: int | None = Field(default=None, ge=1, le=3)
+    plugin_name: str | None = Field(default=None, max_length=128)
+
+
 @dataclass(slots=True)
 class WebServices:
     """Dependency bundle backing FastAPI endpoints (production or test-injected)."""

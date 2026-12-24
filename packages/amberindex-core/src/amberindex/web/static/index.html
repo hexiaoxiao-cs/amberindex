@@ -25,6 +25,7 @@
       <nav class="nav-tabs" aria-label="Primary">
         <button class="nav-tab active" data-tab="search">Search</button>
         <button class="nav-tab" data-tab="dashboard">Dashboard</button>
+        <button class="nav-tab" data-tab="understanding">Understanding <span id="nav-understanding-badge" class="nav-badge hidden"></span></button>
         <button class="nav-tab" data-tab="tapes">Tapes &amp; Batches</button>
         <button class="nav-tab" data-tab="policy">Privacy Policy</button>
       </nav>
@@ -132,7 +133,7 @@
         <div class="card">
           <div class="card-head">
             <h3>DAG Job Queue (SKIP LOCKED)</h3>
-            <span class="muted small">PostgreSQL SoT</span>
+            <button id="goto-understanding-btn" class="btn btn-ghost btn-sm">Open Monitor &rarr;</button>
           </div>
           <div id="jobs-panel"></div>
         </div>
@@ -163,7 +164,80 @@
       </div>
     </section>
 
-    <!-- TAB 3: TAPES & DUAL-COPY BATCHES -->
+    <!-- TAB 3: UNDERSTANDING & EXTRACTION PIPELINE MONITOR -->
+    <section id="tab-understanding" class="tab-panel">
+      <div class="section-header">
+        <div>
+          <h2>Understanding &amp; Extraction Monitor</h2>
+          <div id="monitor-ai-meta" class="muted small" style="margin-top:2px;">Loading pipeline telemetry...</div>
+        </div>
+        <div class="action-row">
+          <label class="checkbox-label small muted" title="Automatically poll pipeline every 5 seconds while on this tab">
+            <input id="monitor-auto-refresh" type="checkbox" checked />
+            <span>Auto-refresh (5s)</span>
+          </label>
+          <button id="monitor-refresh-btn" class="btn btn-secondary btn-sm">Refresh Now</button>
+          <button id="monitor-retry-all-btn" class="btn btn-danger btn-sm" disabled>Retry Failed (0)</button>
+        </div>
+      </div>
+
+      <div id="monitor-stage-cards" class="monitor-stage-grid"></div>
+
+      <div class="card" style="margin-top:16px;">
+        <div class="card-head">
+          <h3>Per-Plugin Progress Breakdown</h3>
+          <span class="muted small">Click any plugin or status count to filter the Job Inspector below</span>
+        </div>
+        <div id="monitor-plugins-panel"></div>
+      </div>
+
+      <div class="two-col" style="margin-top:16px;">
+        <div class="card">
+          <div class="card-head">
+            <h3>In-Flight Now (Running)</h3>
+            <span id="monitor-running-count" class="pill pill-muted">0 active</span>
+          </div>
+          <div id="monitor-running-panel"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Recently Understood (Latest AI)</h3>
+            <span id="monitor-recent-count" class="pill pill-muted">0 shown</span>
+          </div>
+          <div id="monitor-recent-panel"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px;">
+        <div class="card-head" style="flex-wrap:wrap;gap:10px;">
+          <h3>Job Queue Inspector</h3>
+          <div class="monitor-filter-bar">
+            <div class="status-tabs" id="monitor-status-tabs">
+              <button type="button" class="status-tab" data-status="failed">Failed</button>
+              <button type="button" class="status-tab" data-status="running">Running</button>
+              <button type="button" class="status-tab" data-status="pending">Pending</button>
+              <button type="button" class="status-tab" data-status="done">Done</button>
+              <button type="button" class="status-tab" data-status="skipped">Skipped</button>
+              <button type="button" class="status-tab" data-status="">All</button>
+            </div>
+            <select id="monitor-stage-filter" aria-label="Filter by stage">
+              <option value="">All stages</option>
+              <option value="1">Stage 1 · Local</option>
+              <option value="2">Stage 2 · AI</option>
+              <option value="3">Stage 3 · Search</option>
+            </select>
+            <select id="monitor-plugin-filter" aria-label="Filter by plugin">
+              <option value="">All plugins</option>
+            </select>
+            <span id="monitor-jobs-meta" class="muted small"></span>
+          </div>
+        </div>
+        <div id="monitor-jobs-panel"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: TAPES & DUAL-COPY BATCHES -->
     <section id="tab-tapes" class="tab-panel">
       <div class="section-header">
         <h2>Dual-Copy Staging Batches (Eviction Lock)</h2>

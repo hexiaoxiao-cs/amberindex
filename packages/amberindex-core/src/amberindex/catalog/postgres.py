@@ -564,6 +564,192 @@ class PostgresCatalogStore(PostgresNodesMixin):
             )
             return {(int(r["stage"]), str(r["status"])): int(r["cnt"]) for r in cur.fetchall()}
 
+    def count_jobs_by_plugin_and_status(self) -> list[dict[str, Any]]:
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    stage,
+                    plugin_name,
+                    COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                    COUNT(*) FILTER (WHERE status = 'running') AS running,
+                    COUNT(*) FILTER (WHERE status = 'done') AS done,
+                    COUNT(*) FILTER (WHERE status = 'skipped') AS skipped,
+                    COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                    COUNT(*) AS total,
+                    MAX(updated_at) AS latest_update
+                FROM jobs
+                GROUP BY stage, plugin_name
+                ORDER BY stage ASC, plugin_name ASC
+                """
+            )
+            return [
+                {
+                    "stage": int(r["stage"]),
+                    "plugin_name": str(r["plugin_name"]),
+                    "pending": int(r["pending"]),
+                    "running": int(r["running"]),
+                    "done": int(r["done"]),
+                    "skipped": int(r["skipped"]),
+                    "failed": int(r["failed"]),
+                    "total": int(r["total"]),
+                    "latest_update": r["latest_update"],
+                }
+                for r in cur.fetchall()
+            ]
+
+    def list_jobs_detailed(
+        self,
+        *,
+        stage: int | None = None,
+        plugin_name: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if stage is not None:
+            clauses.append("j.stage = %s")
+            params.append(int(stage))
+        if plugin_name is not None:
+            clauses.append("j.plugin_name = %s")
+            params.append(plugin_name)
+        if status is not None:
+            clauses.append("j.status = %s")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    j.id,
+                    j.sha256,
+                    j.stage,
+                    j.plugin_name,
+                    j.status,
+                    j.attempts,
+                    j.max_attempts,
+                    j.last_error,
+                    j.locked_until,
+                    j.dirty,
+                    j.created_at,
+                    j.updated_at,
+                    o.mime_type,
+                    o.size_bytes,
+                    o.privacy_tier,
+                    loc.rel_path,
+                    loc.volume_id
+                FROM jobs j
+                JOIN objects o ON o.sha256 = j.sha256
+                LEFT JOIN LATERAL (
+                    SELECT l.rel_path, l.volume_id
+                    FROM locations l
+                    WHERE l.sha256 = j.sha256 AND l.state = 'active'
+                    ORDER BY l.updated_at DESC, l.id ASC
+                    LIMIT 1
+                ) loc ON TRUE
+                {where}
+                ORDER BY j.updated_at DESC, j.id DESC
+                LIMIT %s OFFSET %s
+                """,
+                params,
+            )
+            return list(cur.fetchall())
+
+    def list_recent_enrichments(
+        self,
+        *,
+        plugin_name: str | None = None,
+        limit: int = 24,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if plugin_name is not None:
+            clauses.append("e.plugin_name = %s")
+            params.append(plugin_name)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 100)))
+        with self.db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    e.sha256,
+                    e.plugin_name,
+                    e.plugin_version,
+                    e.model_id,
+                    e.payload,
+                    e.extracted_at,
+                    o.mime_type,
+                    o.size_bytes,
+                    o.privacy_tier,
+                    loc.rel_path,
+                    loc.volume_id,
+                    art.artifact_type AS thumb_artifact
+                FROM enrichments e
+                JOIN objects o ON o.sha256 = e.sha256
+                LEFT JOIN LATERAL (
+                    SELECT l.rel_path, l.volume_id
+                    FROM locations l
+                    WHERE l.sha256 = e.sha256 AND l.state = 'active'
+                    ORDER BY l.updated_at DESC, l.id ASC
+                    LIMIT 1
+                ) loc ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT a.artifact_type
+                    FROM artifacts a
+                    WHERE a.sha256 = e.sha256
+                      AND a.artifact_type IN ('thumb_webp', 'storyboard_3x3', 'vlm_proxy_1024')
+                    ORDER BY CASE a.artifact_type
+                        WHEN 'thumb_webp' THEN 1
+                        WHEN 'storyboard_3x3' THEN 2
+                        ELSE 3
+                    END
+                    LIMIT 1
+                ) art ON TRUE
+                {where}
+                ORDER BY e.extracted_at DESC
+                LIMIT %s
+                """,
+                params,
+            )
+            return list(cur.fetchall())
+
+    def retry_failed_jobs(
+        self,
+        *,
+        job_id: int | None = None,
+        stage: int | None = None,
+        plugin_name: str | None = None,
+    ) -> int:
+        clauses = ["status = 'failed'"]
+        params: list[Any] = []
+        if job_id is not None:
+            clauses.append("id = %s")
+            params.append(int(job_id))
+        if stage is not None:
+            clauses.append("stage = %s")
+            params.append(int(stage))
+        if plugin_name is not None:
+            clauses.append("plugin_name = %s")
+            params.append(plugin_name)
+        where = " AND ".join(clauses)
+        with self.db.transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE jobs
+                SET status = 'pending',
+                    attempts = 0,
+                    locked_until = NULL,
+                    last_error = NULL,
+                    updated_at = now()
+                WHERE {where}
+                """,
+                params,
+            )
+            return int(cur.rowcount or 0)
+
     def has_incomplete_stage1_jobs_for_sha256(self, sha256: str) -> bool:
         with self.db.connection() as conn, conn.cursor() as cur:
             cur.execute(

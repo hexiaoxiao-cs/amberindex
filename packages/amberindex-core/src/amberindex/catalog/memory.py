@@ -623,6 +623,162 @@ class InMemoryCatalogStore(InMemoryNodesMixin):
             counts[key] = counts.get(key, 0) + 1
         return counts
 
+    def count_jobs_by_plugin_and_status(self) -> list[dict[str, Any]]:
+        grouped: dict[tuple[int, str], dict[str, Any]] = {}
+        for j in self.jobs.values():
+            key = (int(j["stage"]), str(j["plugin_name"]))
+            row = grouped.get(key)
+            if row is None:
+                row = {
+                    "stage": key[0],
+                    "plugin_name": key[1],
+                    "pending": 0,
+                    "running": 0,
+                    "done": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "total": 0,
+                    "latest_update": j["updated_at"],
+                }
+                grouped[key] = row
+            st = str(j["status"])
+            if st in row:
+                row[st] += 1
+            row["total"] += 1
+            if j["updated_at"] and (
+                row["latest_update"] is None or j["updated_at"] > row["latest_update"]
+            ):
+                row["latest_update"] = j["updated_at"]
+        return [grouped[k] for k in sorted(grouped.keys())]
+
+    def list_jobs_detailed(
+        self,
+        *,
+        stage: int | None = None,
+        plugin_name: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for j in self.jobs.values():
+            if stage is not None and int(j["stage"]) != int(stage):
+                continue
+            if plugin_name is not None and str(j["plugin_name"]) != plugin_name:
+                continue
+            if status is not None and str(j["status"]) != status:
+                continue
+            sha = str(j["sha256"])
+            obj = self.objects.get(sha)
+            if obj is None:
+                continue
+            locs = [
+                loc
+                for loc in self.locations.values()
+                if loc["sha256"] == sha and loc["state"] == "active"
+            ]
+            locs.sort(key=lambda r: (r["updated_at"], -r["id"]), reverse=True)
+            top_loc = locs[0] if locs else None
+            rows.append(
+                {
+                    "id": j["id"],
+                    "sha256": sha,
+                    "stage": int(j["stage"]),
+                    "plugin_name": str(j["plugin_name"]),
+                    "status": str(j["status"]),
+                    "attempts": int(j["attempts"]),
+                    "max_attempts": int(j["max_attempts"]),
+                    "last_error": j["last_error"],
+                    "locked_until": j["locked_until"],
+                    "dirty": bool(j.get("dirty", False)),
+                    "created_at": j["created_at"],
+                    "updated_at": j["updated_at"],
+                    "mime_type": obj["mime_type"],
+                    "size_bytes": obj["size_bytes"],
+                    "privacy_tier": obj["privacy_tier"],
+                    "rel_path": top_loc["rel_path"] if top_loc else None,
+                    "volume_id": top_loc["volume_id"] if top_loc else None,
+                }
+            )
+        rows.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+        return rows[off : off + lim]
+
+    def list_recent_enrichments(
+        self,
+        *,
+        plugin_name: str | None = None,
+        limit: int = 24,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for enr in self.enrichments.values():
+            if plugin_name is not None and str(enr["plugin_name"]) != plugin_name:
+                continue
+            sha = str(enr["sha256"])
+            obj = self.objects.get(sha)
+            if obj is None:
+                continue
+            locs = [
+                loc
+                for loc in self.locations.values()
+                if loc["sha256"] == sha and loc["state"] == "active"
+            ]
+            locs.sort(key=lambda r: (r["updated_at"], -r["id"]), reverse=True)
+            top_loc = locs[0] if locs else None
+            art_types = {
+                str(a["artifact_type"]) for (s, _), a in self.artifacts.items() if s == sha
+            }
+            thumb = next(
+                (t for t in ("thumb_webp", "storyboard_3x3", "vlm_proxy_1024") if t in art_types),
+                None,
+            )
+            rows.append(
+                {
+                    "sha256": sha,
+                    "plugin_name": str(enr["plugin_name"]),
+                    "plugin_version": int(enr["plugin_version"]),
+                    "model_id": enr.get("model_id"),
+                    "payload": dict(enr["payload"]),
+                    "extracted_at": enr["extracted_at"],
+                    "mime_type": obj["mime_type"],
+                    "size_bytes": obj["size_bytes"],
+                    "privacy_tier": obj["privacy_tier"],
+                    "rel_path": top_loc["rel_path"] if top_loc else None,
+                    "volume_id": top_loc["volume_id"] if top_loc else None,
+                    "thumb_artifact": thumb,
+                }
+            )
+        rows.sort(key=lambda r: r["extracted_at"], reverse=True)
+        return rows[: max(1, min(int(limit), 100))]
+
+    def retry_failed_jobs(
+        self,
+        *,
+        job_id: int | None = None,
+        stage: int | None = None,
+        plugin_name: str | None = None,
+    ) -> int:
+        with self._lock:
+            retried = 0
+            now = _utcnow()
+            for j in self.jobs.values():
+                if j["status"] != "failed":
+                    continue
+                if job_id is not None and int(j["id"]) != int(job_id):
+                    continue
+                if stage is not None and int(j["stage"]) != int(stage):
+                    continue
+                if plugin_name is not None and str(j["plugin_name"]) != plugin_name:
+                    continue
+                j["status"] = "pending"
+                j["attempts"] = 0
+                j["locked_until"] = None
+                j["last_error"] = None
+                j["updated_at"] = now
+                retried += 1
+            return retried
+
     def has_incomplete_stage1_jobs_for_sha256(self, sha256: str) -> bool:
         return any(
             j["sha256"] == sha256 and j["stage"] == 1 and j["status"] in ("pending", "running")

@@ -206,6 +206,33 @@ class CatalogStore(Protocol):
 
     def count_jobs_by_stage_and_status(self) -> dict[tuple[int, str], int]: ...
 
+    def count_jobs_by_plugin_and_status(self) -> list[dict[str, Any]]: ...
+
+    def list_jobs_detailed(
+        self,
+        *,
+        stage: int | None = None,
+        plugin_name: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]: ...
+
+    def list_recent_enrichments(
+        self,
+        *,
+        plugin_name: str | None = None,
+        limit: int = 24,
+    ) -> list[dict[str, Any]]: ...
+
+    def retry_failed_jobs(
+        self,
+        *,
+        job_id: int | None = None,
+        stage: int | None = None,
+        plugin_name: str | None = None,
+    ) -> int: ...
+
     def has_incomplete_stage1_jobs_for_sha256(self, sha256: str) -> bool: ...
 
     def has_incomplete_stage1_jobs_for_batch(self, batch_id: str) -> bool: ...

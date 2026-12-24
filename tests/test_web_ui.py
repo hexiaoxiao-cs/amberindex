@@ -356,3 +356,82 @@ def test_web_policy_checker_and_operations_endpoints(tmp_path: Path) -> None:
     r_ev = client.post("/api/actions/evict", headers=action_headers)
     assert r_ev.status_code == 200
     assert r_ev.json()["evicted_batches"] == []
+
+
+def test_web_understanding_monitor_overview_filtering_retry_and_tier0_redaction(
+    tmp_path: Path,
+) -> None:
+    """Understanding Monitor API tracks per-stage/plugin counts, recent AI, retry & Tier 0 mask."""
+    client, _, store, photo_sha, tax_sha = _build_test_client(
+        tmp_path, web_locality="remote", allow_sensitive_on_local=False
+    )
+
+    # Verify SPA renders the Understanding Monitor tab & section
+    html = client.get("/").text
+    assert 'data-tab="understanding"' in html
+    assert 'id="tab-understanding"' in html
+
+    # Populate mixed pending / running / done / skipped / failed jobs across stages
+    j_done = store.enqueue_job(sha256=photo_sha, stage=1, plugin_name="exiftool")
+    assert j_done is not None
+    store.complete_job(j_done, status="done")
+
+    j_fail = store.enqueue_job(sha256=photo_sha, stage=1, plugin_name="proxy", max_attempts=1)
+    assert j_fail is not None
+    store.claim_next_job(stage=1, plugin_names=["proxy"])
+    store.fail_job(j_fail, "pdftoppm crashed on 0-byte pdf")
+
+    j_t0_fail = store.enqueue_job(sha256=tax_sha, stage=1, plugin_name="tika", max_attempts=1)
+    assert j_t0_fail is not None
+    store.claim_next_job(stage=1, plugin_names=["tika"])
+    store.fail_job(j_t0_fail, "Sensitive SSN 123-45-6789 parse error")
+
+    j_run = store.enqueue_job(sha256=photo_sha, stage=2, plugin_name="qwen4_understand")
+    assert j_run is not None
+    store.claim_next_job(stage=2, plugin_names=["qwen4_understand"])
+
+    j_pend = store.enqueue_job(sha256=photo_sha, stage=3, plugin_name="projector")
+    assert j_pend is not None
+
+    # 1. Overview snapshot
+    ov_resp = client.get("/api/jobs/overview")
+    assert ov_resp.status_code == 200
+    ov = ov_resp.json()
+    assert ov["stages"]["stage1"]["done"] == 1
+    assert ov["stages"]["stage1"]["failed"] == 2
+    assert ov["stages"]["stage2"]["running"] == 1
+    assert ov["stages"]["stage3"]["pending"] == 1
+    assert any(p["plugin_name"] == "qwen4_understand" and p["running"] == 1 for p in ov["plugins"])
+    assert len(ov["running_jobs"]) == 1
+    assert ov["running_jobs"][0]["plugin_name"] == "qwen4_understand"
+    # Recent AI understandings include Tier 2 photo (with thumb URL) and exclude Tier 0 tax file!
+    assert len(ov["recent_understandings"]) == 1
+    assert ov["recent_understandings"][0]["sha256"] == photo_sha
+    assert (
+        ov["recent_understandings"][0]["thumbnail_url"] == f"/api/artifacts/{photo_sha}/thumb_webp"
+    )
+
+    # 2. Filtered job listing + Tier 0 redaction on remote Web UI
+    failed_resp = client.get("/api/jobs", params={"status": "failed", "stage": 1})
+    assert failed_resp.status_code == 200
+    failed_jobs = failed_resp.json()["jobs"]
+    assert len(failed_jobs) == 2
+    t0_job = next(j for j in failed_jobs if j["sha256"] == tax_sha)
+    assert t0_job["rel_path"] == "[Tier 0 protected]"
+    assert t0_job["last_error"] == "[Redacted Tier 0 error]"
+    assert "123-45-6789" not in str(t0_job)
+
+    # 3. Retry requires CSRF action header, then resets matching failed jobs to pending
+    assert client.post("/api/actions/jobs/retry", json={"plugin_name": "proxy"}).status_code == 403
+    r_retry = client.post(
+        "/api/actions/jobs/retry",
+        json={"plugin_name": "proxy"},
+        headers={"X-AmberIndex-Action": "1"},
+    )
+    assert r_retry.status_code == 200
+    assert r_retry.json()["retried"] == 1
+
+    # Verify proxy job is now pending while tika job remains failed
+    ov2 = client.get("/api/jobs/overview").json()
+    assert ov2["stages"]["stage1"]["failed"] == 1
+    assert ov2["stages"]["stage1"]["pending"] == 1

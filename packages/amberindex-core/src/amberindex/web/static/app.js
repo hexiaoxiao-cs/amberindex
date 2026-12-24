@@ -8,6 +8,12 @@
     searchSeq: 0,
     searchAbortCtrl: null,
     authPromptOpen: false,
+    monitorTimer: null,
+    monitorStatus: "",
+    monitorStage: "",
+    monitorPlugin: "",
+    monitorFilterInitialized: false,
+    monitorReadOnly: false,
   };
 
   function getStoredAuthToken() {
@@ -125,6 +131,25 @@
   }
 
   // --- Navigation ---
+  function stopMonitorAutoRefresh() {
+    if (state.monitorTimer) {
+      clearInterval(state.monitorTimer);
+      state.monitorTimer = null;
+    }
+  }
+
+  function syncMonitorAutoRefresh() {
+    stopMonitorAutoRefresh();
+    const toggle = document.getElementById("monitor-auto-refresh");
+    if (state.activeTab === "understanding" && toggle && toggle.checked) {
+      state.monitorTimer = setInterval(() => {
+        if (state.activeTab === "understanding" && !document.hidden) {
+          loadUnderstandingMonitor({ silent: true });
+        }
+      }, 5000);
+    }
+  }
+
   function switchTab(tabName) {
     state.activeTab = tabName;
     document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -133,8 +158,10 @@
     document.querySelectorAll(".tab-panel").forEach((sec) => {
       sec.classList.toggle("active", sec.id === `tab-${tabName}`);
     });
+    syncMonitorAutoRefresh();
     if (tabName === "search") runSearch();
     if (tabName === "dashboard") loadDashboard();
+    if (tabName === "understanding") loadUnderstandingMonitor();
     if (tabName === "tapes") loadTapesAndBatches();
     if (tabName === "policy") loadPrivacyEndpoints();
   }
@@ -579,6 +606,7 @@
     await loadHealth();
     try {
       const s = await apiFetch("/api/status");
+      updateUnderstandingNavBadge(s.jobs);
       const cat = s.catalog;
       const stg = s.staging;
 
@@ -1069,6 +1097,467 @@
         }
       });
     }
+
+    const gotoMonBtn = document.getElementById("goto-understanding-btn");
+    if (gotoMonBtn) {
+      gotoMonBtn.addEventListener("click", () => switchTab("understanding"));
+    }
+
+    const monRefreshBtn = document.getElementById("monitor-refresh-btn");
+    if (monRefreshBtn) {
+      monRefreshBtn.addEventListener("click", () => loadUnderstandingMonitor());
+    }
+
+    const monAuto = document.getElementById("monitor-auto-refresh");
+    if (monAuto) {
+      monAuto.addEventListener("change", syncMonitorAutoRefresh);
+    }
+
+    const monRetryAll = document.getElementById("monitor-retry-all-btn");
+    if (monRetryAll) {
+      monRetryAll.addEventListener("click", () => retryFailedJobs({}));
+    }
+
+    document.querySelectorAll("#monitor-status-tabs .status-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.monitorStatus = btn.dataset.status || "";
+        state.monitorFilterInitialized = true;
+        syncMonitorFilterControls();
+        loadMonitorJobsTable();
+      });
+    });
+
+    const stageSel = document.getElementById("monitor-stage-filter");
+    if (stageSel) {
+      stageSel.addEventListener("change", () => {
+        state.monitorStage = stageSel.value;
+        state.monitorFilterInitialized = true;
+        loadMonitorJobsTable();
+      });
+    }
+
+    const pluginSel = document.getElementById("monitor-plugin-filter");
+    if (pluginSel) {
+      pluginSel.addEventListener("change", () => {
+        state.monitorPlugin = pluginSel.value;
+        state.monitorFilterInitialized = true;
+        loadMonitorJobsTable();
+      });
+    }
+  }
+
+  // --- Understanding & Extraction Pipeline Monitor ---
+  function jobStatusPill(status) {
+    if (status === "done") return '<span class="pill pill-ok">done</span>';
+    if (status === "running") return '<span class="pill pill-amber">running</span>';
+    if (status === "pending") return '<span class="pill pill-sky">pending</span>';
+    if (status === "failed") return '<span class="pill pill-danger">failed</span>';
+    return `<span class="pill pill-muted">${escapeHtml(status)}</span>`;
+  }
+
+  function formatShortTime(iso) {
+    if (!iso) return "-";
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return d.toLocaleString(undefined, {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      });
+    } catch (_) {
+      return String(iso);
+    }
+  }
+
+  function renderSegmentedBar(counts) {
+    const total = counts.total || 0;
+    if (total <= 0) {
+      return '<div class="seg-bar"></div>';
+    }
+    const pct = (v) => ((v / total) * 100).toFixed(2);
+    return `
+      <div class="seg-bar" title="Done ${counts.done} · Running ${counts.running} · Skipped ${counts.skipped} · Failed ${counts.failed} · Pending ${counts.pending}">
+        <div class="seg-done" style="width:${pct(counts.done)}%"></div>
+        <div class="seg-running" style="width:${pct(counts.running)}%"></div>
+        <div class="seg-skipped" style="width:${pct(counts.skipped)}%"></div>
+        <div class="seg-failed" style="width:${pct(counts.failed)}%"></div>
+      </div>`;
+  }
+
+  function updateUnderstandingNavBadge(stages) {
+    const badge = document.getElementById("nav-understanding-badge");
+    if (!badge || !stages) return;
+    const totalActive =
+      (stages.stage1?.pending || 0) +
+      (stages.stage1?.running || 0) +
+      (stages.stage2?.pending || 0) +
+      (stages.stage2?.running || 0) +
+      (stages.stage3?.pending || 0) +
+      (stages.stage3?.running || 0);
+    const totalFailed =
+      (stages.stage1?.failed || 0) +
+      (stages.stage2?.failed || 0) +
+      (stages.stage3?.failed || 0);
+    if (totalActive > 0) {
+      badge.className = "nav-badge nav-badge-amber";
+      badge.textContent = String(totalActive);
+    } else if (totalFailed > 0) {
+      badge.className = "nav-badge nav-badge-danger";
+      badge.textContent = `${totalFailed}!`;
+    } else {
+      badge.className = "nav-badge hidden";
+      badge.textContent = "";
+    }
+  }
+
+  function syncMonitorFilterControls() {
+    document.querySelectorAll("#monitor-status-tabs .status-tab").forEach((btn) => {
+      btn.classList.toggle("active", (btn.dataset.status || "") === state.monitorStatus);
+    });
+    const stageSel = document.getElementById("monitor-stage-filter");
+    if (stageSel) stageSel.value = state.monitorStage;
+    const pluginSel = document.getElementById("monitor-plugin-filter");
+    if (pluginSel) pluginSel.value = state.monitorPlugin;
+  }
+
+  async function retryFailedJobs(payload) {
+    try {
+      const res = await apiFetch("/api/actions/jobs/retry", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast(`Re-queued ${res.retried} failed job(s) to pending.`);
+      await loadUnderstandingMonitor();
+    } catch (err) {
+      showToast(`Retry failed: ${err.message}`);
+    }
+  }
+
+  async function loadUnderstandingMonitor({ silent = false } = {}) {
+    try {
+      const data = await apiFetch("/api/jobs/overview");
+      state.monitorReadOnly = Boolean(data.read_only_mode);
+      updateUnderstandingNavBadge(data.stages);
+
+      // AI runtime metadata subtitle
+      const ai = data.ai_config || {};
+      const aiMeta = document.getElementById("monitor-ai-meta");
+      if (aiMeta) {
+        const locClass = ai.locality === "remote" ? "pill-amber" : "pill-ok";
+        aiMeta.innerHTML =
+          `VLM: <code class="mono">${escapeHtml(ai.vlm_model || "-")}</code> ` +
+          `<span class="pill ${locClass}">${escapeHtml(String(ai.locality || "local").toUpperCase())}</span> ` +
+          `<span class="pill pill-muted">Concurrency: ${escapeHtml(ai.concurrency ?? 4)}</span> ` +
+          `<span class="pill ${ai.embedding_enabled ? "pill-ok" : "pill-muted"}">Embeddings: ${ai.embedding_enabled ? "ON" : "OFF"}</span>`;
+      }
+
+      // Compute totals for default filter & Retry All button
+      const s1 = data.stages.stage1;
+      const s2 = data.stages.stage2;
+      const s3 = data.stages.stage3;
+      const allFailed = s1.failed + s2.failed + s3.failed;
+      const allRunning = s1.running + s2.running + s3.running;
+      const allPending = s1.pending + s2.pending + s3.pending;
+
+      const retryAllBtn = document.getElementById("monitor-retry-all-btn");
+      if (retryAllBtn) {
+        retryAllBtn.textContent = `Retry Failed (${allFailed})`;
+        retryAllBtn.disabled = allFailed === 0 || state.monitorReadOnly;
+        retryAllBtn.title = state.monitorReadOnly ? "Disabled in read-only mode" : "Re-enqueue all failed jobs";
+      }
+
+      if (!state.monitorFilterInitialized) {
+        if (allFailed > 0) state.monitorStatus = "failed";
+        else if (allRunning > 0) state.monitorStatus = "running";
+        else if (allPending > 0) state.monitorStatus = "pending";
+        else state.monitorStatus = "done";
+        state.monitorFilterInitialized = true;
+      }
+
+      // Populate plugin filter dropdown
+      const pluginSel = document.getElementById("monitor-plugin-filter");
+      if (pluginSel) {
+        const prev = state.monitorPlugin;
+        pluginSel.innerHTML =
+          '<option value="">All plugins</option>' +
+          data.plugins
+            .map(
+              (p) =>
+                `<option value="${escapeHtml(p.plugin_name)}">S${p.stage} · ${escapeHtml(p.plugin_name)} (${p.total})</option>`
+            )
+            .join("");
+        pluginSel.value = prev;
+      }
+      syncMonitorFilterControls();
+
+      // 1. Stage Summary Cards
+      const stageMeta = [
+        [1, "Stage 1 · Local Extraction", "ExifTool, Tika, WebP/Video/PDF Proxies", s1],
+        [2, "Stage 2 · AI Understanding", "VLM Structured Summary, Tags & Embeddings", s2],
+        [3, "Stage 3 · Search Projection", "Meilisearch Hybrid Index Sync", s3],
+      ];
+      document.getElementById("monitor-stage-cards").innerHTML = stageMeta
+        .map(([stageNum, title, sub, c]) => {
+          const finished = c.done + c.skipped;
+          return `
+            <div class="stage-card">
+              <div class="stage-card-head">
+                <div>
+                  <strong style="font-size:14px;">${escapeHtml(title)}</strong>
+                  <div class="small muted">${escapeHtml(sub)}</div>
+                </div>
+                <div class="stage-pct">${c.total > 0 ? `${c.completed_percent.toFixed(1)}%` : "—"}</div>
+              </div>
+              ${renderSegmentedBar(c)}
+              <div class="small muted">${finished.toLocaleString()} / ${c.total.toLocaleString()} finished</div>
+              <div class="stage-metrics">
+                <button type="button" class="metric-chip stage-jump-btn" data-stage="${stageNum}" data-status="pending"><span class="metric-dot" style="background:var(--sky)"></span>Pending <strong>${c.pending}</strong></button>
+                <button type="button" class="metric-chip stage-jump-btn" data-stage="${stageNum}" data-status="running"><span class="metric-dot" style="background:var(--amber)"></span>Running <strong>${c.running}</strong></button>
+                <button type="button" class="metric-chip stage-jump-btn" data-stage="${stageNum}" data-status="done"><span class="metric-dot" style="background:var(--green)"></span>Done <strong>${c.done}</strong></button>
+                <button type="button" class="metric-chip stage-jump-btn" data-stage="${stageNum}" data-status="skipped"><span class="metric-dot" style="background:#64748b"></span>Skipped <strong>${c.skipped}</strong></button>
+                <button type="button" class="metric-chip stage-jump-btn" data-stage="${stageNum}" data-status="failed"><span class="metric-dot" style="background:var(--red)"></span>Failed <strong>${c.failed}</strong></button>
+              </div>
+            </div>`;
+        })
+        .join("");
+
+      document.querySelectorAll(".stage-jump-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.monitorStage = btn.dataset.stage || "";
+          state.monitorPlugin = "";
+          state.monitorStatus = btn.dataset.status || "";
+          syncMonitorFilterControls();
+          loadMonitorJobsTable();
+        });
+      });
+
+      // 2. Per-Plugin Breakdown Table
+      const pluginPanel = document.getElementById("monitor-plugins-panel");
+      if (!data.plugins.length) {
+        pluginPanel.innerHTML = '<div class="muted small">No jobs recorded yet. Run a scan to enqueue Stage 1–3 jobs.</div>';
+      } else {
+        pluginPanel.innerHTML = `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Plugin</th>
+                  <th style="min-width:140px;">Progress</th>
+                  <th>Pending</th>
+                  <th>Running</th>
+                  <th>Done</th>
+                  <th>Skipped</th>
+                  <th>Failed</th>
+                  <th>Last Update</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${data.plugins
+                  .map(
+                    (p) => `
+                  <tr>
+                    <td><span class="pill pill-muted">Stage ${p.stage}</span></td>
+                    <td><strong class="mono">${escapeHtml(p.plugin_name)}</strong></td>
+                    <td>
+                      ${renderSegmentedBar(p)}
+                      <div class="small muted" style="margin-top:3px;">${p.completed_percent.toFixed(1)}% (${p.done + p.skipped}/${p.total})</div>
+                    </td>
+                    <td>${p.pending > 0 ? `<span class="pill pill-sky">${p.pending}</span>` : '<span class="muted">0</span>'}</td>
+                    <td>${p.running > 0 ? `<span class="pill pill-amber">${p.running}</span>` : '<span class="muted">0</span>'}</td>
+                    <td><span class="pill pill-ok">${p.done}</span></td>
+                    <td>${p.skipped > 0 ? `<span class="pill pill-muted">${p.skipped}</span>` : '<span class="muted">0</span>'}</td>
+                    <td>${p.failed > 0 ? `<span class="pill pill-danger">${p.failed}</span>` : '<span class="muted">0</span>'}</td>
+                    <td class="mono small muted">${escapeHtml(formatShortTime(p.latest_update))}</td>
+                    <td>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-ghost btn-sm plugin-inspect-btn" data-stage="${p.stage}" data-plugin="${escapeHtml(p.plugin_name)}" data-status="${p.failed > 0 ? "failed" : p.running > 0 ? "running" : ""}">Inspect</button>
+                        ${p.failed > 0 && !state.monitorReadOnly ? `<button type="button" class="btn btn-danger btn-sm plugin-retry-btn" data-stage="${p.stage}" data-plugin="${escapeHtml(p.plugin_name)}">Retry (${p.failed})</button>` : ""}
+                      </div>
+                    </td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`;
+
+        pluginPanel.querySelectorAll(".plugin-inspect-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.monitorStage = btn.dataset.stage || "";
+            state.monitorPlugin = btn.dataset.plugin || "";
+            state.monitorStatus = btn.dataset.status || "";
+            syncMonitorFilterControls();
+            loadMonitorJobsTable();
+          });
+        });
+        pluginPanel.querySelectorAll(".plugin-retry-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            retryFailedJobs({
+              stage: Number(btn.dataset.stage),
+              plugin_name: btn.dataset.plugin,
+            });
+          });
+        });
+      }
+
+      // 3. In-Flight Running Jobs
+      const runBadge = document.getElementById("monitor-running-count");
+      const runPanel = document.getElementById("monitor-running-panel");
+      if (runBadge) {
+        runBadge.className = `pill ${data.running_jobs.length > 0 ? "pill-amber" : "pill-muted"}`;
+        runBadge.textContent = `${data.running_jobs.length} active`;
+      }
+      if (!data.running_jobs.length) {
+        runPanel.innerHTML = '<div class="muted small">Idle — no jobs currently executing.</div>';
+      } else {
+        runPanel.innerHTML = `<div class="running-list">${data.running_jobs
+          .map(
+            (j) => `
+            <div class="running-row" data-sha="${escapeHtml(j.sha256)}">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span class="pill pill-amber">S${j.stage} · ${escapeHtml(j.plugin_name)}</span>
+                  <span class="small muted">attempt ${j.attempts}/${j.max_attempts}</span>
+                </div>
+                <div class="mono small" style="margin-top:4px;word-break:break-all;">${escapeHtml(j.rel_path || j.sha256.slice(0, 16))}</div>
+              </div>
+              <span class="mono small muted">${escapeHtml(formatShortTime(j.updated_at))}</span>
+            </div>`
+          )
+          .join("")}</div>`;
+        runPanel.querySelectorAll(".running-row").forEach((row) => {
+          row.addEventListener("click", () => openObjectDrawer(row.dataset.sha));
+        });
+      }
+
+      // 4. Recently Understood (Latest AI)
+      const recBadge = document.getElementById("monitor-recent-count");
+      const recPanel = document.getElementById("monitor-recent-panel");
+      if (recBadge) {
+        recBadge.className = `pill ${data.recent_understandings.length > 0 ? "pill-ok" : "pill-muted"}`;
+        recBadge.textContent = `${data.recent_understandings.length} latest`;
+      }
+      if (!data.recent_understandings.length) {
+        recPanel.innerHTML = '<div class="muted small">No completed AI understandings yet.</div>';
+      } else {
+        recPanel.innerHTML = `<div class="recent-feed">${data.recent_understandings
+          .map((item) => {
+            const fname = item.rel_path ? item.rel_path.split("/").pop() : item.sha256.slice(0, 14);
+            const thumb = item.thumbnail_url
+              ? `<img class="recent-thumb" src="${escapeHtml(item.thumbnail_url)}" alt="${escapeHtml(fname)}" loading="lazy" />`
+              : `<div class="recent-thumb-fallback">${escapeHtml(item.doc_type)}</div>`;
+            const tags = (item.tags || [])
+              .slice(0, 4)
+              .map((t) => `<span class="pill pill-muted">${escapeHtml(t)}</span>`)
+              .join("");
+            return `
+              <div class="recent-item" data-sha="${escapeHtml(item.sha256)}">
+                ${thumb}
+                <div class="recent-body">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                    <strong class="small" style="word-break:break-all;">${escapeHtml(fname)}</strong>
+                    <span class="pill pill-amber">${escapeHtml(item.doc_type)}</span>
+                  </div>
+                  <div class="recent-summary">${escapeHtml(item.summary || "(no summary)")}</div>
+                  <div class="badge-row" style="margin-top:5px;">
+                    ${tags}
+                    <span class="mono small muted">${escapeHtml(formatShortTime(item.extracted_at))}</span>
+                  </div>
+                </div>
+              </div>`;
+          })
+          .join("")}</div>`;
+        recPanel.querySelectorAll(".recent-item").forEach((el) => {
+          el.addEventListener("click", () => openObjectDrawer(el.dataset.sha));
+        });
+      }
+
+      // 5. Load Filtered Job Table
+      await loadMonitorJobsTable();
+    } catch (err) {
+      if (!silent) {
+        showToast(`Monitor refresh failed: ${err.message}`);
+      }
+    }
+  }
+
+  async function loadMonitorJobsTable() {
+    const panel = document.getElementById("monitor-jobs-panel");
+    const meta = document.getElementById("monitor-jobs-meta");
+    const params = new URLSearchParams();
+    if (state.monitorStage) params.set("stage", state.monitorStage);
+    if (state.monitorPlugin) params.set("plugin", state.monitorPlugin);
+    if (state.monitorStatus) params.set("status", state.monitorStatus);
+    params.set("limit", "100");
+
+    try {
+      const data = await apiFetch(`/api/jobs?${params.toString()}`);
+      if (meta) {
+        meta.textContent = `Showing ${data.total_returned} job(s)`;
+      }
+      if (!data.jobs.length) {
+        panel.innerHTML = '<div class="muted small" style="padding:12px 0;">No jobs match the current filter.</div>';
+        return;
+      }
+      panel.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Stage / Plugin</th>
+                <th>Status</th>
+                <th>File</th>
+                <th>Attempts</th>
+                <th>Updated</th>
+                <th>Error / Notes</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${data.jobs
+                .map(
+                  (j) => `
+                <tr>
+                  <td class="mono small muted">#${j.id}</td>
+                  <td><span class="pill pill-muted">S${j.stage}</span> <strong class="mono small">${escapeHtml(j.plugin_name)}</strong></td>
+                  <td>${jobStatusPill(j.status)}${j.dirty ? ' <span class="pill pill-amber">dirty</span>' : ""}</td>
+                  <td>
+                    <button type="button" class="job-file-link" data-sha="${escapeHtml(j.sha256)}">${escapeHtml(j.rel_path || j.sha256.slice(0, 16))}</button>
+                    <div class="mono small muted">${escapeHtml(j.volume_id || "")}${j.size_bytes ? ` · ${escapeHtml(formatBytes(j.size_bytes))}` : ""}</div>
+                  </td>
+                  <td class="mono small">${j.attempts}/${j.max_attempts}</td>
+                  <td class="mono small muted">${escapeHtml(formatShortTime(j.updated_at))}</td>
+                  <td class="err-cell">${j.last_error ? escapeHtml(j.last_error) : '<span class="muted">-</span>'}</td>
+                  <td>
+                    ${
+                      j.status === "failed" && !state.monitorReadOnly
+                        ? `<button type="button" class="btn btn-danger btn-sm job-retry-btn" data-id="${j.id}">Retry</button>`
+                        : `<button type="button" class="btn btn-ghost btn-sm job-open-btn" data-sha="${escapeHtml(j.sha256)}">Inspect</button>`
+                    }
+                  </td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>`;
+
+      panel.querySelectorAll(".job-file-link, .job-open-btn").forEach((el) => {
+        el.addEventListener("click", () => openObjectDrawer(el.dataset.sha));
+      });
+      panel.querySelectorAll(".job-retry-btn").forEach((btn) => {
+        btn.addEventListener("click", () => retryFailedJobs({ job_id: Number(btn.dataset.id) }));
+      });
+    } catch (err) {
+      panel.innerHTML = `<div class="muted small">Failed to load jobs: ${escapeHtml(err.message)}</div>`;
+    }
   }
 
   // --- Init ---
@@ -1151,6 +1640,9 @@
     bindActions();
     loadHealth();
     populateVolumeFilter();
+    apiFetch("/api/status")
+      .then((s) => updateUnderstandingNavBadge(s.jobs))
+      .catch(() => {});
     runSearch();
   }
 

@@ -15,6 +15,7 @@ from amberindex.desensitize import build_desensitizer
 from amberindex.fs_utils import query_bareos_uncopied_jobs
 from amberindex.storage_guard import assert_not_readonly_storage
 from amberindex.web.deps import (
+    RetryJobsRequest,
     ScanActionRequest,
     ServicesDep,
     iso_format,
@@ -165,6 +166,205 @@ def api_status(svc: ServicesDep) -> dict[str, Any]:
         "track1": bareos_info,
         "abort_flag_active": cfg.paths.abort_flag_file.exists(),
     }
+
+
+def _sanitize_job_row(
+    row: dict[str, Any],
+    *,
+    allow_tier0: bool,
+    desensitizer: Any | None,
+) -> dict[str, Any]:
+    tier = int(row.get("privacy_tier", 1))
+    is_restricted_tier0 = tier == 0 and not allow_tier0
+    rel_path = row.get("rel_path")
+    last_error = row.get("last_error")
+
+    if is_restricted_tier0:
+        rel_path = "[Tier 0 protected]"
+        last_error = "[Redacted Tier 0 error]" if last_error else None
+    elif desensitizer is not None:
+        if rel_path:
+            rel_path = desensitizer.desensitize_path(str(rel_path))
+        if last_error:
+            last_error = desensitizer.desensitize_text(str(last_error))
+
+    return {
+        "id": int(row["id"]),
+        "sha256": str(row["sha256"]),
+        "stage": int(row["stage"]),
+        "plugin_name": str(row["plugin_name"]),
+        "status": str(row["status"]),
+        "attempts": int(row["attempts"]),
+        "max_attempts": int(row["max_attempts"]),
+        "dirty": bool(row.get("dirty", False)),
+        "last_error": last_error,
+        "locked_until": iso_format(row.get("locked_until")),
+        "created_at": iso_format(row.get("created_at")),
+        "updated_at": iso_format(row.get("updated_at")),
+        "rel_path": rel_path,
+        "volume_id": row.get("volume_id"),
+        "mime_type": str(row.get("mime_type") or ""),
+        "size_bytes": int(row.get("size_bytes") or 0),
+        "privacy_tier": tier,
+    }
+
+
+def _stage_progress_dict(counts: dict[str, int]) -> dict[str, Any]:
+    total = sum(counts.values())
+    finished = counts["done"] + counts["skipped"]
+    pct = round((finished / total) * 100.0, 1) if total > 0 else 100.0
+    return {
+        **counts,
+        "total": total,
+        "completed_percent": pct,
+    }
+
+
+@router.get("/api/jobs/overview", dependencies=[Depends(require_auth)])
+def api_jobs_overview(svc: ServicesDep) -> dict[str, Any]:
+    """Full pipeline monitor snapshot: per-stage/plugin counts, running jobs & recent AI hits."""
+    core = svc.as_core_services()
+    allow_tier0 = core.can_expose_tier0_on_web()
+    desensitizer = (
+        build_desensitizer(privacy_config=svc.config.privacy)
+        if core.must_desensitize_web()
+        else None
+    )
+
+    plugin_rows = svc.store.count_jobs_by_plugin_and_status()
+    stage_totals: dict[int, dict[str, int]] = {
+        s: {"pending": 0, "running": 0, "done": 0, "skipped": 0, "failed": 0}
+        for s in (1, 2, 3)
+    }
+    plugins_out: list[dict[str, Any]] = []
+    for row in plugin_rows:
+        st = int(row["stage"])
+        counts = {
+            k: int(row[k]) for k in ("pending", "running", "done", "skipped", "failed")
+        }
+        if st in stage_totals:
+            for k, v in counts.items():
+                stage_totals[st][k] += v
+        total = int(row["total"])
+        finished = counts["done"] + counts["skipped"]
+        plugins_out.append(
+            {
+                "stage": st,
+                "plugin_name": str(row["plugin_name"]),
+                **counts,
+                "total": total,
+                "completed_percent": round((finished / total) * 100.0, 1) if total > 0 else 100.0,
+                "latest_update": iso_format(row.get("latest_update")),
+            }
+        )
+
+    running_raw = svc.store.list_jobs_detailed(status="running", limit=25)
+    running_jobs = [
+        _sanitize_job_row(r, allow_tier0=allow_tier0, desensitizer=desensitizer)
+        for r in running_raw
+    ]
+
+    recent_raw = svc.store.list_recent_enrichments(plugin_name="qwen4_understand", limit=18)
+    recent_understandings: list[dict[str, Any]] = []
+    for r in recent_raw:
+        tier = int(r.get("privacy_tier", 1))
+        if tier == 0 and not allow_tier0:
+            continue
+        payload = dict(r.get("payload") or {})
+        rel_path = r.get("rel_path")
+        summary = str(payload.get("summary") or "")
+        tags = [str(t) for t in (payload.get("tags") or []) if t]
+        entities = [str(e) for e in (payload.get("entities") or []) if e]
+        if desensitizer is not None:
+            if rel_path:
+                rel_path = desensitizer.desensitize_path(str(rel_path))
+            if summary:
+                summary = desensitizer.desensitize_text(summary)
+            tags = [desensitizer.desensitize_text(t) for t in tags]
+            entities = [desensitizer.desensitize_text(e) for e in entities]
+        thumb = r.get("thumb_artifact")
+        sha = str(r["sha256"])
+        recent_understandings.append(
+            {
+                "sha256": sha,
+                "rel_path": rel_path,
+                "volume_id": r.get("volume_id"),
+                "mime_type": str(r.get("mime_type") or ""),
+                "size_bytes": int(r.get("size_bytes") or 0),
+                "privacy_tier": tier,
+                "model_id": r.get("model_id"),
+                "doc_type": payload.get("doc_type") or "other",
+                "summary": summary,
+                "tags": tags[:8],
+                "entities": entities[:6],
+                "inferred_date": payload.get("inferred_date"),
+                "extracted_at": iso_format(r.get("extracted_at")),
+                "thumbnail_url": f"/api/artifacts/{sha}/{thumb}" if thumb else None,
+            }
+        )
+
+    return {
+        "stages": {
+            f"stage{s}": _stage_progress_dict(stage_totals[s]) for s in (1, 2, 3)
+        },
+        "plugins": plugins_out,
+        "running_jobs": running_jobs,
+        "recent_understandings": recent_understandings,
+        "ai_config": {
+            "vlm_model": svc.config.ai.vlm_model,
+            "locality": svc.config.ai.locality,
+            "embedding_enabled": svc.config.ai.embedding_enabled,
+            "concurrency": svc.config.worker.concurrency,
+        },
+        "read_only_mode": bool(svc.config.web.read_only_mode),
+    }
+
+
+@router.get("/api/jobs", dependencies=[Depends(require_auth)])
+def api_list_jobs(
+    svc: ServicesDep,
+    stage: int | None = Query(default=None, ge=1, le=3),
+    plugin: str | None = Query(default=None, max_length=128),
+    status: str | None = Query(
+        default=None, pattern="^(pending|running|done|skipped|failed)$"
+    ),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Filterable inspection list of Stage 1/2/3 DAG jobs with file paths and error details."""
+    core = svc.as_core_services()
+    allow_tier0 = core.can_expose_tier0_on_web()
+    desensitizer = (
+        build_desensitizer(privacy_config=svc.config.privacy)
+        if core.must_desensitize_web()
+        else None
+    )
+    rows = svc.store.list_jobs_detailed(
+        stage=stage,
+        plugin_name=plugin,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+    jobs = [
+        _sanitize_job_row(r, allow_tier0=allow_tier0, desensitizer=desensitizer)
+        for r in rows
+    ]
+    return {"total_returned": len(jobs), "jobs": jobs}
+
+
+@router.post("/api/actions/jobs/retry", dependencies=[Depends(require_csrf_action)])
+def api_action_retry_jobs(
+    req: RetryJobsRequest,
+    svc: ServicesDep,
+) -> dict[str, Any]:
+    """Reset matching failed DAG jobs back to pending so workers re-process them."""
+    retried = svc.store.retry_failed_jobs(
+        job_id=req.job_id,
+        stage=req.stage,
+        plugin_name=req.plugin_name,
+    )
+    return {"retried": retried}
 
 
 @router.get("/api/compliance", dependencies=[Depends(require_auth)])
