@@ -179,12 +179,19 @@ class Qwen4Config(BaseModel):
     # Reasoning effort for reasoning-capable VLMs (e.g. Qwen 4); keeps JSON responses fast & intact
     reasoning_effort: Literal["low", "medium", "high", "xhigh"] | None = "low"
     # Native PDF deep extraction: send online PDFs directly (no multi-page proxy bloat)
-    # with higher reasoning effort & output budget for full Markdown + structured JSON extraction.
+    # with adaptive or fixed reasoning effort & output budget for full Markdown + JSON extraction.
+    # `'auto'` selects `'high'` for complex/multi-page scans and `'low'` for simple/digital PDFs.
     pdf_send_original: bool = True
     pdf_max_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
-    pdf_reasoning_effort: Literal["low", "medium", "high", "xhigh"] | None = "high"
+    pdf_reasoning_effort: Literal["auto", "low", "medium", "high", "xhigh"] | None = "auto"
     pdf_max_tokens: int = Field(default=24576, ge=256)
     pdf_timeout_seconds: float = Field(default=360.0, gt=0)
+    # Auto-complexity thresholds used when `pdf_reasoning_effort == "auto"`:
+    pdf_auto_high_min_pages: int = Field(default=2, ge=1)
+    pdf_auto_high_min_scan_bytes: int = Field(default=400 * 1024, ge=1024)
+    pdf_auto_digital_text_chars: int = Field(default=500, ge=0)
+    # Automatically retry once with `low` effort if a `high` PDF call truncates with empty content
+    pdf_fallback_to_low_on_truncation: bool = True
     # Optional dedicated PDF model/endpoint (e.g., Glimmer 1.5, dots.ocr, olmOCR)
     pdf_base_url: str | None = None
     pdf_api_key: str | None = None

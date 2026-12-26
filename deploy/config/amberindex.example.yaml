@@ -69,12 +69,14 @@ qwen4:
   # Keep general reasoning effort 'low' for fast image/media extraction
   reasoning_effort: low
   # Native PDF deep extraction: send online PDFs directly (<= pdf_max_bytes) without multi-page
-  # proxy files, extracting complete Markdown + structured JSON using higher reasoning effort.
+  # proxy files, extracting complete Markdown + structured JSON.
+  # `pdf_reasoning_effort`: 'auto' (complex/multi-page scans -> high, simple/digital -> low) | 'high' | 'low'
   pdf_send_original: true
   pdf_max_bytes: 67108864
-  pdf_reasoning_effort: high
+  pdf_reasoning_effort: auto
   pdf_max_tokens: 24576
   pdf_timeout_seconds: 360
+  pdf_fallback_to_low_on_truncation: true
   # Optional dedicated PDF model/endpoint (e.g. Glimmer 1.5, dots.ocr, olmOCR):
   pdf_base_url: null
   pdf_vlm_model: null

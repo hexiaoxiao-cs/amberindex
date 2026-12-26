@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 import ssl
 import threading
@@ -24,7 +25,16 @@ from pydantic import BaseModel, Field
 from amberindex.config import AmberindexConfig, EndpointLocality, Qwen4Config
 from amberindex.desensitize import Desensitizer, build_desensitizer
 from amberindex.plugins.base import ExtractionContext, ExtractionResult
+from amberindex.plugins.prompt_guard import (
+    GUARDRAIL_SYSTEM_ADDENDUM,
+    GuardrailAudit,
+    apply_output_guardrails,
+    sanitize_untrusted_payload,
+    wrap_untrusted_prompt_data,
+)
 from amberindex.policy import PrivacyTier
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED_DOC_TYPES: frozenset[str] = frozenset(
     {
@@ -54,6 +64,7 @@ QWEN4_SYSTEM_PROMPT = (
     '- "extracted_key_text": high-value OCR/text from screenshots, diagrams, or invoices '
     '(empty string "" if none)\n'
     "Never fabricate facts not grounded in the provided inputs."
+    + GUARDRAIL_SYSTEM_ADDENDUM
 )
 
 QWEN4_PDF_SYSTEM_PROMPT = (
@@ -72,6 +83,7 @@ QWEN4_PDF_SYSTEM_PROMPT = (
     '- "extracted_markdown": complete, faithful Markdown transcription of ALL readable information '
     "across EVERY page using `## Page 1`, `## Page 2`, Markdown tables, headings, amounts, dates, "
     "and verbatim text. Never fabricate illegible content (mark `[illegible]` if unreadable)."
+    + GUARDRAIL_SYSTEM_ADDENDUM
 )
 
 PROMPT_HASH = hashlib.sha256(QWEN4_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
@@ -245,6 +257,7 @@ def _build_metadata_prompt(
     *,
     desensitizer: Desensitizer | None = None,
     max_tika_chars: int = 4000,
+    audit: GuardrailAudit | None = None,
 ) -> str:
     exif = ctx.existing_enrichments.get("exiftool", {})
     tika = ctx.existing_enrichments.get("tika", {})
@@ -274,7 +287,48 @@ def _build_metadata_prompt(
     }
     if desensitizer is not None:
         info = desensitizer.desensitize_payload(info)
-    return "Analyze this archived item:\n" + json.dumps(info, ensure_ascii=False, indent=2)
+    sanitized_info = sanitize_untrusted_payload(info, audit=audit)
+    return wrap_untrusted_prompt_data(json.dumps(sanitized_info, ensure_ascii=False, indent=2))
+
+
+def select_pdf_reasoning_effort(
+    ctx: ExtractionContext, cfg: Qwen4Config
+) -> tuple[str | None, str]:
+    """Choose PDF reasoning effort (`high` for complex/multi-page/dense scans, `low` for simple)."""
+    configured = cfg.pdf_reasoning_effort
+    if configured != "auto":
+        return configured, "configured"
+
+    tika = ctx.existing_enrichments.get("tika", {})
+    raw_pages = tika.get("page_count")
+    page_count: int | None = None
+    if raw_pages is not None:
+        try:
+            page_count = int(str(raw_pages).strip())
+        except (TypeError, ValueError):
+            page_count = None
+
+    raw_text_len = tika.get("text_length")
+    try:
+        text_length = int(raw_text_len) if raw_text_len is not None else len(
+            str(tika.get("text_content") or "")
+        )
+    except (TypeError, ValueError):
+        text_length = 0
+
+    if page_count is not None and page_count >= 5:
+        return "high", f"long_pdf:{page_count}p"
+    if (
+        page_count is not None
+        and page_count >= cfg.pdf_auto_high_min_pages
+        and text_length < cfg.pdf_auto_digital_text_chars
+    ):
+        return "high", f"multipage_scan:{page_count}p"
+    if text_length < 100 and ctx.size_bytes >= cfg.pdf_auto_high_min_scan_bytes:
+        return "high", f"dense_scan:{ctx.size_bytes}B"
+    if text_length >= cfg.pdf_auto_digital_text_chars:
+        return "low", f"digital_text:{text_length}c"
+    return "low", f"simple_pdf:{page_count or 1}p_{ctx.size_bytes}B"
 
 
 class _PooledAiHttpMixin:
@@ -386,6 +440,7 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         desensitizer = (
             build_desensitizer(privacy_config=priv) if decision.must_desensitize else None
         )
+        guardrail_audit = GuardrailAudit()
         cfg = ctx.config.qwen4
         norm_mime = ctx.mime_type.split(";", 1)[0].strip().lower()
         is_pdf = norm_mime == "application/pdf"
@@ -405,6 +460,7 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                     ctx,
                     desensitizer=desensitizer,
                     max_tika_chars=24_000 if is_pdf else 4_000,
+                    audit=guardrail_audit,
                 ),
             },
         ]
@@ -435,10 +491,14 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         target_api_key = (cfg.pdf_api_key or cfg.api_key) if is_pdf else cfg.api_key
         target_max_tokens = cfg.pdf_max_tokens if is_pdf else cfg.max_tokens
         target_timeout = cfg.pdf_timeout_seconds if is_pdf else cfg.timeout_seconds
-        target_effort = cfg.pdf_reasoning_effort if is_pdf else cfg.reasoning_effort
+        if is_pdf:
+            target_effort, effort_reason = select_pdf_reasoning_effort(ctx, cfg)
+        else:
+            target_effort, effort_reason = cfg.reasoning_effort, "configured"
         sys_prompt = QWEN4_PDF_SYSTEM_PROMPT if is_pdf else QWEN4_SYSTEM_PROMPT
         prompt_hash = PDF_PROMPT_HASH if is_pdf else PROMPT_HASH
 
+        # Zero-tool sandbox: NEVER pass `tools` or function definitions to archival VLM calls.
         body: dict[str, Any] = {
             "model": target_model,
             "max_tokens": target_max_tokens,
@@ -470,20 +530,44 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         }
 
         client = self._get_client(cfg, for_pdf=is_pdf)
-        resp = client.post(
-            url,
-            json=body,
-            headers=headers,
-            timeout=target_timeout,
-        )
-        resp.raise_for_status()
 
-        data = resp.json()
-        choice = data["choices"][0]
-        raw_content = choice["message"].get("content")
+        def _invoke(req_body: dict[str, Any]) -> tuple[dict[str, Any], Any, str | None]:
+            resp = client.post(
+                url,
+                json=req_body,
+                headers=headers,
+                timeout=target_timeout,
+            )
+            resp.raise_for_status()
+            parsed = resp.json()
+            ch = parsed["choices"][0]
+            return parsed, ch["message"].get("content"), ch.get("finish_reason")
+
+        data, raw_content, finish_reason = _invoke(body)
+        used_effort = target_effort
+
+        # Resilience fallback: if a `high`/`xhigh` PDF run exhausts reasoning budget with empty
+        # content, retry ONCE with `reasoning_effort='low'` so the PDF never fails permanently.
+        if (
+            (raw_content is None or (isinstance(raw_content, str) and not raw_content.strip()))
+            and is_pdf
+            and cfg.pdf_fallback_to_low_on_truncation
+            and target_effort in {"high", "xhigh"}
+        ):
+            logger.warning(
+                "PDF %s truncated under reasoning_effort=%s (finish_reason=%r); "
+                "retrying once with reasoning_effort='low'.",
+                ctx.rel_path,
+                target_effort,
+                finish_reason,
+            )
+            fallback_body = {**body, "reasoning_effort": "low"}
+            data, raw_content, finish_reason = _invoke(fallback_body)
+            used_effort = "low"
+            effort_reason = f"{effort_reason}+low_fallback"
+
         usage = data.get("usage")
         if raw_content is None or (isinstance(raw_content, str) and not raw_content.strip()):
-            finish_reason = choice.get("finish_reason")
             comp_toks = usage.get("completion_tokens") if isinstance(usage, dict) else None
             details = (
                 usage.get("completion_tokens_details")
@@ -498,18 +582,23 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                 "increase qwen4.max_tokens / pdf_max_tokens or lower reasoning_effort"
             )
         validated = _parse_structured_understanding(raw_content)
+        guarded_payload = apply_output_guardrails(validated.model_dump(), audit=guardrail_audit)
+        guarded_payload["guardrail"] = guardrail_audit.to_dict()
+
         token_usage = (
             {
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
                 "total_tokens": usage.get("total_tokens"),
+                "reasoning_effort": used_effort,
+                "reasoning_reason": effort_reason,
             }
             if isinstance(usage, dict)
-            else None
+            else {"reasoning_effort": used_effort, "reasoning_reason": effort_reason}
         )
 
         return ExtractionResult(
-            payload=validated.model_dump(),
+            payload=guarded_payload,
             model_id=str(data.get("model") or target_model),
             prompt_hash=prompt_hash,
             token_usage=token_usage,

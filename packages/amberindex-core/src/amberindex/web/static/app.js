@@ -577,6 +577,17 @@
             }
             if (e.plugin_name === "qwen4_understand") {
               const parts = [];
+              const gr = e.payload.guardrail;
+              if (gr && gr.risk === "elevated") {
+                const sigs = [...(gr.input_signals || []), ...(gr.output_flags || [])].join(", ");
+                parts.push(`
+                  <div class="drawer-section">
+                    <div class="policy-verdict">
+                      <span class="pill pill-danger">Prompt-Injection Guardrail Flagged</span>
+                      <div class="mono small" style="margin-top:6px;">${escapeHtml(sigs)}</div>
+                    </div>
+                  </div>`);
+              }
               if (e.payload.extracted_markdown) {
                 const mdIdx = mdBlocks.length;
                 mdBlocks.push(String(e.payload.extracted_markdown));
