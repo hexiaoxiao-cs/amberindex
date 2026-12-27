@@ -67,6 +67,9 @@ class Tier0BlacklistConfig(BaseModel):
 
 class Tier2AllowlistConfig(BaseModel):
     path_globs: list[str] = Field(default_factory=list)
+    # Paths under Tier 2 roots that should stay Tier 1 (metadata-only, no Stage 2 AI),
+    # e.g. ML training datasets, .conda envs, node_modules, or old server dumps.
+    exclude_path_globs: list[str] = Field(default_factory=list)
     exclude_mime_prefixes: list[str] = Field(default_factory=list)
     max_file_size_mb_for_tika: int = Field(default=200, ge=0)
 
@@ -318,6 +321,13 @@ class PrivacyPolicy:
             )
             for pat in config.tier2_ai_allowlist.path_globs
         )
+        self._tier2_exclude_path_rules = tuple(
+            _CompiledRule(
+                pattern=pat,
+                regex=compile_globstar_regex(pat, case_insensitive=True),
+            )
+            for pat in config.tier2_ai_allowlist.exclude_path_globs
+        )
         self._tier2_excluded_mimes = tuple(
             prefix.strip().lower()
             for prefix in config.tier2_ai_allowlist.exclude_mime_prefixes
@@ -415,10 +425,22 @@ class PrivacyPolicy:
         # Paths escaping volume root (`..`) can never qualify for Tier 2 AI allowlist.
         escapes_root = norm == ".." or norm.startswith("../")
         if norm and not escapes_root:
-            # 3. Tier 2 explicit AI allowlist
+            # 3. Tier 2 explicit AI allowlist (with optional exclude_path_globs -> Tier 1)
             for rule in self._tier2_path_rules:
                 for candidate in candidates:
                     if rule.regex.match(candidate):
+                        for ex_rule in self._tier2_exclude_path_rules:
+                            if ex_rule.regex.match(candidate):
+                                return PrivacyDecision(
+                                    tier=PrivacyTier(self.config.default_tier),
+                                    normalized_path=norm,
+                                    matched_rule=f"exclude_path:{ex_rule.pattern}",
+                                    rule_kind="tier2_path_excluded",
+                                    reason=(
+                                        f"Path matched Tier 2 glob '{rule.pattern}', "
+                                        f"but excluded from AI by '{ex_rule.pattern}'"
+                                    ),
+                                )
                         if mime_type:
                             norm_mime = mime_type.split(";", 1)[0].strip().lower()
                             for excluded in self._tier2_excluded_mimes:

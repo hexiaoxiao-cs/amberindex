@@ -246,6 +246,27 @@ class TestTier2AllowlistAndMimeRules:
         assert decision.allows_stage2_ai is False
         assert decision.allows_stage1 is True
 
+    def test_tier2_exclude_path_globs_downgrade_to_tier1(self) -> None:
+        pol = PrivacyPolicy.from_dict(
+            {
+                "default_tier": 1,
+                "tier2_ai_allowlist": {
+                    "path_globs": ["google_drive/**"],
+                    "exclude_path_globs": ["**/ilab3-backup*/**", "**/.conda/**"],
+                },
+            }
+        )
+        ok = pol.classify("google_drive/papers/note.pdf", mime_type="application/pdf")
+        assert ok.tier == PrivacyTier.TIER2_AI_ALLOWED
+
+        dataset = pol.classify(
+            "google_drive/ilab3-backup-9-16-2019/data/patch_001.png", mime_type="image/png"
+        )
+        assert dataset.tier == PrivacyTier.TIER1_METADATA_ONLY
+        assert dataset.rule_kind == "tier2_path_excluded"
+        assert dataset.allows_stage2_ai is False
+        assert dataset.allows_stage1 is True
+
     def test_root_stripping_and_leading_slash_normalization(
         self, example_policy: PrivacyPolicy
     ) -> None:
