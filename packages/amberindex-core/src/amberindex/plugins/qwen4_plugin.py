@@ -546,6 +546,11 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
         )
         if not decision.allowed:
             return ExtractionResult(skipped=True, skip_reason=decision.reason)
+        if ctx.policy.is_mime_excluded_from_ai(ctx.mime_type):
+            return ExtractionResult(
+                skipped=True,
+                skip_reason=f"MIME '{ctx.mime_type}' excluded from Stage 2 AI by policy.",
+            )
 
         desensitizer = (
             build_desensitizer(privacy_config=priv) if decision.must_desensitize else None
@@ -1177,6 +1182,11 @@ class Qwen4EmbedderPlugin(_PooledAiHttpMixin):
         )
         if not decision.allowed:
             return ExtractionResult(skipped=True, skip_reason=decision.reason)
+        if ctx.policy.is_mime_excluded_from_ai(ctx.mime_type):
+            return ExtractionResult(
+                skipped=True,
+                skip_reason=f"MIME '{ctx.mime_type}' excluded from Stage 2 AI by policy.",
+            )
 
         card = build_semantic_card(ctx)
         if decision.must_desensitize:

@@ -665,3 +665,36 @@ def test_anti_loop_retry_and_per_chunk_subsplit_preserve_prior_chunks(
     assert "Extraction skipped" in res.payload["extracted_markdown"]
     assert res.token_usage is not None
     assert res.token_usage["skipped_ranges"] == ["p6"]
+
+
+def test_excluded_binary_mimes_skipped_from_stage2_even_for_local_tier0(tmp_path: Path) -> None:
+    """Opaque binary blobs (e.g. Apple Backup octet-stream) must never be sent to VLM."""
+    cfg = AmberindexConfig()
+    cfg.paths.ltfs_mountpoint = tmp_path / "ltfs"
+    cfg.qwen4.base_url = "http://127.0.0.1:8000/v1"
+    cfg.privacy.allow_sensitive_on_local = True
+    pol_cfg = PolicyConfig()
+    pol_cfg.tier2_ai_allowlist.exclude_mime_prefixes = [
+        "application/octet-stream",
+        "application/gzip",
+    ]
+    policy = PrivacyPolicy(pol_cfg)
+
+    def _fail_if_called(_req: httpx.Request) -> httpx.Response:
+        raise AssertionError("VLM should never be called for excluded binary MIME")
+
+    ctx = ExtractionContext(
+        sha256="9" * 64,
+        rel_path="google_drive/Apple Backup/blob_abc",
+        mime_type="application/octet-stream",
+        size_bytes=50_000,
+        privacy_tier=PrivacyTier.TIER0_BLACKLIST,
+        artifacts_root=tmp_path,
+        config=cfg,
+        policy=policy,
+    )
+    res = Qwen4UnderstandPlugin(
+        http_client=httpx.Client(transport=httpx.MockTransport(_fail_if_called))
+    ).run(ctx)
+    assert res.skipped is True
+    assert "excluded from Stage 2 AI" in (res.skip_reason or "")

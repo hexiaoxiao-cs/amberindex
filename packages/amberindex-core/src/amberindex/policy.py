@@ -490,6 +490,13 @@ class PrivacyPolicy:
     def allows_stage2_ai(self, tier: int | PrivacyTier) -> bool:
         return PrivacyTier(tier) == PrivacyTier.TIER2_AI_ALLOWED
 
+    def is_mime_excluded_from_ai(self, mime_type: str | None) -> bool:
+        """Return True if `mime_type` matches `tier2_ai_allowlist.exclude_mime_prefixes`."""
+        if not mime_type or not self._tier2_excluded_mimes:
+            return False
+        norm_mime = mime_type.split(";", 1)[0].strip().lower()
+        return any(norm_mime.startswith(prefix) for prefix in self._tier2_excluded_mimes)
+
     def allows_meilisearch_content(self, tier: int | PrivacyTier) -> bool:
         return PrivacyTier(tier) >= PrivacyTier.TIER1_METADATA_ONLY
 

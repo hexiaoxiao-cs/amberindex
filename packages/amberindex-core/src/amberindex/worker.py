@@ -185,26 +185,32 @@ class Worker:
         plugin_name: str,
         *,
         privacy_tier: PrivacyTier | None = None,
+        mime_type: str | None = None,
     ) -> None:
-        if privacy_tier is not None:
+        if privacy_tier is not None and mime_type is not None:
             tier = privacy_tier
+            resolved_mime: str | None = mime_type
         else:
             obj = self.store.get_object(sha256)
             if obj is None:
                 return
-            tier = PrivacyTier(obj["privacy_tier"])
+            tier = privacy_tier if privacy_tier is not None else PrivacyTier(obj["privacy_tier"])
+            resolved_mime = mime_type if mime_type is not None else str(obj.get("mime_type") or "")
+
+        ai_mime_excluded = self.policy.is_mime_excluded_from_ai(resolved_mime)
 
         if stage == 1:
             if not self.store.has_incomplete_stage1_jobs_for_sha256(sha256):
                 self._refresh_batch_stage1_flags(sha256)
                 # Dynamically enqueue Stage 2 root plugins (depends_on == ()) allowed by policy
-                for s2_plugin in self.registry.stage_root_plugins(2):
-                    if self._plugin_allowed_for_tier(s2_plugin, tier):
-                        self.store.enqueue_job(
-                            sha256=sha256,
-                            stage=2,
-                            plugin_name=s2_plugin.name,
-                        )
+                if not ai_mime_excluded:
+                    for s2_plugin in self.registry.stage_root_plugins(2):
+                        if self._plugin_allowed_for_tier(s2_plugin, tier):
+                            self.store.enqueue_job(
+                                sha256=sha256,
+                                stage=2,
+                                plugin_name=s2_plugin.name,
+                            )
                 self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
         elif stage == 2:
             # Dynamically enqueue downstream Stage 2 plugins whose `depends_on` are satisfied
@@ -213,15 +219,16 @@ class Worker:
                 for j in self.store.list_jobs(sha256=sha256, stage=2)
                 if j["status"] == "done"
             }
-            for downstream in self.registry.downstream_plugins(
-                plugin_name, stage=2, completed_names=completed_names
-            ):
-                if self._plugin_allowed_for_tier(downstream, tier):
-                    self.store.enqueue_job(
-                        sha256=sha256,
-                        stage=2,
-                        plugin_name=downstream.name,
-                    )
+            if not ai_mime_excluded:
+                for downstream in self.registry.downstream_plugins(
+                    plugin_name, stage=2, completed_names=completed_names
+                ):
+                    if self._plugin_allowed_for_tier(downstream, tier):
+                        self.store.enqueue_job(
+                            sha256=sha256,
+                            stage=2,
+                            plugin_name=downstream.name,
+                        )
             self.store.enqueue_job(sha256=sha256, stage=3, plugin_name="projector")
 
     def run_once(self, stage: Literal[1, 2]) -> bool:
@@ -263,7 +270,26 @@ class Worker:
             )
             if not decision.allowed:
                 self.store.complete_job(job_id, status="skipped")
-                self._advance_dag(sha256, stage, plugin_name, privacy_tier=tier)
+                self._advance_dag(
+                    sha256,
+                    stage,
+                    plugin_name,
+                    privacy_tier=tier,
+                    mime_type=str(obj.get("mime_type") or ""),
+                )
+                return True
+
+            if stage == 2 and self.policy.is_mime_excluded_from_ai(
+                str(obj.get("mime_type") or "")
+            ):
+                self.store.complete_job(job_id, status="skipped")
+                self._advance_dag(
+                    sha256,
+                    stage,
+                    plugin_name,
+                    privacy_tier=tier,
+                    mime_type=str(obj.get("mime_type") or ""),
+                )
                 return True
 
             ctx = self._build_context(sha256, stage=stage, obj=obj)
