@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import ssl
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +26,7 @@ from pydantic import BaseModel, Field
 from amberindex.config import AmberindexConfig, EndpointLocality, Qwen4Config
 from amberindex.desensitize import Desensitizer, build_desensitizer
 from amberindex.plugins.base import ExtractionContext, ExtractionResult
+from amberindex.plugins.pdf_chunker import PdfChunk, can_chunk_pdf, split_pdf_into_chunks
 from amberindex.plugins.prompt_guard import (
     GUARDRAIL_SYSTEM_ADDENDUM,
     GuardrailAudit,
@@ -291,6 +293,18 @@ def _build_metadata_prompt(
     return wrap_untrusted_prompt_data(json.dumps(sanitized_info, ensure_ascii=False, indent=2))
 
 
+def _tika_page_count(ctx: ExtractionContext) -> int | None:
+    tika = ctx.existing_enrichments.get("tika", {})
+    raw_pages = tika.get("page_count")
+    if raw_pages is None:
+        return None
+    try:
+        val = int(str(raw_pages).strip())
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def select_pdf_reasoning_effort(
     ctx: ExtractionContext, cfg: Qwen4Config
 ) -> tuple[str | None, str]:
@@ -300,13 +314,7 @@ def select_pdf_reasoning_effort(
         return configured, "configured"
 
     tika = ctx.existing_enrichments.get("tika", {})
-    raw_pages = tika.get("page_count")
-    page_count: int | None = None
-    if raw_pages is not None:
-        try:
-            page_count = int(str(raw_pages).strip())
-        except (TypeError, ValueError):
-            page_count = None
+    page_count = _tika_page_count(ctx)
 
     raw_text_len = tika.get("text_length")
     try:
@@ -329,6 +337,108 @@ def select_pdf_reasoning_effort(
     if text_length >= cfg.pdf_auto_digital_text_chars:
         return "low", f"digital_text:{text_length}c"
     return "low", f"simple_pdf:{page_count or 1}p_{ctx.size_bytes}B"
+
+
+def _merge_structured_fields(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge `structured_fields` dicts across sequential PDF chunks without losing cover info."""
+    merged: dict[str, Any] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for k, v in item.items():
+            if v is None or v == "" or v == [] or v == {}:
+                continue
+            if k not in merged:
+                if isinstance(v, list):
+                    merged[k] = list(v)
+                elif isinstance(v, dict):
+                    merged[k] = dict(v)
+                else:
+                    merged[k] = v
+                continue
+            existing = merged[k]
+            if isinstance(existing, list) and isinstance(v, list):
+                for elem in v:
+                    if elem not in existing and len(existing) < 50:
+                        existing.append(elem)
+            elif isinstance(existing, dict) and isinstance(v, dict):
+                merged[k] = _merge_structured_fields([existing, v])
+    return merged
+
+
+def _merge_chunk_understandings(
+    chunk_results: list[tuple[PdfChunk, Qwen4UnderstandingSchema]],
+    *,
+    total_pages: int,
+    truncated_chunks: bool = False,
+) -> dict[str, Any]:
+    """Merge per-chunk PDF extractions into one cohesive document payload."""
+    doc_type = "other"
+    for _, schema in chunk_results:
+        if schema.doc_type != "other":
+            doc_type = schema.doc_type
+            break
+
+    summary = ""
+    for _, schema in chunk_results:
+        if schema.summary.strip():
+            summary = schema.summary.strip()
+            break
+    if summary and len(chunk_results) > 1 and str(total_pages) not in summary:
+        summary = f"{summary} ({total_pages} pages across {len(chunk_results)} chunks)"
+
+    entities: list[str] = []
+    seen_entities: set[str] = set()
+    tags: list[str] = []
+    seen_tags: set[str] = set()
+    inferred_date: str | None = None
+    key_texts: list[str] = []
+    md_sections: list[str] = []
+
+    for chunk, schema in chunk_results:
+        for ent in schema.entities:
+            key = ent.strip().lower()
+            if key and key not in seen_entities:
+                seen_entities.add(key)
+                entities.append(ent.strip())
+        for tag in schema.tags:
+            t = tag.strip().lower()
+            if t and t not in seen_tags and len(tags) < 8:
+                seen_tags.add(t)
+                tags.append(t)
+        if inferred_date is None and schema.inferred_date:
+            inferred_date = schema.inferred_date
+        if schema.extracted_key_text.strip():
+            key_texts.append(schema.extracted_key_text.strip())
+        md = schema.extracted_markdown.strip()
+        if md:
+            if not md.lstrip().startswith("## Page"):
+                hdr = (
+                    f"## Page {chunk.start_page}"
+                    if chunk.start_page == chunk.end_page
+                    else f"## Pages {chunk.start_page}-{chunk.end_page}"
+                )
+                md = f"{hdr}\n\n{md}"
+            md_sections.append(md)
+
+    if truncated_chunks:
+        md_sections.append(
+            f"> *[Note: {total_pages}-page document exceeded max chunk limit; "
+            "initial sections and final section were extracted.]*"
+        )
+
+    return {
+        "doc_type": doc_type,
+        "summary": summary,
+        "entities": entities[:40],
+        "tags": tags[:8],
+        "inferred_date": inferred_date,
+        "extracted_key_text": "\n".join(key_texts),
+        "structured_fields": _merge_structured_fields(
+            [schema.structured_fields for _, schema in chunk_results]
+        ),
+        "extracted_markdown": "\n\n".join(md_sections),
+    }
 
 
 class _PooledAiHttpMixin:
@@ -453,17 +563,341 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
             and 0 < ctx.size_bytes <= cfg.pdf_max_bytes
         )
 
-        user_content: list[dict[str, Any]] = [
-            {
-                "type": "text",
-                "text": _build_metadata_prompt(
-                    ctx,
-                    desensitizer=desensitizer,
-                    max_tika_chars=24_000 if is_pdf else 4_000,
-                    audit=guardrail_audit,
-                ),
-            },
-        ]
+        meta_prompt = _build_metadata_prompt(
+            ctx,
+            desensitizer=desensitizer,
+            max_tika_chars=24_000 if is_pdf else 4_000,
+            audit=guardrail_audit,
+        )
+
+        target_model = (cfg.pdf_vlm_model or cfg.vlm_model) if is_pdf else cfg.vlm_model
+        target_base_url = (cfg.pdf_base_url or cfg.base_url) if is_pdf else cfg.base_url
+        target_api_key = (cfg.pdf_api_key or cfg.api_key) if is_pdf else cfg.api_key
+        target_max_tokens = cfg.pdf_max_tokens if is_pdf else cfg.max_tokens
+        target_timeout = cfg.pdf_timeout_seconds if is_pdf else cfg.timeout_seconds
+        if is_pdf:
+            target_effort, effort_reason = select_pdf_reasoning_effort(ctx, cfg)
+        else:
+            target_effort, effort_reason = cfg.reasoning_effort, "configured"
+        sys_prompt = QWEN4_PDF_SYSTEM_PROMPT if is_pdf else QWEN4_SYSTEM_PROMPT
+        prompt_hash = PDF_PROMPT_HASH if is_pdf else PROMPT_HASH
+
+        url = target_base_url.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {target_api_key}",
+            "Content-Type": "application/json",
+        }
+        client = self._get_client(cfg, for_pdf=is_pdf)
+
+        def _build_request_body(
+            user_content: list[dict[str, Any]],
+            *,
+            effort: str | None,
+            max_tokens: int,
+        ) -> dict[str, Any]:
+            # Zero-tool sandbox: NEVER pass `tools` or function definitions to archival VLM calls.
+            req: dict[str, Any] = {
+                "model": target_model,
+                "max_tokens": max_tokens,
+                "temperature": 0.1,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+            }
+            if is_pdf:
+                req["response_format"] = {"type": "json_object"}
+            else:
+                req["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "amberindex_understanding",
+                        "strict": True,
+                        "schema": Qwen4UnderstandingSchema.model_json_schema(),
+                    },
+                }
+            if effort is not None:
+                # OpenAI Chat Completions standard field (Splash, vLLM, OpenAI, Glimmer 1.5)
+                req["reasoning_effort"] = effort
+            return req
+
+        def _invoke(req_body: dict[str, Any]) -> tuple[dict[str, Any], Any, str | None]:
+            resp = client.post(
+                url,
+                json=req_body,
+                headers=headers,
+                timeout=target_timeout,
+            )
+            resp.raise_for_status()
+            parsed = resp.json()
+            ch = parsed["choices"][0]
+            return parsed, ch["message"].get("content"), ch.get("finish_reason")
+
+        def _is_empty_content(content: Any) -> bool:
+            return content is None or (isinstance(content, str) and not content.strip())
+
+        def _invoke_with_resilience(
+            user_content: list[dict[str, Any]],
+            *,
+            effort: str | None,
+            reason: str,
+        ) -> tuple[Qwen4UnderstandingSchema, dict[str, Any], str | None, str]:
+            req_body = _build_request_body(
+                user_content, effort=effort, max_tokens=target_max_tokens
+            )
+            used_eff = effort
+            used_reason = reason
+
+            try:
+                data, raw_content, finish_reason = _invoke(req_body)
+            except httpx.ReadTimeout:
+                if (
+                    is_pdf
+                    and cfg.pdf_fallback_to_low_on_timeout
+                    and used_eff in {"high", "xhigh"}
+                ):
+                    logger.warning(
+                        "PDF %s timed out under reasoning_effort=%s; retrying once with 'low'.",
+                        ctx.rel_path,
+                        used_eff,
+                    )
+                    retry_body = {**req_body, "reasoning_effort": "low"}
+                    data, raw_content, finish_reason = _invoke(retry_body)
+                    used_eff = "low"
+                    used_reason = f"{used_reason}+timeout_low_fallback"
+                else:
+                    raise
+
+            # Try initial parse; on empty content or length-truncated JSON, retry once cleanly.
+            parse_err: Exception | None = None
+            if not _is_empty_content(raw_content):
+                try:
+                    return (
+                        _parse_structured_understanding(raw_content),
+                        data,
+                        used_eff,
+                        used_reason,
+                    )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    parse_err = exc
+
+            needs_retry = _is_empty_content(raw_content) or (
+                parse_err is not None and finish_reason == "length"
+            )
+            if needs_retry:
+                if (
+                    is_pdf
+                    and cfg.pdf_fallback_to_low_on_truncation
+                    and used_eff in {"high", "xhigh"}
+                ):
+                    logger.warning(
+                        "PDF %s truncated under reasoning_effort=%s (finish_reason=%r); "
+                        "retrying once with reasoning_effort='low'.",
+                        ctx.rel_path,
+                        used_eff,
+                        finish_reason,
+                    )
+                    fallback_body = {**req_body, "reasoning_effort": "low"}
+                    data, raw_content, finish_reason = _invoke(fallback_body)
+                    used_eff = "low"
+                    used_reason = f"{used_reason}+low_fallback"
+                elif finish_reason == "length" or _is_empty_content(raw_content):
+                    bumped_tokens = min(max(int(req_body["max_tokens"]) * 2, 12288), 24576)
+                    logger.warning(
+                        "Object %s truncated/empty (finish_reason=%r, max_tokens=%d); "
+                        "retrying once with max_tokens=%d.",
+                        ctx.rel_path,
+                        finish_reason,
+                        req_body["max_tokens"],
+                        bumped_tokens,
+                    )
+                    concise_content = [
+                        *user_content,
+                        {
+                            "type": "text",
+                            "text": (
+                                "IMPORTANT: Keep reasoning brief and extracted_key_text concise "
+                                "so the complete valid JSON object finishes well within the "
+                                "token budget."
+                            ),
+                        },
+                    ]
+                    retry_body = _build_request_body(
+                        concise_content, effort=used_eff, max_tokens=bumped_tokens
+                    )
+                    data, raw_content, finish_reason = _invoke(retry_body)
+                    used_reason = f"{used_reason}+token_bump_retry"
+
+            if _is_empty_content(raw_content):
+                usage = data.get("usage")
+                comp_toks = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                details = (
+                    usage.get("completion_tokens_details")
+                    if isinstance(usage, dict)
+                    and isinstance(usage.get("completion_tokens_details"), dict)
+                    else {}
+                )
+                reason_toks = details.get("reasoning_tokens")
+                raise ValueError(
+                    f"VLM returned empty content (finish_reason={finish_reason!r}, "
+                    f"completion_tokens={comp_toks}, reasoning_tokens={reason_toks}); "
+                    "increase qwen4.max_tokens / pdf_max_tokens or lower reasoning_effort"
+                )
+            return _parse_structured_understanding(raw_content), data, used_eff, used_reason
+
+        def _run_chunked_pdf(
+            src_pdf: Path,
+            *,
+            max_pages: int,
+            max_bytes: int,
+            reason_suffix: str = "",
+            allow_shrink_retry: bool = True,
+        ) -> ExtractionResult | None:
+            with tempfile.TemporaryDirectory(prefix="amberindex_pdf_") as tmp_dir:
+                chunks = split_pdf_into_chunks(
+                    src_pdf,
+                    Path(tmp_dir),
+                    max_pages_per_chunk=max_pages,
+                    max_chunk_bytes=max_bytes,
+                )
+                if len(chunks) <= 1:
+                    return None
+
+                total_pages = chunks[0].total_pages
+                truncated_chunks = False
+                if len(chunks) > cfg.pdf_max_chunks:
+                    chunks = [*chunks[: cfg.pdf_max_chunks - 1], chunks[-1]]
+                    truncated_chunks = True
+
+                # Very large multi-chunk scans (>= 4 chunks) use `low` in auto mode so 40-104p
+                # books finish reliably without multi-chunk reasoning blowups.
+                chunk_effort = target_effort
+                chunk_base_reason = f"{effort_reason}:chunked_{len(chunks)}{reason_suffix}"
+                if cfg.pdf_reasoning_effort == "auto" and len(chunks) >= 4:
+                    chunk_effort = "low"
+                    chunk_base_reason = (
+                        f"chunked_large_pdf:{total_pages}p_{len(chunks)}chunks{reason_suffix}"
+                    )
+
+                pdf_stem = Path(ctx.rel_path).stem or ctx.sha256[:12]
+                chunk_results: list[tuple[PdfChunk, Qwen4UnderstandingSchema]] = []
+                sum_prompt = 0
+                sum_completion = 0
+                sum_total = 0
+                last_model_id = target_model
+                efforts_used: set[str] = set()
+
+                for chunk in chunks:
+                    chunk_note = (
+                        f"PDF chunk {chunk.chunk_index}/{chunk.total_chunks}: "
+                        f"pages {chunk.start_page}-{chunk.end_page} of {chunk.total_pages}. "
+                        f"Start extracted_markdown page headings at `## Page {chunk.start_page}`."
+                    )
+                    chunk_content: list[dict[str, Any]] = [
+                        {"type": "text", "text": f"{meta_prompt}\n\n{chunk_note}"},
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": (
+                                    f"{pdf_stem}_p{chunk.start_page}-p{chunk.end_page}.pdf"
+                                ),
+                                "file_data": _encode_pdf_data_uri(chunk.path),
+                            },
+                        },
+                    ]
+                    try:
+                        validated, data, c_eff, _ = _invoke_with_resilience(
+                            chunk_content,
+                            effort=chunk_effort,
+                            reason=chunk_base_reason,
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if (
+                            exc.response.status_code == 400
+                            and allow_shrink_retry
+                            and (max_pages > 2 or max_bytes > 3 * 1024 * 1024)
+                        ):
+                            next_pages = max(2, max_pages // 2)
+                            next_bytes = max(2 * 1024 * 1024, max_bytes // 2)
+                            logger.warning(
+                                "PDF chunk %s (p%d-p%d) got HTTP 400; shrinking chunks to "
+                                "<=%dp / <=%dB.",
+                                ctx.rel_path,
+                                chunk.start_page,
+                                chunk.end_page,
+                                next_pages,
+                                next_bytes,
+                            )
+                            return _run_chunked_pdf(
+                                src_pdf,
+                                max_pages=next_pages,
+                                max_bytes=next_bytes,
+                                reason_suffix=f"{reason_suffix}+shrink400",
+                                allow_shrink_retry=False,
+                            )
+                        raise
+
+                    chunk_results.append((chunk, validated))
+                    if c_eff:
+                        efforts_used.add(c_eff)
+                    last_model_id = str(data.get("model") or last_model_id)
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        sum_prompt += int(usage.get("prompt_tokens") or 0)
+                        sum_completion += int(usage.get("completion_tokens") or 0)
+                        sum_total += int(usage.get("total_tokens") or 0)
+
+                merged_raw = _merge_chunk_understandings(
+                    chunk_results,
+                    total_pages=total_pages,
+                    truncated_chunks=truncated_chunks,
+                )
+                guarded_payload = apply_output_guardrails(merged_raw, audit=guardrail_audit)
+                guarded_payload["guardrail"] = guardrail_audit.to_dict()
+
+                effective_effort: str | None = (
+                    next(iter(efforts_used))
+                    if len(efforts_used) == 1
+                    else ("mixed" if efforts_used else chunk_effort)
+                )
+                return ExtractionResult(
+                    payload=guarded_payload,
+                    model_id=last_model_id,
+                    prompt_hash=prompt_hash,
+                    token_usage={
+                        "prompt_tokens": sum_prompt,
+                        "completion_tokens": sum_completion,
+                        "total_tokens": sum_total,
+                        "reasoning_effort": effective_effort,
+                        "reasoning_reason": chunk_base_reason,
+                        "pdf_chunks": len(chunk_results),
+                        "pdf_pages": total_pages,
+                        "truncated_chunks": truncated_chunks,
+                    },
+                )
+
+        # Proactive chunking for large or many-page online PDFs
+        tika_pages = _tika_page_count(ctx) if is_pdf else None
+        needs_chunking = (
+            use_native_pdf
+            and ctx.source_path is not None
+            and cfg.pdf_chunking_enabled
+            and can_chunk_pdf()
+            and (
+                ctx.size_bytes > cfg.pdf_chunk_max_bytes
+                or (tika_pages is not None and tika_pages > cfg.pdf_chunk_max_pages)
+            )
+        )
+        if needs_chunking and ctx.source_path is not None:
+            chunked_res = _run_chunked_pdf(
+                ctx.source_path,
+                max_pages=cfg.pdf_chunk_max_pages,
+                max_bytes=cfg.pdf_chunk_max_bytes,
+            )
+            if chunked_res is not None:
+                return chunked_res
+
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": meta_prompt}]
         # Attach original online PDF directly when permitted, or fall back to lightweight proxy
         if use_native_pdf and ctx.source_path is not None:
             pdf_name = Path(ctx.rel_path).name or f"{ctx.sha256[:12]}.pdf"
@@ -486,102 +920,55 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                     }
                 )
 
-        target_model = (cfg.pdf_vlm_model or cfg.vlm_model) if is_pdf else cfg.vlm_model
-        target_base_url = (cfg.pdf_base_url or cfg.base_url) if is_pdf else cfg.base_url
-        target_api_key = (cfg.pdf_api_key or cfg.api_key) if is_pdf else cfg.api_key
-        target_max_tokens = cfg.pdf_max_tokens if is_pdf else cfg.max_tokens
-        target_timeout = cfg.pdf_timeout_seconds if is_pdf else cfg.timeout_seconds
-        if is_pdf:
-            target_effort, effort_reason = select_pdf_reasoning_effort(ctx, cfg)
-        else:
-            target_effort, effort_reason = cfg.reasoning_effort, "configured"
-        sys_prompt = QWEN4_PDF_SYSTEM_PROMPT if is_pdf else QWEN4_SYSTEM_PROMPT
-        prompt_hash = PDF_PROMPT_HASH if is_pdf else PROMPT_HASH
-
-        # Zero-tool sandbox: NEVER pass `tools` or function definitions to archival VLM calls.
-        body: dict[str, Any] = {
-            "model": target_model,
-            "max_tokens": target_max_tokens,
-            "temperature": 0.1,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        }
-        if is_pdf:
-            body["response_format"] = {"type": "json_object"}
-        else:
-            body["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "amberindex_understanding",
-                    "strict": True,
-                    "schema": Qwen4UnderstandingSchema.model_json_schema(),
-                },
-            }
-        if target_effort is not None:
-            # OpenAI Chat Completions standard field (honored by Splash, vLLM, OpenAI, Glimmer 1.5)
-            body["reasoning_effort"] = target_effort
-
-        url = target_base_url.rstrip("/") + "/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {target_api_key}",
-            "Content-Type": "application/json",
-        }
-
-        client = self._get_client(cfg, for_pdf=is_pdf)
-
-        def _invoke(req_body: dict[str, Any]) -> tuple[dict[str, Any], Any, str | None]:
-            resp = client.post(
-                url,
-                json=req_body,
-                headers=headers,
-                timeout=target_timeout,
+        try:
+            validated, data, used_effort, used_reason = _invoke_with_resilience(
+                user_content,
+                effort=target_effort,
+                reason=effort_reason,
             )
-            resp.raise_for_status()
-            parsed = resp.json()
-            ch = parsed["choices"][0]
-            return parsed, ch["message"].get("content"), ch.get("finish_reason")
-
-        data, raw_content, finish_reason = _invoke(body)
-        used_effort = target_effort
-
-        # Resilience fallback: if a `high`/`xhigh` PDF run exhausts reasoning budget with empty
-        # content, retry ONCE with `reasoning_effort='low'` so the PDF never fails permanently.
-        if (
-            (raw_content is None or (isinstance(raw_content, str) and not raw_content.strip()))
-            and is_pdf
-            and cfg.pdf_fallback_to_low_on_truncation
-            and target_effort in {"high", "xhigh"}
-        ):
+        except httpx.HTTPStatusError as exc:
+            if not (use_native_pdf and exc.response.status_code == 400):
+                raise
+            # Reactive 400 self-healing: try chunking first, then cover proxy fallback.
+            if (
+                ctx.source_path is not None
+                and cfg.pdf_chunking_enabled
+                and can_chunk_pdf()
+            ):
+                logger.warning(
+                    "Whole PDF %s rejected with HTTP 400; retrying via tighter PDF chunks.",
+                    ctx.rel_path,
+                )
+                chunked_res = _run_chunked_pdf(
+                    ctx.source_path,
+                    max_pages=min(cfg.pdf_chunk_max_pages, 6),
+                    max_bytes=min(cfg.pdf_chunk_max_bytes, 4 * 1024 * 1024),
+                    reason_suffix="+400_chunk_fallback",
+                )
+                if chunked_res is not None:
+                    return chunked_res
+            proxy_path = self._select_visual_proxy(ctx)
+            if proxy_path is None:
+                raise
             logger.warning(
-                "PDF %s truncated under reasoning_effort=%s (finish_reason=%r); "
-                "retrying once with reasoning_effort='low'.",
+                "PDF %s rejected with HTTP 400 and cannot be chunked further; "
+                "falling back to lightweight visual proxy.",
                 ctx.rel_path,
-                target_effort,
-                finish_reason,
             )
-            fallback_body = {**body, "reasoning_effort": "low"}
-            data, raw_content, finish_reason = _invoke(fallback_body)
-            used_effort = "low"
-            effort_reason = f"{effort_reason}+low_fallback"
+            proxy_content: list[dict[str, Any]] = [
+                {"type": "text", "text": meta_prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": _encode_proxy_data_uri(proxy_path)},
+                },
+            ]
+            validated, data, used_effort, used_reason = _invoke_with_resilience(
+                proxy_content,
+                effort="low",
+                reason=f"{effort_reason}+proxy_400_fallback",
+            )
 
         usage = data.get("usage")
-        if raw_content is None or (isinstance(raw_content, str) and not raw_content.strip()):
-            comp_toks = usage.get("completion_tokens") if isinstance(usage, dict) else None
-            details = (
-                usage.get("completion_tokens_details")
-                if isinstance(usage, dict)
-                and isinstance(usage.get("completion_tokens_details"), dict)
-                else {}
-            )
-            reason_toks = details.get("reasoning_tokens")
-            raise ValueError(
-                f"VLM returned empty content (finish_reason={finish_reason!r}, "
-                f"completion_tokens={comp_toks}, reasoning_tokens={reason_toks}); "
-                "increase qwen4.max_tokens / pdf_max_tokens or lower reasoning_effort"
-            )
-        validated = _parse_structured_understanding(raw_content)
         guarded_payload = apply_output_guardrails(validated.model_dump(), audit=guardrail_audit)
         guarded_payload["guardrail"] = guardrail_audit.to_dict()
 
@@ -591,10 +978,10 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                 "completion_tokens": usage.get("completion_tokens"),
                 "total_tokens": usage.get("total_tokens"),
                 "reasoning_effort": used_effort,
-                "reasoning_reason": effort_reason,
+                "reasoning_reason": used_reason,
             }
             if isinstance(usage, dict)
-            else {"reasoning_effort": used_effort, "reasoning_reason": effort_reason}
+            else {"reasoning_effort": used_effort, "reasoning_reason": used_reason}
         )
 
         return ExtractionResult(

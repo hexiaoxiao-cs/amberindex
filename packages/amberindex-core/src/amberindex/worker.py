@@ -375,7 +375,12 @@ class Worker:
         stop_event: threading.Event | None = None,
     ) -> None:
         """Continuously poll PostgreSQL SKIP LOCKED queue with independent worker threads."""
-        workers = max(1, concurrency if concurrency is not None else self.config.worker.concurrency)
+        workers = max(
+            1,
+            concurrency
+            if concurrency is not None
+            else self.config.worker.concurrency_for_stage(stage),
+        )
         poll_s = self.config.worker.poll_interval_seconds
         logger.info("Starting AmberIndex Stage %d worker (concurrency=%d)...", stage, workers)
 
@@ -425,7 +430,9 @@ def _main() -> None:
     stage: Literal[1, 2] = 1 if args.stage == 1 else 2
     try:
         if args.once:
-            count = worker.drain_stage(stage, concurrency=cfg.worker.concurrency)
+            count = worker.drain_stage(
+                stage, concurrency=cfg.worker.concurrency_for_stage(stage)
+            )
             logger.info("Drained %d Stage %d jobs.", count, stage)
         else:
             worker.run_forever(stage, stop_event=stop_event)

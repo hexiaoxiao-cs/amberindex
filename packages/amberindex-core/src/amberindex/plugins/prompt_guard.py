@@ -231,8 +231,8 @@ def apply_output_guardrails(
 
     for text_field, max_len in (
         ("summary", 1200),
-        ("extracted_key_text", 12_000),
-        ("extracted_markdown", 60_000),
+        ("extracted_key_text", 16_000),
+        ("extracted_markdown", 200_000),
     ):
         raw_val = out.get(text_field)
         if not isinstance(raw_val, str):

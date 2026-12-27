@@ -169,7 +169,7 @@ class Qwen4Config(BaseModel):
     embedding_model: str = "qwen4-embed-local"
     embedding_dimensions: int = Field(default=1536, ge=1)
     timeout_seconds: float = Field(default=120.0, gt=0)
-    max_tokens: int = Field(default=4096, ge=1)
+    max_tokens: int = Field(default=8192, ge=1)
     locality: EndpointLocality = "local"
     allow_non_private_endpoints: bool = False
     # Optional pinned CA/self-signed TLS cert file for LAN HTTPS inference servers
@@ -190,8 +190,14 @@ class Qwen4Config(BaseModel):
     pdf_auto_high_min_pages: int = Field(default=2, ge=1)
     pdf_auto_high_min_scan_bytes: int = Field(default=400 * 1024, ge=1024)
     pdf_auto_digital_text_chars: int = Field(default=500, ge=0)
-    # Automatically retry once with `low` effort if a `high` PDF call truncates with empty content
+    # Automatic chunking for multi-page or oversized PDFs (prevents VLM page/payload limits)
+    pdf_chunking_enabled: bool = True
+    pdf_chunk_max_pages: int = Field(default=10, ge=1, le=64)
+    pdf_chunk_max_bytes: int = Field(default=8 * 1024 * 1024, ge=256 * 1024)
+    pdf_max_chunks: int = Field(default=20, ge=1, le=100)
+    # Automatically retry once with `low` effort on truncation or timeout under `high`
     pdf_fallback_to_low_on_truncation: bool = True
+    pdf_fallback_to_low_on_timeout: bool = True
     # Optional dedicated PDF model/endpoint (e.g., Glimmer 1.5, dots.ocr, olmOCR)
     pdf_base_url: str | None = None
     pdf_api_key: str | None = None
@@ -307,8 +313,15 @@ class WorkerConfig(BaseModel):
     scanner_hash_workers: int = Field(default=4, ge=1, le=32)
     # Bounded worker concurrency for I/O-bound Stage 1/2 extraction plugins
     concurrency: int = Field(default=4, ge=1, le=32)
+    # Optional per-stage concurrency overrides (e.g. keep Stage 1 = 4, Stage 2 single-GPU = 1)
+    concurrency_stage1: int | None = Field(default=None, ge=1, le=32)
+    concurrency_stage2: int | None = Field(default=None, ge=1, le=32)
     # Projector batch size sent in one Meilisearch `add_documents` call
     projector_batch_size: int = Field(default=250, ge=1, le=5000)
+
+    def concurrency_for_stage(self, stage: Literal[1, 2]) -> int:
+        override = self.concurrency_stage1 if stage == 1 else self.concurrency_stage2
+        return override if override is not None else self.concurrency
 
 
 class PresidioConfig(BaseModel):
