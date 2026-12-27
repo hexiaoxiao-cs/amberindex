@@ -191,6 +191,7 @@ def select_stage1_plugins_for_object(
     *,
     privacy_tier: PrivacyTier,
     size_bytes: int,
+    mime_type: str | None = None,
     stage1_plugins: Sequence[str] = DEFAULT_STAGE1_PLUGINS,
     allow_sensitive_on_local: bool = False,
     tika_locality: str = "local",
@@ -198,7 +199,9 @@ def select_stage1_plugins_for_object(
     registry: PluginRegistry | None = None,
     config: AmberindexConfig | None = None,
 ) -> list[str]:
-    """Return allowed Stage 1 plugin names for an object under locality & size guards."""
+    """Return allowed Stage 1 plugin names for an object under locality, MIME & size guards."""
+    from amberindex.plugins.base import mime_matches
+
     if privacy_tier == PrivacyTier.TIER0_BLACKLIST and not allow_sensitive_on_local:
         return []
     rt0 = (
@@ -209,6 +212,17 @@ def select_stage1_plugins_for_object(
     max_tika_bytes = policy.config.tier2_ai_allowlist.max_file_size_mb_for_tika * 1024 * 1024
     allowed: list[str] = []
     for plugin_name in stage1_plugins:
+        if registry is not None:
+            try:
+                plugin = registry.get(plugin_name)
+            except KeyError:
+                plugin = None
+            if (
+                plugin is not None
+                and mime_type
+                and not mime_matches(mime_type, plugin.mime_prefixes)
+            ):
+                continue
         if registry is not None and config is not None:
             ep_loc = registry.plugin_locality(plugin_name, config)
         elif plugin_name == "tika":
@@ -468,6 +482,7 @@ class Scanner:
                     self.policy,
                     privacy_tier=upsert_res.effective_tier,
                     size_bytes=int(st.st_size),
+                    mime_type=mime_type,
                     stage1_plugins=self.stage1_plugins,
                     allow_sensitive_on_local=self.allow_sensitive_on_local,
                     tika_locality=self.tika_locality,

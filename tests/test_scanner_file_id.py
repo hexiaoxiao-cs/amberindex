@@ -309,3 +309,30 @@ def test_scanner_detects_camera_raw_and_modern_image_mimes() -> None:
     assert _detect_mime_from_name_and_head("shot.dng", b"") == "image/x-adobe-dng"
     assert _detect_mime_from_name_and_head("photo.HEIC", b"") == "image/heic"
     assert _detect_mime_from_name_and_head("photo.avif", b"") == "image/avif"
+
+
+def test_select_stage1_plugins_skips_unsupported_mime_prefixes(policy) -> None:
+    """Scanner must not flood Stage 1 job queue for unsupported MIME types like .nii.gz."""
+    from amberindex.plugins import build_default_registry
+    from amberindex.scanner import select_stage1_plugins_for_object
+
+    reg = build_default_registry(discover_entry_points=False)
+    gzip_plugins = select_stage1_plugins_for_object(
+        policy,
+        privacy_tier=PrivacyTier.TIER1_METADATA_ONLY,
+        size_bytes=1024,
+        mime_type="application/gzip",
+        registry=reg,
+    )
+    assert gzip_plugins == []
+
+    jpeg_plugins = select_stage1_plugins_for_object(
+        policy,
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+        size_bytes=1024,
+        mime_type="image/jpeg",
+        registry=reg,
+    )
+    assert "exiftool" in jpeg_plugins
+    assert "proxy" in jpeg_plugins
+    assert "tika" not in jpeg_plugins
