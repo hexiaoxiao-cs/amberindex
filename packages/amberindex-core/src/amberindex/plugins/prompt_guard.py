@@ -116,7 +116,11 @@ class GuardrailAudit:
     stripped_invisible_chars: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        risk = "elevated" if (self.input_signals or self.output_flags) else "low"
+        # Pure length capping on legitimately long documents is informational, not a security alert.
+        security_flags = [
+            f for f in self.output_flags if not f.startswith("truncated_oversized:")
+        ]
+        risk = "elevated" if (self.input_signals or security_flags) else "low"
         return {
             "risk": risk,
             "input_signals": sorted(set(self.input_signals)),

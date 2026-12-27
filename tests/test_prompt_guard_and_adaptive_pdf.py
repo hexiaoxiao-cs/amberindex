@@ -519,3 +519,149 @@ def test_pdf_timeout_and_image_truncation_and_400_proxy_fallbacks(
     assert res_400.payload["summary"] == "Fallback via cover proxy."
     assert res_400.token_usage is not None
     assert "proxy_400_fallback" in res_400.token_usage["reasoning_reason"]
+
+
+def test_oversized_markdown_truncation_keeps_guardrail_risk_low() -> None:
+    audit = GuardrailAudit()
+    out = apply_output_guardrails(
+        {"summary": "Long manual", "extracted_markdown": "x" * 210_000},
+        audit=audit,
+    )
+    assert len(out["extracted_markdown"]) == 200_000
+    d = audit.to_dict()
+    assert "truncated_oversized:extracted_markdown" in d["output_flags"]
+    assert d["risk"] == "low"
+
+
+def test_anti_loop_retry_and_per_chunk_subsplit_preserve_prior_chunks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from amberindex.plugins import qwen4_plugin
+    from amberindex.plugins.pdf_chunker import PdfChunk
+
+    cfg = AmberindexConfig()
+    cfg.paths.ltfs_mountpoint = tmp_path / "ltfs"
+    cfg.qwen4.base_url = "http://127.0.0.1:8000/v1"
+    cfg.qwen4.pdf_chunk_max_pages = 4
+    policy = PrivacyPolicy(PolicyConfig())
+
+    src_pdf = tmp_path / "dense_6p.pdf"
+    src_pdf.write_bytes(b"%PDF-1.7 dense")
+
+    def _fake_split(src: Path, work_dir: Path, **kwargs) -> list[PdfChunk]:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        max_p = kwargs.get("max_pages_per_chunk", 4)
+        if src == src_pdf:
+            p1 = work_dir / "c1.pdf"
+            p2 = work_dir / "c2.pdf"
+            p1.write_bytes(b"CHUNK1")
+            p2.write_bytes(b"CHUNK2_LOOP")
+            return [
+                PdfChunk(1, 2, 1, 4, 6, p1, 6),
+                PdfChunk(2, 2, 5, 6, 6, p2, 11),
+            ]
+        # Sub-split of CHUNK2_LOOP (2 pages -> two 1-page slices)
+        assert max_p == 1
+        s1 = work_dir / "sub1.pdf"
+        s2 = work_dir / "sub2.pdf"
+        s1.write_bytes(b"PAGE5_OK")
+        s2.write_bytes(b"PAGE6_STUCK")
+        return [
+            PdfChunk(1, 2, 1, 1, 2, s1, 8),
+            PdfChunk(2, 2, 2, 2, 2, s2, 11),
+        ]
+
+    monkeypatch.setattr(qwen4_plugin, "can_chunk_pdf", lambda: True)
+    monkeypatch.setattr(qwen4_plugin, "split_pdf_into_chunks", _fake_split)
+
+    seen_anti_loop_params: list[tuple[float, float | None]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_parts = body["messages"][1]["content"]
+        fname = user_parts[1]["file"]["filename"]
+        temp = body.get("temperature")
+        pp = body.get("presence_penalty")
+        if pp is not None:
+            seen_anti_loop_params.append((temp, pp))
+
+        if "p1-p4" in fname:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen4",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "doc_type": "receipt",
+                                        "summary": "Bank statement pages 1-6.",
+                                        "extracted_markdown": "## Page 1\nStatement start",
+                                    }
+                                )
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                },
+            )
+        if "p5-p5" in fname:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen4",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "doc_type": "receipt",
+                                        "summary": "Page 5 summary.",
+                                        "extracted_markdown": "## Page 5\nRecovered page 5",
+                                    }
+                                )
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+                },
+            )
+        # Both p5-p6 (2-page chunk) and p6-p6 (1-page stuck slice) loop in reasoning
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen4",
+                "choices": [{"finish_reason": "length", "message": {"content": None}}],
+                "usage": {
+                    "completion_tokens": 24576,
+                    "completion_tokens_details": {"reasoning_tokens": 24576},
+                },
+            },
+        )
+
+    ctx = ExtractionContext(
+        sha256="3" * 64,
+        rel_path="scanner/dense_6p.pdf",
+        mime_type="application/pdf",
+        size_bytes=2_000_000,
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+        artifacts_root=tmp_path,
+        config=cfg,
+        policy=policy,
+        source_path=src_pdf,
+        existing_enrichments={"tika": {"page_count": "6", "text_length": 0}},
+    )
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    res = Qwen4UnderstandPlugin(http_client=client).run(ctx)
+
+    # Anti-loop retry parameters were applied
+    assert any(t == 0.45 and p == 0.6 for t, p in seen_anti_loop_params)
+    # Chunk 1 (p1-p4) AND rescued sub-chunk (p5) were preserved; only p6 was marked skipped
+    assert "## Page 1" in res.payload["extracted_markdown"]
+    assert "Recovered page 5" in res.payload["extracted_markdown"]
+    assert "Extraction skipped" in res.payload["extracted_markdown"]
+    assert res.token_usage is not None
+    assert res.token_usage["skipped_ranges"] == ["p6"]

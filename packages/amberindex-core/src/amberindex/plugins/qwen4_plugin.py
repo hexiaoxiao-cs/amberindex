@@ -594,17 +594,21 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
             *,
             effort: str | None,
             max_tokens: int,
+            temperature: float = 0.1,
+            presence_penalty: float | None = None,
         ) -> dict[str, Any]:
             # Zero-tool sandbox: NEVER pass `tools` or function definitions to archival VLM calls.
             req: dict[str, Any] = {
                 "model": target_model,
                 "max_tokens": max_tokens,
-                "temperature": 0.1,
+                "temperature": temperature,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_content},
                 ],
             }
+            if presence_penalty is not None:
+                req["presence_penalty"] = presence_penalty
             if is_pdf:
                 req["response_format"] = {"type": "json_object"}
             else:
@@ -685,6 +689,17 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                 parse_err is not None and finish_reason == "length"
             )
             if needs_retry:
+                anti_loop_content = [
+                    *user_content,
+                    {
+                        "type": "text",
+                        "text": (
+                            "IMPORTANT: Keep internal reasoning very brief (do NOT repeat "
+                            "yourself or loop) and output the complete valid JSON object "
+                            "directly within the token budget."
+                        ),
+                    },
+                ]
                 if (
                     is_pdf
                     and cfg.pdf_fallback_to_low_on_truncation
@@ -692,12 +707,18 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                 ):
                     logger.warning(
                         "PDF %s truncated under reasoning_effort=%s (finish_reason=%r); "
-                        "retrying once with reasoning_effort='low'.",
+                        "retrying once with reasoning_effort='low' + anti-loop decoding.",
                         ctx.rel_path,
                         used_eff,
                         finish_reason,
                     )
-                    fallback_body = {**req_body, "reasoning_effort": "low"}
+                    fallback_body = _build_request_body(
+                        anti_loop_content,
+                        effort="low",
+                        max_tokens=int(req_body["max_tokens"]),
+                        temperature=0.45,
+                        presence_penalty=0.6,
+                    )
                     data, raw_content, finish_reason = _invoke(fallback_body)
                     used_eff = "low"
                     used_reason = f"{used_reason}+low_fallback"
@@ -705,25 +726,18 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                     bumped_tokens = min(max(int(req_body["max_tokens"]) * 2, 12288), 24576)
                     logger.warning(
                         "Object %s truncated/empty (finish_reason=%r, max_tokens=%d); "
-                        "retrying once with max_tokens=%d.",
+                        "retrying once with max_tokens=%d + anti-loop decoding.",
                         ctx.rel_path,
                         finish_reason,
                         req_body["max_tokens"],
                         bumped_tokens,
                     )
-                    concise_content = [
-                        *user_content,
-                        {
-                            "type": "text",
-                            "text": (
-                                "IMPORTANT: Keep reasoning brief and extracted_key_text concise "
-                                "so the complete valid JSON object finishes well within the "
-                                "token budget."
-                            ),
-                        },
-                    ]
                     retry_body = _build_request_body(
-                        concise_content, effort=used_eff, max_tokens=bumped_tokens
+                        anti_loop_content,
+                        effort=used_eff,
+                        max_tokens=bumped_tokens,
+                        temperature=0.45,
+                        presence_penalty=0.6,
                     )
                     data, raw_content, finish_reason = _invoke(retry_body)
                     used_reason = f"{used_reason}+token_bump_retry"
@@ -781,13 +795,19 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
 
                 pdf_stem = Path(ctx.rel_path).stem or ctx.sha256[:12]
                 chunk_results: list[tuple[PdfChunk, Qwen4UnderstandingSchema]] = []
+                skipped_ranges: list[str] = []
+                succeeded_chunks = 0
+                last_chunk_err: Exception | None = None
                 sum_prompt = 0
                 sum_completion = 0
                 sum_total = 0
                 last_model_id = target_model
                 efforts_used: set[str] = set()
+                subsplit_counter = 0
 
-                for chunk in chunks:
+                def _process_chunk(chunk: PdfChunk, *, depth: int = 0) -> None:
+                    nonlocal succeeded_chunks, last_chunk_err, sum_prompt, sum_completion
+                    nonlocal sum_total, last_model_id, subsplit_counter
                     chunk_note = (
                         f"PDF chunk {chunk.chunk_index}/{chunk.total_chunks}: "
                         f"pages {chunk.start_page}-{chunk.end_page} of {chunk.total_pages}. "
@@ -811,6 +831,88 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                             effort=chunk_effort,
                             reason=chunk_base_reason,
                         )
+                    except (ValueError, json.JSONDecodeError, httpx.ReadTimeout) as exc:
+                        last_chunk_err = exc
+                        span = chunk.end_page - chunk.start_page + 1
+                        if span > 1 and depth < 3 and can_chunk_pdf():
+                            half_pages = max(1, span // 2)
+                            subsplit_counter += 1
+                            sub_dir = Path(tmp_dir) / f"subsplit_{subsplit_counter}"
+                            logger.warning(
+                                "PDF chunk %s (p%d-p%d) failed (%s); sub-splitting into <=%dp "
+                                "slices without discarding prior chunks.",
+                                ctx.rel_path,
+                                chunk.start_page,
+                                chunk.end_page,
+                                type(exc).__name__,
+                                half_pages,
+                            )
+                            sub_chunks = split_pdf_into_chunks(
+                                chunk.path,
+                                sub_dir,
+                                max_pages_per_chunk=half_pages,
+                                max_chunk_bytes=max_bytes,
+                            )
+                            if len(sub_chunks) > 1:
+                                for sub in sub_chunks:
+                                    remapped = PdfChunk(
+                                        chunk_index=chunk.chunk_index,
+                                        total_chunks=chunk.total_chunks,
+                                        start_page=chunk.start_page + sub.start_page - 1,
+                                        end_page=chunk.start_page + sub.end_page - 1,
+                                        total_pages=total_pages,
+                                        path=sub.path,
+                                        size_bytes=sub.size_bytes,
+                                    )
+                                    _process_chunk(remapped, depth=depth + 1)
+                                return
+                        rng_label = (
+                            f"p{chunk.start_page}"
+                            if chunk.start_page == chunk.end_page
+                            else f"p{chunk.start_page}-p{chunk.end_page}"
+                        )
+                        logger.warning(
+                            "Skipping stuck PDF slice %s (%s) after retries (%s); "
+                            "preserving all other extracted sections.",
+                            ctx.rel_path,
+                            rng_label,
+                            exc,
+                        )
+                        skipped_ranges.append(rng_label)
+                        hdr = (
+                            f"## Page {chunk.start_page}"
+                            if chunk.start_page == chunk.end_page
+                            else f"## Pages {chunk.start_page}-{chunk.end_page}"
+                        )
+                        chunk_results.append(
+                            (
+                                chunk,
+                                Qwen4UnderstandingSchema(
+                                    doc_type="other",
+                                    summary="",
+                                    extracted_markdown=(
+                                        f"{hdr}\n\n> *[Extraction skipped: model exhausted "
+                                        "reasoning budget on this section]*"
+                                    ),
+                                ),
+                            )
+                        )
+                        return
+
+                    succeeded_chunks += 1
+                    chunk_results.append((chunk, validated))
+                    if c_eff:
+                        efforts_used.add(c_eff)
+                    last_model_id = str(data.get("model") or last_model_id)
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        sum_prompt += int(usage.get("prompt_tokens") or 0)
+                        sum_completion += int(usage.get("completion_tokens") or 0)
+                        sum_total += int(usage.get("total_tokens") or 0)
+
+                for chunk in chunks:
+                    try:
+                        _process_chunk(chunk)
                     except httpx.HTTPStatusError as exc:
                         if (
                             exc.response.status_code == 400
@@ -837,15 +939,10 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                             )
                         raise
 
-                    chunk_results.append((chunk, validated))
-                    if c_eff:
-                        efforts_used.add(c_eff)
-                    last_model_id = str(data.get("model") or last_model_id)
-                    usage = data.get("usage")
-                    if isinstance(usage, dict):
-                        sum_prompt += int(usage.get("prompt_tokens") or 0)
-                        sum_completion += int(usage.get("completion_tokens") or 0)
-                        sum_total += int(usage.get("total_tokens") or 0)
+                if succeeded_chunks == 0:
+                    if last_chunk_err is not None:
+                        raise last_chunk_err
+                    raise ValueError(f"No chunks succeeded for PDF {ctx.rel_path}")
 
                 merged_raw = _merge_chunk_understandings(
                     chunk_results,
@@ -860,20 +957,23 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                     if len(efforts_used) == 1
                     else ("mixed" if efforts_used else chunk_effort)
                 )
+                chunk_token_usage: dict[str, Any] = {
+                    "prompt_tokens": sum_prompt,
+                    "completion_tokens": sum_completion,
+                    "total_tokens": sum_total,
+                    "reasoning_effort": effective_effort,
+                    "reasoning_reason": chunk_base_reason,
+                    "pdf_chunks": len(chunk_results),
+                    "pdf_pages": total_pages,
+                    "truncated_chunks": truncated_chunks,
+                }
+                if skipped_ranges:
+                    chunk_token_usage["skipped_ranges"] = skipped_ranges
                 return ExtractionResult(
                     payload=guarded_payload,
                     model_id=last_model_id,
                     prompt_hash=prompt_hash,
-                    token_usage={
-                        "prompt_tokens": sum_prompt,
-                        "completion_tokens": sum_completion,
-                        "total_tokens": sum_total,
-                        "reasoning_effort": effective_effort,
-                        "reasoning_reason": chunk_base_reason,
-                        "pdf_chunks": len(chunk_results),
-                        "pdf_pages": total_pages,
-                        "truncated_chunks": truncated_chunks,
-                    },
+                    token_usage=chunk_token_usage,
                 )
 
         # Proactive chunking for large or many-page online PDFs
@@ -926,6 +1026,29 @@ class Qwen4UnderstandPlugin(_PooledAiHttpMixin):
                 effort=target_effort,
                 reason=effort_reason,
             )
+        except (ValueError, json.JSONDecodeError):
+            # If a whole multi-page PDF still exhausts reasoning tokens after anti-loop retry,
+            # split it into smaller chunks so dense tables cannot stall the entire document.
+            if (
+                use_native_pdf
+                and ctx.source_path is not None
+                and cfg.pdf_chunking_enabled
+                and can_chunk_pdf()
+                and (tika_pages is None or tika_pages > 1)
+            ):
+                logger.warning(
+                    "Whole PDF %s exhausted reasoning/output budget; retrying via smaller chunks.",
+                    ctx.rel_path,
+                )
+                chunked_res = _run_chunked_pdf(
+                    ctx.source_path,
+                    max_pages=min(cfg.pdf_chunk_max_pages, 4),
+                    max_bytes=min(cfg.pdf_chunk_max_bytes, 4 * 1024 * 1024),
+                    reason_suffix="+trunc_chunk_fallback",
+                )
+                if chunked_res is not None:
+                    return chunked_res
+            raise
         except httpx.HTTPStatusError as exc:
             if not (use_native_pdf and exc.response.status_code == 400):
                 raise
