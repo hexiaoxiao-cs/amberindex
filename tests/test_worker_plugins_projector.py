@@ -261,3 +261,61 @@ def test_extraction_context_forbids_ltfs_tape_reads(tmp_path: Path) -> None:
             policy=policy,
             source_path=tape_file,
         )
+
+
+def test_proxy_plugin_supports_heic_and_raw_preview_fallback(tmp_path: Path, monkeypatch) -> None:
+    """ProxyPlugin decodes HEIC via pillow-heif and falls back to exiftool RAW preview."""
+    import io
+
+    from PIL import Image
+
+    from amberindex.plugins.proxy_plugin import _HEIF_ENABLED, ProxyPlugin
+
+    assert _HEIF_ENABLED is True
+
+    cfg = _make_config(tmp_path)
+    policy = load_policy(POLICY_PATH)
+    cfg.paths.nas_hot_root.mkdir(parents=True, exist_ok=True)
+    cfg.paths.artifacts_root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Real HEIC round-trip via pillow-heif
+    heic_file = cfg.paths.nas_hot_root / "photo.heic"
+    Image.new("RGB", (1400, 900), color=(40, 120, 200)).save(heic_file, format="HEIF")
+    ctx_heic = ExtractionContext(
+        sha256="b" * 64,
+        rel_path="photo/photo.heic",
+        mime_type="image/heic",
+        size_bytes=heic_file.stat().st_size,
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+        artifacts_root=cfg.paths.artifacts_root,
+        config=cfg,
+        policy=policy,
+        source_path=heic_file,
+    )
+    res_heic = ProxyPlugin().run(ctx_heic)
+    assert not res_heic.skipped
+    assert {a.artifact_type for a in res_heic.artifacts} == {"vlm_proxy_1024", "thumb_webp"}
+
+    # 2. Unidentified camera RAW falls back cleanly to embedded JPEG preview bytes
+    raw_file = cfg.paths.nas_hot_root / "shot.arw"
+    raw_file.write_bytes(b"NOT_A_STANDARD_PILLOW_IMAGE")
+    preview_buf = io.BytesIO()
+    Image.new("RGB", (800, 600), color=(200, 80, 40)).save(preview_buf, format="JPEG")
+    preview_bytes = preview_buf.getvalue()
+
+    plugin = ProxyPlugin()
+    monkeypatch.setattr(plugin, "_extract_embedded_preview_bytes", lambda _p: preview_bytes)
+    ctx_raw = ExtractionContext(
+        sha256="c" * 64,
+        rel_path="photo/shot.arw",
+        mime_type="image/x-sony-arw",
+        size_bytes=raw_file.stat().st_size,
+        privacy_tier=PrivacyTier.TIER2_AI_ALLOWED,
+        artifacts_root=cfg.paths.artifacts_root,
+        config=cfg,
+        policy=policy,
+        source_path=raw_file,
+    )
+    res_raw = plugin.run(ctx_raw)
+    assert not res_raw.skipped
+    assert {a.artifact_type for a in res_raw.artifacts} == {"vlm_proxy_1024", "thumb_webp"}

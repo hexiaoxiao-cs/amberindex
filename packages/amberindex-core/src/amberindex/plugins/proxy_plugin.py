@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    _HEIF_ENABLED = True
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    _HEIF_ENABLED = False
 
 from amberindex.config import AmberindexConfig, EndpointLocality
 from amberindex.plugins.base import (
@@ -21,6 +31,7 @@ from amberindex.plugins.base import (
 from amberindex.policy import PrivacyTier
 from amberindex.storage_guard import assert_not_readonly_storage
 
+logger = logging.getLogger(__name__)
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
@@ -63,36 +74,69 @@ class ProxyPlugin:
         self._ffprobe = ffprobe_bin
         self._pdftoppm = pdftoppm_bin
 
-    def _generate_image_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
-        assert ctx.source_path is not None
+    def _extract_embedded_preview_bytes(self, source_path: Path) -> bytes | None:
+        """Fallback for camera RAWs (.arw/.cr2/.dng/.nef): extract embedded JPEG via exiftool."""
+        exiftool_bin = shutil.which("exiftool")
+        if not exiftool_bin:
+            return None
+        for tag in ("-PreviewImage", "-JpgFromRaw", "-ThumbnailImage"):
+            try:
+                proc = subprocess.run(
+                    [exiftool_bin, "-b", tag, str(source_path)],
+                    check=False,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if proc.returncode == 0 and len(proc.stdout) >= 1024:
+                    return proc.stdout
+            except Exception:
+                continue
+        return None
+
+    def _save_image_proxies(self, img: Image.Image, ctx: ExtractionContext) -> list[ArtifactOutput]:
         out_dir = ctx.artifacts_root / ctx.sha256[:2] / ctx.sha256
         out_dir.mkdir(parents=True, exist_ok=True)
+        normalized = ImageOps.exif_transpose(img)
+        if normalized.mode not in ("RGB", "RGBA"):
+            normalized = normalized.convert("RGB")
 
         outputs: list[ArtifactOutput] = []
-        with Image.open(ctx.source_path) as img:
-            normalized = ImageOps.exif_transpose(img)
-            if normalized.mode not in ("RGB", "RGBA"):
-                normalized = normalized.convert("RGB")
-
-            # Cascade in-place from 1024px -> 320px (`exif_transpose` returns a new image object)
-            work_img = normalized
-            for artifact_type, max_dim, quality in (
-                ("vlm_proxy_1024", 1024, 82),
-                ("thumb_webp", 320, 75),
-            ):
-                work_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-                fname = f"{artifact_type}.webp"
-                dest = out_dir / fname
-                work_img.save(dest, format="WEBP", quality=quality, method=4)
-                outputs.append(
-                    ArtifactOutput(
-                        artifact_type=artifact_type,
-                        rel_path=_artifact_rel_path(ctx.sha256, fname),
-                        size_bytes=dest.stat().st_size,
-                        meta={"width": work_img.width, "height": work_img.height, "format": "webp"},
-                    )
+        # Cascade in-place from 1024px -> 320px (`exif_transpose` returns a new image object)
+        work_img = normalized
+        for artifact_type, max_dim, quality in (
+            ("vlm_proxy_1024", 1024, 82),
+            ("thumb_webp", 320, 75),
+        ):
+            work_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            fname = f"{artifact_type}.webp"
+            dest = out_dir / fname
+            work_img.save(dest, format="WEBP", quality=quality, method=4)
+            outputs.append(
+                ArtifactOutput(
+                    artifact_type=artifact_type,
+                    rel_path=_artifact_rel_path(ctx.sha256, fname),
+                    size_bytes=dest.stat().st_size,
+                    meta={"width": work_img.width, "height": work_img.height, "format": "webp"},
                 )
+            )
         return outputs
+
+    def _generate_image_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
+        assert ctx.source_path is not None
+        try:
+            with Image.open(ctx.source_path) as img:
+                return self._save_image_proxies(img, ctx)
+        except UnidentifiedImageError:
+            preview = self._extract_embedded_preview_bytes(ctx.source_path)
+            if preview is None:
+                raise
+            logger.info(
+                "Decoded %s via embedded RAW preview fallback (%d bytes).",
+                ctx.rel_path,
+                len(preview),
+            )
+            with Image.open(io.BytesIO(preview)) as preview_img:
+                return self._save_image_proxies(preview_img, ctx)
 
     def _probe_video_info(self, source_path: Path) -> tuple[float | None, bool]:
         """Single-call JSON `ffprobe` returning `(duration_seconds, has_audio_stream)`."""
