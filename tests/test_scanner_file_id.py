@@ -273,3 +273,28 @@ def test_scanner_normalizes_unsigned_64bit_smb_inodes_and_extreme_mtime() -> Non
     # Corrupt SMB/Windows epoch mtime_ns (e.g. year 1601 or year 5000) clamps safely into BIGINT
     assert normalize_stat_int64(-(1 << 65)) == min64
     assert normalize_stat_int64(10**20) == max64
+
+
+def test_scanner_skips_oversized_files_without_marking_vanished(tmp_path: Path, policy) -> None:
+    """`max_file_bytes` skips multi-TB disk images cleanly while indexing normal files."""
+    nas = tmp_path / "nas_hot"
+    (nas / "drive").mkdir(parents=True)
+    small = nas / "drive" / "doc.txt"
+    small.write_bytes(b"hello world")
+    huge = nas / "drive" / "disk.tibx"
+    huge.write_bytes(b"X" * 2048)
+
+    store = InMemoryCatalogStore()
+    scanner = Scanner(store, policy)
+    s1 = scanner.scan_volume(
+        volume_id="NAS-HOT",
+        root_dir=nas,
+        tier="hot",
+        include_top_dirs=["drive"],
+        max_file_bytes=1024,
+    )
+    assert s1.scanned_files == 1
+    assert s1.skipped_oversized == 1
+    assert [loc["rel_path"] for loc in store.list_locations_for_volume("NAS-HOT")] == [
+        "drive/doc.txt"
+    ]

@@ -218,6 +218,7 @@ class ScanStats:
     vanished_files: int = 0
     tier0_files: int = 0
     tier0_downgrades: int = 0
+    skipped_oversized: int = 0
     enqueued_stage1_jobs: int = 0
 
 
@@ -475,6 +476,7 @@ class Scanner:
         skip_os_junk: bool = True,
         empty_mount_guard_threshold: int = 10,
         allow_empty_wipe: bool = False,
+        max_file_bytes: int | None = None,
     ) -> ScanStats:
         """Walk `root_dir`, update `objects`/`locations`/`stat_cache`, and enqueue Stage 1 jobs.
 
@@ -543,6 +545,15 @@ class Scanner:
                 skip_os_junk=skip_os_junk,
             ):
                 seen_paths.add(rel_path)
+                if max_file_bytes is not None and int(st.st_size) > max_file_bytes:
+                    stats.skipped_oversized += 1
+                    logger.info(
+                        "Skipping oversized file (> %d bytes): %s (%d bytes)",
+                        max_file_bytes,
+                        rel_path,
+                        int(st.st_size),
+                    )
+                    continue
                 stats.scanned_files += 1
                 cached = stat_cache_map.get(rel_path)
 

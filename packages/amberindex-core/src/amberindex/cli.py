@@ -299,6 +299,13 @@ def scan(
             help="Scan only selected top-level subdirectory(s) while preserving canonical paths.",
         ),
     ] = None,
+    max_file_gb: Annotated[
+        float | None,
+        typer.Option(
+            "--max-file-gb",
+            help="Skip individual files larger than this size in GiB (e.g. multi-TB disk images).",
+        ),
+    ] = None,
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Run incremental `stat_cache` + `sha256` scan and enqueue Stage 1 jobs."""
@@ -315,19 +322,25 @@ def scan(
 
         tier = "staging" if vol_id == "STAGING" else "hot"
         scanner = rt.as_core_services().build_scanner()
+        max_bytes = (
+            int(max_file_gb * 1024 * 1024 * 1024)
+            if max_file_gb is not None and max_file_gb > 0
+            else None
+        )
         stats = scanner.scan_volume(
             volume_id=vol_id,
             root_dir=scan_root,
             tier=tier,
             include_top_dirs=subdir if subdir else None,
+            max_file_bytes=max_bytes,
         )
         console.print(
             f"[green]Scan complete ({vol_id}):[/green] "
             f"scanned={stats.scanned_files} cache_hits={stats.cache_hits} "
             f"hashed={stats.hashed_files} new={stats.new_objects} "
             f"reused={stats.reused_objects} modified={stats.modified_files} "
-            f"vanished={stats.vanished_files} tier0={stats.tier0_files} "
-            f"stage1_jobs={stats.enqueued_stage1_jobs}"
+            f"vanished={stats.vanished_files} skipped_oversized={stats.skipped_oversized} "
+            f"tier0={stats.tier0_files} stage1_jobs={stats.enqueued_stage1_jobs}"
         )
 
 
