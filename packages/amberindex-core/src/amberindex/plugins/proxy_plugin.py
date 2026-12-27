@@ -227,12 +227,16 @@ class ProxyPlugin:
         if has_audio:
             audio_name = "audio_mono.opus"
             audio_path = out_dir / audio_name
+            # Cap extracted audio proxy at 10 minutes (`-t 600`) so multi-hour 4K concerts/movies
+            # never stall Stage 1 or exceed the 180s ffmpeg timeout.
             self._run_cmd(
                 [
                     self._ffmpeg,
                     "-y",
                     "-i",
                     str(ctx.source_path),
+                    "-t",
+                    "600",
                     "-vn",
                     "-ac",
                     "1",

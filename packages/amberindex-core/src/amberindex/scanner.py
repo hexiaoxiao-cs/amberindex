@@ -60,6 +60,23 @@ DEFAULT_EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
 )
 DEFAULT_EXCLUDED_FILE_PREFIXES: tuple[str, ...] = ("._", ".smbdelete", ".sync-conflict-")
 
+_EXTRA_EXTENSION_MIMES: dict[str, str] = {
+    ".arw": "image/x-sony-arw",
+    ".cr2": "image/x-canon-cr2",
+    ".cr3": "image/x-canon-cr3",
+    ".dng": "image/x-adobe-dng",
+    ".nef": "image/x-nikon-nef",
+    ".nrw": "image/x-nikon-nrw",
+    ".orf": "image/x-olympus-orf",
+    ".pef": "image/x-pentax-pef",
+    ".raf": "image/x-fuji-raf",
+    ".rw2": "image/x-panasonic-rw2",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
+    ".webp": "image/webp",
+}
+
 _MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xd8\xff", "image/jpeg"),
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -112,6 +129,9 @@ def compute_sha256(file_path: Path, *, chunk_size: int = DEFAULT_CHUNK_BYTES) ->
 
 def _detect_mime_from_name_and_head(file_name: str, head: bytes) -> str:
     """Detect MIME type from filename extension with lightweight magic-byte fallback."""
+    ext = Path(file_name).suffix.lower()
+    if ext in _EXTRA_EXTENSION_MIMES:
+        return _EXTRA_EXTENSION_MIMES[ext]
     guessed, _ = mimetypes.guess_type(file_name)
     if guessed:
         return guessed
@@ -152,6 +172,9 @@ def compute_sha256_and_mime(
 
 def detect_mime_type(file_path: Path) -> str:
     """Detect MIME type via extension lookup with lightweight magic-byte fallback."""
+    ext = file_path.suffix.lower()
+    if ext in _EXTRA_EXTENSION_MIMES:
+        return _EXTRA_EXTENSION_MIMES[ext]
     guessed, _ = mimetypes.guess_type(file_path.name)
     if guessed:
         return guessed

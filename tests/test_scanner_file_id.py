@@ -298,3 +298,14 @@ def test_scanner_skips_oversized_files_without_marking_vanished(tmp_path: Path, 
     assert [loc["rel_path"] for loc in store.list_locations_for_volume("NAS-HOT")] == [
         "drive/doc.txt"
     ]
+
+
+def test_scanner_detects_camera_raw_and_modern_image_mimes() -> None:
+    """Camera RAW (.arw/.cr3/.dng/.nef) & HEIC/AVIF map to image/* even without /etc/mime.types."""
+    from amberindex.scanner import _detect_mime_from_name_and_head
+
+    assert _detect_mime_from_name_and_head("DSC03251.ARW", b"") == "image/x-sony-arw"
+    assert _detect_mime_from_name_and_head("IMG_0001.CR3", b"") == "image/x-canon-cr3"
+    assert _detect_mime_from_name_and_head("shot.dng", b"") == "image/x-adobe-dng"
+    assert _detect_mime_from_name_and_head("photo.HEIC", b"") == "image/heic"
+    assert _detect_mime_from_name_and_head("photo.avif", b"") == "image/avif"
