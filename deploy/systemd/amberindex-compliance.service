@@ -1,0 +1,20 @@
+[Unit]
+Description=AmberIndex Daily 3-2-1-1-0 Protection Profile Compliance Report
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=amberindex
+Group=amberindex
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl compliance
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/nas_artifacts
+CapabilityBoundingSet=
+StandardOutput=journal
+StandardError=journal

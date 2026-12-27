@@ -215,6 +215,14 @@ def test_scanner_skips_os_nas_junk_and_scopes_include_top_dirs(tmp_path: Path, p
     (nas / "scanner" / "._doc.pdf").write_bytes(b"junk")
     (nas / "scanner" / "@eaDir" / "SYNOFILE_THUMB_S.jpg").write_bytes(b"junk")
     (nas / "scanner" / "#recycle" / "deleted.pdf").write_bytes(b"junk")
+    (nas / "photos" / ".stfolder").mkdir(parents=True)
+    (nas / "photos" / ".stfolder" / "marker").write_bytes(b"junk")
+    (nas / "photos" / ".stfolder.removed-20230514").mkdir(parents=True)
+    (nas / "photos" / ".stfolder.removed-20230514" / "old").write_bytes(b"junk")
+    (nas / "photos" / ".stversions").mkdir(parents=True)
+    (nas / "photos" / ".stversions" / "old.jpg").write_bytes(b"junk")
+    (nas / "photos" / ".stignore").write_bytes(b"*.tmp\n")
+    (nas / "photos" / ".sync-conflict-20250413-185236.DS_Store").write_bytes(b"junk")
 
     real_photo = nas / "photos" / "sunset.jpg"
     real_photo.write_bytes(b"\xff\xd8\xff\xe0photo-bytes")

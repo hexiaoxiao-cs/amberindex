@@ -1,0 +1,22 @@
+[Unit]
+Description=AmberIndex Read-Only Incremental NAS Scan
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=amberindex
+Group=amberindex
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl scan
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/mnt/tape_staging -/mnt/ltfs
+ReadWritePaths=-/mnt/nas_artifacts
+CapabilityBoundingSet=
+UMask=0027
+StandardOutput=journal
+StandardError=journal

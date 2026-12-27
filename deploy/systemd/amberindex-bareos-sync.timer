@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic AmberIndex Read-Only Bareos Catalog Sync Timer
+
+[Timer]
+OnCalendar=00/6:15:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

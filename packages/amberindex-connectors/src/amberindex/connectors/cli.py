@@ -171,12 +171,19 @@ def bareos_status(
 
 @immich_app.command("status")
 def immich_status(
+    fast: Annotated[
+        bool,
+        typer.Option(
+            "--fast/--full",
+            help="Use catalog stats + DB backup freshness without walking full SMB cache trees",
+        ),
+    ] = False,
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Inspect Immich backup directories, DB dump freshness, cache savings & 2-copy coverage."""
     with get_runtime(config) as rt:
         mgr = ImmichBackupManager(rt.store, rt.config, rt.policy, rt.notifier)
-        insp = mgr.inspect()
+        insp = mgr.inspect(scan_disk=not fast)
 
         console.print(
             f"[bold]Immich Upload Location:[/bold] {insp.upload_location} "

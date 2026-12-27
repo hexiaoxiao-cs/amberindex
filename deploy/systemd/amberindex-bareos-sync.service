@@ -1,0 +1,16 @@
+[Unit]
+Description=AmberIndex Read-Only Bareos Catalog Sync (Archiver VM -> Core PG mTLS)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/amberindex
+Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
+ExecStart=/opt/amberindex/.venv/bin/amberctl bareos sync
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/etc/amberindex/pki
+StandardOutput=journal
+StandardError=journal

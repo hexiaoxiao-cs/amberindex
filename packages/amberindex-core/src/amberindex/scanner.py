@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_STAGE1_PLUGINS: tuple[str, ...] = ("exiftool", "tika", "proxy")
 
-# OS / NAS / SMB transient metadata & recycle artifacts skipped by default during scans
+# OS / NAS / SMB / Syncthing transient metadata & recycle artifacts skipped by default during scans
 DEFAULT_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {
         "@eaDir",
@@ -44,16 +44,20 @@ DEFAULT_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         ".Spotlight-V100",
         ".Trashes",
         ".fseventsd",
+        ".stfolder",
+        ".stversions",
     }
 )
+DEFAULT_EXCLUDED_DIR_PREFIXES: tuple[str, ...] = (".stfolder.",)
 DEFAULT_EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
     {
         ".DS_Store",
         "Thumbs.db",
         "desktop.ini",
+        ".stignore",
     }
 )
-DEFAULT_EXCLUDED_FILE_PREFIXES: tuple[str, ...] = ("._", ".smbdelete")
+DEFAULT_EXCLUDED_FILE_PREFIXES: tuple[str, ...] = ("._", ".smbdelete", ".sync-conflict-")
 
 _MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xd8\xff", "image/jpeg"),
@@ -287,7 +291,9 @@ class Scanner:
                 except OSError:
                     continue
                 if is_dir:
-                    if name in excluded_names:
+                    if name in excluded_names or (
+                        skip_os_junk and name.startswith(DEFAULT_EXCLUDED_DIR_PREFIXES)
+                    ):
                         continue
                     if is_root and allowed_top is not None and name not in allowed_top:
                         continue
