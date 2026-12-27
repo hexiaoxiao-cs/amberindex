@@ -73,6 +73,33 @@ _MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
 )
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_UINT64_MOD = 1 << 64
+
+
+def normalize_stat_int64(value: int) -> int:
+    """Map POSIX/SMB3 unsigned 64-bit inodes or extreme timestamps safely to signed PG BIGINT.
+
+    Normal signed 64-bit integers pass through unchanged; unsigned 64-bit SMB3 `serverino`
+    values `[2^63, 2^64-1]` map bijectively via two's-complement wrap (`value - 2^64`), and
+    corrupt timestamps outside `[1677, 2262]` clamp safely into `[-2^63, 2^63-1]`.
+    """
+    if _INT64_MIN <= value <= _INT64_MAX:
+        return value
+    if 0 <= value < _UINT64_MOD:
+        return value - _UINT64_MOD
+    return max(_INT64_MIN, min(_INT64_MAX, value))
+
+
+def _safe_mtime_datetime(st_mtime: float) -> datetime:
+    """Convert `st_mtime` to UTC datetime resiliently against corrupt SMB/EXIF timestamps."""
+    try:
+        return datetime.fromtimestamp(st_mtime, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return datetime(1970, 1, 1, tzinfo=UTC)
+
+
 def compute_sha256(file_path: Path, *, chunk_size: int = DEFAULT_CHUNK_BYTES) -> str:
     """Compute SHA-256 hex digest using bounded streaming reads."""
     digest = hashlib.sha256()
@@ -362,7 +389,9 @@ class Scanner:
                 seen_paths.discard(rel_path)
                 continue
             sha256, mime_type = hashed
-            mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+            mtime_dt = _safe_mtime_datetime(st.st_mtime)
+            norm_ino = normalize_stat_int64(int(st.st_ino))
+            norm_mtime_ns = normalize_stat_int64(int(st.st_mtime_ns))
             stats.hashed_files += 1
             decision = self.policy.classify(rel_path, mime_type=mime_type)
             if decision.tier == PrivacyTier.TIER0_BLACKLIST:
@@ -402,9 +431,9 @@ class Scanner:
             self.store.upsert_stat_cache(
                 volume_id=volume_id,
                 rel_path=rel_path,
-                inode=int(st.st_ino),
+                inode=norm_ino,
                 size_bytes=int(st.st_size),
-                mtime_ns=int(st.st_mtime_ns),
+                mtime_ns=norm_mtime_ns,
                 sha256=sha256,
             )
 
@@ -518,9 +547,9 @@ class Scanner:
 
                 if (
                     cached is not None
-                    and int(cached["inode"]) == int(st.st_ino)
+                    and int(cached["inode"]) == normalize_stat_int64(int(st.st_ino))
                     and int(cached["size_bytes"]) == int(st.st_size)
-                    and int(cached["mtime_ns"]) == int(st.st_mtime_ns)
+                    and int(cached["mtime_ns"]) == normalize_stat_int64(int(st.st_mtime_ns))
                 ):
                     stats.cache_hits += 1
                     sha256 = str(cached["sha256"])

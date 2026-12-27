@@ -249,3 +249,27 @@ def test_scanner_skips_os_nas_junk_and_scopes_include_top_dirs(tmp_path: Path, p
         loc["rel_path"] for loc in store.list_locations_for_volume("NAS-HOT", active_only=True)
     )
     assert active_paths == ["photos/sunset.jpg", "scanner/doc.pdf"]
+
+
+def test_scanner_normalizes_unsigned_64bit_smb_inodes_and_extreme_mtime() -> None:
+    """SMB3 unsigned 64-bit `serverino` and out-of-range `mtime_ns` stay within signed BIGINT."""
+    from amberindex.scanner import normalize_stat_int64
+
+    min64 = -(1 << 63)
+    max64 = (1 << 63) - 1
+
+    # Normal values unchanged
+    assert normalize_stat_int64(1923) == 1923
+    assert normalize_stat_int64(max64) == max64
+    assert normalize_stat_int64(min64) == min64
+
+    # Unsigned 64-bit SMB3 inodes map bijectively into negative int64 without collision
+    u1 = (1 << 63) + 42
+    u2 = (1 << 64) - 1
+    assert min64 <= normalize_stat_int64(u1) < 0
+    assert normalize_stat_int64(u2) == -1
+    assert normalize_stat_int64(u1) != normalize_stat_int64(u2)
+
+    # Corrupt SMB/Windows epoch mtime_ns (e.g. year 1601 or year 5000) clamps safely into BIGINT
+    assert normalize_stat_int64(-(1 << 65)) == min64
+    assert normalize_stat_int64(10**20) == max64
