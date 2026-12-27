@@ -46,6 +46,7 @@ DEFAULT_EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         ".fseventsd",
         ".stfolder",
         ".stversions",
+        "@SynologyCloudSync",
     }
 )
 DEFAULT_EXCLUDED_DIR_PREFIXES: tuple[str, ...] = (".stfolder.",)

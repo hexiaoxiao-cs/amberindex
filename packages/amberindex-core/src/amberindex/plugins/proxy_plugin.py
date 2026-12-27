@@ -13,14 +13,6 @@ from typing import Literal
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-try:
-    import pillow_heif
-
-    pillow_heif.register_heif_opener()
-    _HEIF_ENABLED = True
-except ImportError:  # pragma: no cover - optional in minimal test envs
-    _HEIF_ENABLED = False
-
 from amberindex.config import AmberindexConfig, EndpointLocality
 from amberindex.plugins.base import (
     ArtifactOutput,
@@ -30,6 +22,18 @@ from amberindex.plugins.base import (
 )
 from amberindex.policy import PrivacyTier
 from amberindex.storage_guard import assert_not_readonly_storage
+
+# Allow modern 200MP smartphone / medium-format / panorama photos (up to 400MP)
+# while still guarding against multi-gigapixel decompression bombs.
+Image.MAX_IMAGE_PIXELS = 400_000_000
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    _HEIF_ENABLED = True
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    _HEIF_ENABLED = False
 
 logger = logging.getLogger(__name__)
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -125,6 +129,10 @@ class ProxyPlugin:
         assert ctx.source_path is not None
         try:
             with Image.open(ctx.source_path) as img:
+                # For huge JPEGs (e.g. 200MP phone shots), libjpeg DCT draft scaling decodes
+                # directly at ~2048px using ~10 MB RAM instead of ~600 MB (~20x faster).
+                if (img.format or "").upper() == "JPEG" and max(img.size) > 2048:
+                    img.draft("RGB", (2048, 2048))
                 return self._save_image_proxies(img, ctx)
         except UnidentifiedImageError:
             preview = self._extract_embedded_preview_bytes(ctx.source_path)
