@@ -299,6 +299,13 @@ def scan(
             help="Scan only selected top-level subdirectory(s) while preserving canonical paths.",
         ),
     ] = None,
+    exclude_dir: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude-dir",
+            help="Skip directory name(s) anywhere in the scan tree (e.g. giant ML dataset dumps).",
+        ),
+    ] = None,
     max_file_gb: Annotated[
         float | None,
         typer.Option(
@@ -331,6 +338,7 @@ def scan(
             volume_id=vol_id,
             root_dir=scan_root,
             tier=tier,
+            exclude_dir_names=exclude_dir if exclude_dir else (),
             include_top_dirs=subdir if subdir else None,
             max_file_bytes=max_bytes,
         )
