@@ -285,28 +285,38 @@ class ProxyPlugin:
         if has_audio:
             audio_name = "audio_mono.opus"
             audio_path = out_dir / audio_name
-            # Place `-t 180` BEFORE `-i` so FFmpeg stops reading input packets at 3 minutes
-            # instead of streaming multi-GB 4K GoPro/concert files end-to-end over SMB.
-            self._run_cmd(
-                [
-                    self._ffmpeg,
-                    "-y",
-                    "-t",
-                    "180",
-                    "-i",
-                    str(ctx.source_path),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "libopus",
-                    "-b:a",
-                    "24k",
-                    str(audio_path),
-                ]
-            )
+            # Place `-t` BEFORE `-i` so FFmpeg stops demuxing multi-GB interleaved 4K videos
+            # early (60s for >= 500 MiB camera/dashcam clips, 180s for smaller clips).
+            audio_cap_s = "60" if ctx.size_bytes >= 500 * 1024 * 1024 else "180"
+            try:
+                self._run_cmd(
+                    [
+                        self._ffmpeg,
+                        "-y",
+                        "-t",
+                        audio_cap_s,
+                        "-i",
+                        str(ctx.source_path),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "libopus",
+                        "-b:a",
+                        "24k",
+                        str(audio_path),
+                    ]
+                )
+            except subprocess.TimeoutExpired:
+                audio_path.unlink(missing_ok=True)
+                if not outputs:
+                    raise
+                logger.warning(
+                    "Optional audio proxy timed out for %s; keeping generated storyboard.",
+                    ctx.rel_path,
+                )
             if audio_path.is_file():
                 outputs.append(
                     ArtifactOutput(
