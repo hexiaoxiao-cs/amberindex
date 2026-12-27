@@ -177,6 +177,40 @@ class ProxyPlugin:
         except Exception:
             return None, False
 
+    def _build_fast_seek_storyboard_cmd(
+        self, source_path: Path, storyboard_path: Path, duration: float
+    ) -> list[str]:
+        """Fast input-seek (`-ss` before `-i`) 3x3 storyboard avoiding full-file SMB reads."""
+        cmd = [self._ffmpeg, "-y", "-v", "error"]
+        fc_parts: list[str] = []
+        inputs: list[str] = []
+        for idx in range(9):
+            ts = duration * (idx + 0.5) / 9.0
+            cmd.extend(["-ss", f"{ts:.2f}", "-i", str(source_path)])
+            fc_parts.append(
+                f"[{idx}:v]scale=340:192:force_original_aspect_ratio=decrease,"
+                f"pad=340:192:(ow-iw)/2:(oh-ih)/2[v{idx}]"
+            )
+            inputs.append(f"[v{idx}]")
+        layout = "0_0|340_0|680_0|0_192|340_192|680_192|0_384|340_384|680_384"
+        fc_parts.append("".join(inputs) + f"xstack=inputs=9:layout={layout}:fill=black[out]")
+        cmd.extend(
+            [
+                "-filter_complex",
+                ";".join(fc_parts),
+                "-map",
+                "[out]",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libwebp",
+                "-quality",
+                "80",
+                str(storyboard_path),
+            ]
+        )
+        return cmd
+
     def _generate_video_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
         assert ctx.source_path is not None
         if not shutil.which(self._ffmpeg) and self._run_cmd is _default_run_cmd:
@@ -191,29 +225,53 @@ class ProxyPlugin:
 
         storyboard_name = "storyboard_3x3.webp"
         storyboard_path = out_dir / storyboard_name
-        # Decode keyframes only (`-skip_frame nokey`) on clips >= 15s to avoid 100% CPU full-frame
-        # decoding on 4K60 H.265 videos (~100x faster storyboard extraction).
-        ffmpeg_cmd = [self._ffmpeg, "-y"]
-        if duration is not None and duration >= 15.0:
-            ffmpeg_cmd.extend(["-skip_frame", "nokey"])
-        ffmpeg_cmd.extend(
-            [
-                "-i",
-                str(ctx.source_path),
-                "-vf",
-                f"fps={sample_fps:.4f},scale=340:-2,tile=3x3:padding=2:margin=2",
-                "-fps_mode",
-                "vfr",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libwebp",
-                "-quality",
-                "80",
-                str(storyboard_path),
-            ]
-        )
-        self._run_cmd(ffmpeg_cmd)
+        # For large clips (>= 50 MiB, >= 15s), seek directly to 9 keyframes via MP4/MKV index
+        # instead of streaming multi-GB video files sequentially over SMB (~13x faster).
+        fast_seek_ok = False
+        if (
+            self._run_cmd is _default_run_cmd
+            and duration is not None
+            and duration >= 15.0
+            and ctx.size_bytes >= 50 * 1024 * 1024
+        ):
+            try:
+                self._run_cmd(
+                    self._build_fast_seek_storyboard_cmd(
+                        ctx.source_path, storyboard_path, duration
+                    )
+                )
+                fast_seek_ok = storyboard_path.is_file()
+            except Exception as exc:
+                logger.warning(
+                    "Fast-seek storyboard failed for %s (%s); falling back to linear decode.",
+                    ctx.rel_path,
+                    exc,
+                )
+
+        if not fast_seek_ok:
+            # Decode keyframes only (`-skip_frame nokey`) on clips >= 15s to avoid full-frame
+            # CPU decoding on 4K60 H.265 videos.
+            ffmpeg_cmd = [self._ffmpeg, "-y"]
+            if duration is not None and duration >= 15.0:
+                ffmpeg_cmd.extend(["-skip_frame", "nokey"])
+            ffmpeg_cmd.extend(
+                [
+                    "-i",
+                    str(ctx.source_path),
+                    "-vf",
+                    f"fps={sample_fps:.4f},scale=340:-2,tile=3x3:padding=2:margin=2",
+                    "-fps_mode",
+                    "vfr",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "libwebp",
+                    "-quality",
+                    "80",
+                    str(storyboard_path),
+                ]
+            )
+            self._run_cmd(ffmpeg_cmd)
         if storyboard_path.is_file():
             outputs.append(
                 ArtifactOutput(
@@ -227,16 +285,16 @@ class ProxyPlugin:
         if has_audio:
             audio_name = "audio_mono.opus"
             audio_path = out_dir / audio_name
-            # Cap extracted audio proxy at 10 minutes (`-t 600`) so multi-hour 4K concerts/movies
-            # never stall Stage 1 or exceed the 180s ffmpeg timeout.
+            # Place `-t 180` BEFORE `-i` so FFmpeg stops reading input packets at 3 minutes
+            # instead of streaming multi-GB 4K GoPro/concert files end-to-end over SMB.
             self._run_cmd(
                 [
                     self._ffmpeg,
                     "-y",
+                    "-t",
+                    "180",
                     "-i",
                     str(ctx.source_path),
-                    "-t",
-                    "600",
                     "-vn",
                     "-ac",
                     "1",

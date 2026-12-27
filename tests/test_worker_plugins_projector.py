@@ -319,3 +319,11 @@ def test_proxy_plugin_supports_heic_and_raw_preview_fallback(tmp_path: Path, mon
     res_raw = plugin.run(ctx_raw)
     assert not res_raw.skipped
     assert {a.artifact_type for a in res_raw.artifacts} == {"vlm_proxy_1024", "thumb_webp"}
+
+    # 3. Fast keyframe-seek storyboard command places `-ss` before each `-i` (9 inputs + xstack)
+    sb_cmd = plugin._build_fast_seek_storyboard_cmd(
+        tmp_path / "gopro.mp4", tmp_path / "sb.webp", 360.0
+    )
+    assert sb_cmd.count("-ss") == 9
+    assert sb_cmd.count("-i") == 9
+    assert any("xstack=inputs=9" in arg for arg in sb_cmd)
