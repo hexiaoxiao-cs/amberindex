@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 User=amberindex
 Group=amberindex
-# Bounded JVM heap keeps Apache Tika lightweight inside LXC
-ExecStart=/usr/bin/java -Xms128m -Xmx512m \
+# Bounded watchdog JVM heap; forked TikaServerProcess heap is bounded in tika-config.xml
+ExecStart=/usr/bin/java -Xms64m -Xmx256m \
   -jar /opt/tika/tika-server-standard.jar \
   -h 127.0.0.1 -p 9998 \
   -c /etc/amberindex/tika-config.xml
@@ -21,6 +21,9 @@ ProtectHome=yes
 ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/mnt/tape_staging -/mnt/nas_artifacts -/mnt/ltfs
 CapabilityBoundingSet=
 UMask=0027
+MemoryHigh=1024M
+MemoryMax=1536M
+MemorySwapMax=256M
 
 [Install]
 WantedBy=multi-user.target

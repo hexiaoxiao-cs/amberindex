@@ -1,5 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <properties>
+  <server>
+    <params>
+      <!-- Bound the forked TikaServerProcess JVM heap (watchdog -Xmx is NOT inherited by child) -->
+      <forkedJvmArgs>
+        <arg>-Xms128m</arg>
+        <arg>-Xmx768m</arg>
+        <arg>-XX:+UseG1GC</arg>
+      </forkedJvmArgs>
+      <!-- Recycle forked parser JVM periodically to prevent long-running PDFBox/POI memory bloat -->
+      <maxFiles>5000</maxFiles>
+      <taskTimeoutMillis>180000</taskTimeoutMillis>
+    </params>
+  </server>
   <parsers>
     <!-- Disable Tesseract OCR parser completely (skipOcr=true); OCR/visual understanding runs asynchronously in Stage 2 local Qwen 4 -->
     <parser class="org.apache.tika.parser.DefaultParser">

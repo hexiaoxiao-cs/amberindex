@@ -16,11 +16,17 @@ ExecStart=/usr/local/bin/meilisearch \
   --snapshot-dir /var/lib/meilisearch/snapshots \
   --http-addr 127.0.0.1:7700 \
   --env production \
+  --max-indexing-memory 1GiB \
+  --max-indexing-threads 2 \
+  --experimental-reduce-indexing-memory-usage \
   --no-analytics
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
+MemoryHigh=2048M
+MemoryMax=3072M
+MemorySwapMax=512M
 
 [Install]
 WantedBy=multi-user.target
