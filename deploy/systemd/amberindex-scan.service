@@ -9,7 +9,11 @@ User=amberindex
 Group=amberindex
 WorkingDirectory=/opt/amberindex
 Environment=AMBERINDEX_CONFIG=/etc/amberindex/amberindex.yaml
-ExecStart=/opt/amberindex/.venv/bin/amberctl scan
+RuntimeDirectory=amberindex
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+# Prevent overlapping incremental scans when a large initial scan is still running
+ExecStart=/usr/bin/flock -n -E 0 /run/amberindex/scan.lock /opt/amberindex/.venv/bin/amberctl scan
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
