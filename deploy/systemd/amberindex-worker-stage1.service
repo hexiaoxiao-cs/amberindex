@@ -21,6 +21,10 @@ ReadOnlyPaths=-/mnt/nas_hot -/mnt/immich -/mnt/bacula_backup -/mnt/tape_staging 
 ReadWritePaths=-/mnt/nas_artifacts
 CapabilityBoundingSet=
 UMask=0027
+# Prevent heavy media decoders (4K HEVC/RAW) from swap-thrashing the host container
+MemoryHigh=2560M
+MemoryMax=3584M
+MemorySwapMax=512M
 
 [Install]
 WantedBy=multi-user.target

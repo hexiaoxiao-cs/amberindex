@@ -320,10 +320,51 @@ def test_proxy_plugin_supports_heic_and_raw_preview_fallback(tmp_path: Path, mon
     assert not res_raw.skipped
     assert {a.artifact_type for a in res_raw.artifacts} == {"vlm_proxy_1024", "thumb_webp"}
 
-    # 3. Fast keyframe-seek storyboard command places `-ss` before each `-i` (9 inputs + xstack)
-    sb_cmd = plugin._build_fast_seek_storyboard_cmd(
-        tmp_path / "gopro.mp4", tmp_path / "sb.webp", 360.0
+    # 3. Single-frame keyframe-seek storyboard command: 1 input, `-threads 2`, `-ss` before `-i`
+    frame_cmd = plugin._build_single_frame_seek_cmd(
+        tmp_path / "gopro.mp4", tmp_path / "frame_0.jpg", 42.5
     )
-    assert sb_cmd.count("-ss") == 9
-    assert sb_cmd.count("-i") == 9
-    assert any("xstack=inputs=9" in arg for arg in sb_cmd)
+    assert frame_cmd.count("-i") == 1
+    assert frame_cmd.index("-threads") < frame_cmd.index("-i")
+    assert frame_cmd[frame_cmd.index("-threads") + 1] == "2"
+    assert frame_cmd.index("-ss") < frame_cmd.index("-i")
+    assert "-an" in frame_cmd and "-sn" in frame_cmd and "-dn" in frame_cmd
+    assert not any("xstack" in arg for arg in frame_cmd)
+
+    # 4. Sequential 9-frame extraction stitches a 1020x576 3x3 WebP storyboard
+    import subprocess
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_frame_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        out_frame = Path(cmd[-1])
+        Image.new("RGB", (340, 192), color=(30 * len(seen_cmds) % 255, 100, 180)).save(
+            out_frame, format="JPEG"
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    sb_plugin = ProxyPlugin(cmd_runner=_fake_frame_runner)  # type: ignore[arg-type]
+    sb_out = tmp_path / "storyboard_3x3.webp"
+    assert sb_plugin._generate_fast_seek_storyboard(tmp_path / "clip.mp4", sb_out, 360.0) is True
+    assert len(seen_cmds) == 9
+    assert sb_out.is_file()
+    with Image.open(sb_out) as stitched:
+        assert stitched.size == (1020, 576)
+
+    # 5. Early bail-out if the first two keyframe seeks fail (e.g. unseekable container)
+    fail_calls = 0
+
+    def _failing_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal fail_calls
+        fail_calls += 1
+        raise subprocess.CalledProcessError(1, cmd)
+
+    fail_plugin = ProxyPlugin(cmd_runner=_failing_runner)  # type: ignore[arg-type]
+    assert (
+        fail_plugin._generate_fast_seek_storyboard(
+            tmp_path / "broken.mp4", tmp_path / "never.webp", 120.0
+        )
+        is False
+    )
+    assert fail_calls == 2

@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
@@ -37,6 +38,12 @@ except ImportError:  # pragma: no cover - optional in minimal test envs
 
 logger = logging.getLogger(__name__)
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+
+# Cap FFmpeg decode threads per worker so concurrent 4K H.265 workers stay well under
+# ~150 MB RSS each instead of allocating 8+ full 4K DPB frame buffers per decoder.
+_FFMPEG_DECODE_THREADS = "2"
+_STORYBOARD_TILE_W = 340
+_STORYBOARD_TILE_H = 192
 
 
 def _default_run_cmd(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -177,39 +184,100 @@ class ProxyPlugin:
         except Exception:
             return None, False
 
-    def _build_fast_seek_storyboard_cmd(
-        self, source_path: Path, storyboard_path: Path, duration: float
+    def _build_single_frame_seek_cmd(
+        self, source_path: Path, frame_path: Path, ts_seconds: float
     ) -> list[str]:
-        """Fast input-seek (`-ss` before `-i`) 3x3 storyboard avoiding full-file SMB reads."""
-        cmd = [self._ffmpeg, "-y", "-v", "error"]
-        fc_parts: list[str] = []
-        inputs: list[str] = []
-        for idx in range(9):
-            ts = duration * (idx + 0.5) / 9.0
-            cmd.extend(["-ss", f"{ts:.2f}", "-i", str(source_path)])
-            fc_parts.append(
-                f"[{idx}:v]scale=340:192:force_original_aspect_ratio=decrease,"
-                f"pad=340:192:(ow-iw)/2:(oh-ih)/2[v{idx}]"
+        """Single-input keyframe-seek command (`-ss` before `-i`) with bounded decode threads."""
+        return [
+            self._ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-threads",
+            _FFMPEG_DECODE_THREADS,
+            "-ss",
+            f"{ts_seconds:.2f}",
+            "-i",
+            str(source_path),
+            "-frames:v",
+            "1",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            (
+                f"scale={_STORYBOARD_TILE_W}:{_STORYBOARD_TILE_H}:force_original_aspect_ratio=decrease,"
+                f"pad={_STORYBOARD_TILE_W}:{_STORYBOARD_TILE_H}:(ow-iw)/2:(oh-ih)/2"
+            ),
+            "-q:v",
+            "3",
+            str(frame_path),
+        ]
+
+    def _generate_fast_seek_storyboard(
+        self, source_path: Path, storyboard_path: Path, duration: float
+    ) -> bool:
+        """Extract 9 frames sequentially (1 decoder at a time) and stitch a 3x3 WebP grid.
+
+        Opening 9 simultaneous `-i` inputs in one FFmpeg `xstack` process allocates 9 parallel
+        4K HEVC decoders (~3.7 GB RSS per worker). Sequential single-frame seeking keeps peak
+        memory around ~80-120 MB while still avoiding full-file SMB reads on multi-GB clips.
+        """
+        with tempfile.TemporaryDirectory(prefix="amberindex_sb_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            canvas = Image.new(
+                "RGB", (_STORYBOARD_TILE_W * 3, _STORYBOARD_TILE_H * 3), (0, 0, 0)
             )
-            inputs.append(f"[v{idx}]")
-        layout = "0_0|340_0|680_0|0_192|340_192|680_192|0_384|340_384|680_384"
-        fc_parts.append("".join(inputs) + f"xstack=inputs=9:layout={layout}:fill=black[out]")
-        cmd.extend(
-            [
-                "-filter_complex",
-                ";".join(fc_parts),
-                "-map",
-                "[out]",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libwebp",
-                "-quality",
-                "80",
-                str(storyboard_path),
-            ]
-        )
-        return cmd
+            extracted = 0
+            consecutive_failures = 0
+            for idx in range(9):
+                ts = duration * (idx + 0.5) / 9.0
+                frame_path = tmp_root / f"frame_{idx}.jpg"
+                cmd = self._build_single_frame_seek_cmd(source_path, frame_path, ts)
+                try:
+                    if self._run_cmd is _default_run_cmd:
+                        subprocess.run(
+                            cmd, check=True, capture_output=True, text=True, timeout=30
+                        )
+                    else:
+                        self._run_cmd(cmd)
+                except Exception as exc:
+                    consecutive_failures += 1
+                    logger.debug(
+                        "Fast-seek frame %d at %.2fs failed for %s: %s",
+                        idx,
+                        ts,
+                        source_path.name,
+                        exc,
+                    )
+                    if extracted == 0 and consecutive_failures >= 2:
+                        return False
+                    continue
+
+                if frame_path.is_file() and frame_path.stat().st_size > 0:
+                    consecutive_failures = 0
+                    with Image.open(frame_path) as tile:
+                        rgb_tile = tile.convert("RGB")
+                        if rgb_tile.size != (_STORYBOARD_TILE_W, _STORYBOARD_TILE_H):
+                            rgb_tile = ImageOps.pad(
+                                rgb_tile,
+                                (_STORYBOARD_TILE_W, _STORYBOARD_TILE_H),
+                                color=(0, 0, 0),
+                            )
+                        canvas.paste(
+                            rgb_tile,
+                            ((idx % 3) * _STORYBOARD_TILE_W, (idx // 3) * _STORYBOARD_TILE_H),
+                        )
+                        extracted += 1
+                else:
+                    consecutive_failures += 1
+                    if extracted == 0 and consecutive_failures >= 2:
+                        return False
+
+            if extracted == 0:
+                return False
+            canvas.save(storyboard_path, format="WEBP", quality=80, method=4)
+            return storyboard_path.is_file()
 
     def _generate_video_proxies(self, ctx: ExtractionContext) -> list[ArtifactOutput]:
         assert ctx.source_path is not None
@@ -225,22 +293,19 @@ class ProxyPlugin:
 
         storyboard_name = "storyboard_3x3.webp"
         storyboard_path = out_dir / storyboard_name
-        # For large clips (>= 50 MiB, >= 15s), seek directly to 9 keyframes via MP4/MKV index
-        # instead of streaming multi-GB video files sequentially over SMB (~13x faster).
+        # For clips >= 20 MiB and >= 5s, seek sequentially to 9 keyframes via MP4/MKV index
+        # instead of streaming multi-GB video files over SMB (low RAM + avoids full-file reads).
         fast_seek_ok = False
         if (
             self._run_cmd is _default_run_cmd
             and duration is not None
-            and duration >= 15.0
-            and ctx.size_bytes >= 50 * 1024 * 1024
+            and duration >= 5.0
+            and ctx.size_bytes >= 20 * 1024 * 1024
         ):
             try:
-                self._run_cmd(
-                    self._build_fast_seek_storyboard_cmd(
-                        ctx.source_path, storyboard_path, duration
-                    )
+                fast_seek_ok = self._generate_fast_seek_storyboard(
+                    ctx.source_path, storyboard_path, duration
                 )
-                fast_seek_ok = storyboard_path.is_file()
             except Exception as exc:
                 logger.warning(
                     "Fast-seek storyboard failed for %s (%s); falling back to linear decode.",
@@ -249,15 +314,17 @@ class ProxyPlugin:
                 )
 
         if not fast_seek_ok:
-            # Decode keyframes only (`-skip_frame nokey`) on clips >= 15s to avoid full-frame
-            # CPU decoding on 4K60 H.265 videos.
-            ffmpeg_cmd = [self._ffmpeg, "-y"]
+            # Decode keyframes only (`-skip_frame nokey`) on clips >= 15s with bounded threads.
+            ffmpeg_cmd = [self._ffmpeg, "-y", "-threads", _FFMPEG_DECODE_THREADS]
             if duration is not None and duration >= 15.0:
                 ffmpeg_cmd.extend(["-skip_frame", "nokey"])
             ffmpeg_cmd.extend(
                 [
                     "-i",
                     str(ctx.source_path),
+                    "-an",
+                    "-sn",
+                    "-dn",
                     "-vf",
                     f"fps={sample_fps:.4f},scale=340:-2,tile=3x3:padding=2:margin=2",
                     "-fps_mode",
@@ -293,11 +360,15 @@ class ProxyPlugin:
                     [
                         self._ffmpeg,
                         "-y",
+                        "-threads",
+                        _FFMPEG_DECODE_THREADS,
                         "-t",
                         audio_cap_s,
                         "-i",
                         str(ctx.source_path),
                         "-vn",
+                        "-sn",
+                        "-dn",
                         "-ac",
                         "1",
                         "-ar",
