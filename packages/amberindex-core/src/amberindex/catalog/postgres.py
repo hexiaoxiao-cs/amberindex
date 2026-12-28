@@ -25,6 +25,19 @@ from amberindex.db import (
 from amberindex.policy import PrivacyTier
 
 
+def _strip_nul(value: Any) -> Any:
+    """Recursively remove NUL bytes (`\\x00`) rejected by PostgreSQL text/jsonb columns."""
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {_strip_nul(k): _strip_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_nul(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_nul(v) for v in value)
+    return value
+
+
 class PostgresCatalogStore(PostgresNodesMixin):
     """Production PostgreSQL implementation of `CatalogStore`."""
 
@@ -376,7 +389,7 @@ class PostgresCatalogStore(PostgresNodesMixin):
                     meta = EXCLUDED.meta,
                     created_at = now()
                 """,
-                (sha256, artifact_type, rel_path, size_bytes, Jsonb(meta or {})),
+                (sha256, artifact_type, rel_path, size_bytes, Jsonb(_strip_nul(meta or {}))),
             )
 
     def list_artifacts(self, sha256: str) -> list[dict[str, Any]]:
@@ -419,7 +432,7 @@ class PostgresCatalogStore(PostgresNodesMixin):
                     model_id,
                     prompt_hash,
                     Jsonb(token_usage) if token_usage is not None else None,
-                    Jsonb(payload),
+                    Jsonb(_strip_nul(payload)),
                 ),
             )
 
@@ -1382,7 +1395,7 @@ class PostgresCatalogStore(PostgresNodesMixin):
                         str(art["artifact_type"]),
                         str(art["rel_path"]),
                         int(art["size_bytes"]),
-                        Jsonb(dict(art.get("meta") or {})),
+                        Jsonb(_strip_nul(dict(art.get("meta") or {}))),
                     ),
                 )
 
@@ -1408,7 +1421,7 @@ class PostgresCatalogStore(PostgresNodesMixin):
                         model_id,
                         prompt_hash,
                         Jsonb(token_usage) if token_usage is not None else None,
-                        Jsonb(dict(payload or {})),
+                        Jsonb(_strip_nul(dict(payload or {}))),
                     ),
                 )
 

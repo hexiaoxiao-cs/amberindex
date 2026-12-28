@@ -156,13 +156,16 @@ class TikaPlugin:
 
         parsed: Any = resp.json()
         meta: dict[str, Any] = parsed[0] if isinstance(parsed, list) and parsed else {}
-        raw_text = str(meta.get("X-TIKA:content", "") or "").strip()
+        raw_text = str(meta.get("X-TIKA:content", "") or "").replace("\x00", "").strip()
         text_content = raw_text[:MAX_TEXT_CHARS]
 
+        def _clean_str(val: Any) -> Any:
+            return val.replace("\x00", "") if isinstance(val, str) and "\x00" in val else val
+
         payload: dict[str, Any] = {
-            "title": meta.get("dc:title") or meta.get("title"),
-            "author": meta.get("dc:creator") or meta.get("Author"),
-            "content_type": meta.get("Content-Type") or ctx.mime_type,
+            "title": _clean_str(meta.get("dc:title") or meta.get("title")),
+            "author": _clean_str(meta.get("dc:creator") or meta.get("Author")),
+            "content_type": _clean_str(meta.get("Content-Type") or ctx.mime_type),
             "page_count": meta.get("xmpTPg:NPages"),
             "text_content": text_content,
             "text_length": len(raw_text),

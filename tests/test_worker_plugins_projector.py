@@ -368,3 +368,42 @@ def test_proxy_plugin_supports_heic_and_raw_preview_fallback(tmp_path: Path, mon
         is False
     )
     assert fail_calls == 2
+
+
+def test_postgres_strip_nul_and_tika_sanitizes_nul_bytes(tmp_path: Path) -> None:
+    """PostgreSQL JSONB rejects `\\x00`; verify both TikaPlugin and `_strip_nul` remove it."""
+    from amberindex.catalog.postgres import _strip_nul
+
+    assert _strip_nul({"k\x00": ["a\x00b", {"nested": "x\x00y"}], "n": 42}) == {
+        "k": ["ab", {"nested": "xy"}],
+        "n": 42,
+    }
+
+    cfg = _make_config(tmp_path)
+    policy = load_policy(POLICY_PATH)
+    src = cfg.paths.nas_hot_root / "docs" / "nul.txt"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"hello\x00world")
+
+    def _nul_tika(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[{"dc:title": "Doc\x00Title", "X-TIKA:content": "hello\x00world"}],
+        )
+
+    plugin = TikaPlugin(http_client=httpx.Client(transport=httpx.MockTransport(_nul_tika)))
+    ctx = ExtractionContext(
+        sha256="e" * 64,
+        rel_path="docs/nul.txt",
+        mime_type="text/plain",
+        size_bytes=src.stat().st_size,
+        privacy_tier=PrivacyTier.TIER1_METADATA_ONLY,
+        artifacts_root=cfg.paths.artifacts_root,
+        config=cfg,
+        policy=policy,
+        source_path=src,
+    )
+    res = plugin.run(ctx)
+    assert not res.skipped
+    assert res.payload["title"] == "DocTitle"
+    assert res.payload["text_content"] == "helloworld"
